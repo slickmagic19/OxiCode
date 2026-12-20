@@ -3855,6 +3855,7 @@ impl eframe::App for OxiApp {
         self.settings.save();
         self.agent_cmd.send(Cmd::Shutdown);
         std::thread::sleep(Duration::from_millis(400));
+        crate::agent::kilo::cleanup_recorded_servers();
         if let Some(root) = self.workspace.clone() {
             crate::agent::kilo::cleanup_orphans(&root);
             crate::agent::kilo::cleanup_servers_now(&root);
