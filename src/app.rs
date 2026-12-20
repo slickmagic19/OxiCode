@@ -3213,7 +3213,8 @@ _Exported from OxiCode_
                 match self.updater.phase {
                     crate::update::Phase::Available => self.updater.download(),
                     crate::update::Phase::Ready => {
-                        if self.updater.install() {
+                        let handoff = self.updater.install();
+                        if handoff {
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
                     }

@@ -431,12 +431,11 @@ pub fn set_light(on: bool) {
 }
 
 pub fn is_light() -> bool {
-    let light = match mode() {
+    match mode() {
         Mode::Light => true,
         Mode::Dark => false,
         Mode::System => !SYSTEM_DARK.load(std::sync::atomic::Ordering::Relaxed),
-    };
-    light
+    }
 }
 
 /// The palette every surface should paint with.

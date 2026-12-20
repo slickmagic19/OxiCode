@@ -37,13 +37,17 @@ fn helper_waits_swaps_and_relaunches() {
     oxicode::update::spawn_install_for(&exe, &staged, pid).expect("helper acknowledges");
 
     let started = Instant::now();
-    while blocker.try_wait().expect("wait blocker").is_none() && started.elapsed() < Duration::from_secs(20) {
+    while blocker.try_wait().expect("wait blocker").is_none()
+        && started.elapsed() < Duration::from_secs(20)
+    {
         std::thread::sleep(Duration::from_millis(50));
     }
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        let swapped = std::fs::read(&exe).map(|now| now != before).unwrap_or(false);
+        let swapped = std::fs::read(&exe)
+            .map(|now| now != before)
+            .unwrap_or(false);
         if swapped {
             break;
         }
