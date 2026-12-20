@@ -370,6 +370,11 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
     }
 }
 
+/// Row height shared by every inline run, code included.
+pub fn base_row_height(size: f32) -> f32 {
+    (size * 1.55).round()
+}
+
 pub fn render_inline(
     ui: &mut Ui,
     text: &str,
@@ -394,11 +399,9 @@ pub fn render_inline(
             InlineStyle::Italic => (font.clone(), theme.text_dim, background),
             InlineStyle::Link => (font.clone(), theme.syn_link, background),
         };
-        let line_h = if style == InlineStyle::Code {
-            base_size * 1.6
-        } else {
-            base_size * 1.55
-        };
+        // One line height for every run: a taller inline-code box would lift
+        // the snippet off the surrounding baseline.
+        let line_h = base_row_height(base_size);
         job.append(
             &text,
             0.0,

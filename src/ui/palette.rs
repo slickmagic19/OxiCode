@@ -1,7 +1,7 @@
 use crate::icons::{self, Icon};
 use crate::theme::{self, Theme};
 use crate::util::{fuzzy_indices, fuzzy_score, middle_ellipsis};
-use egui::{pos2, Color32, CornerRadius, Key, Margin, Order, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{pos2, Color32, CornerRadius, Key, Margin, RichText, Sense, Stroke, Ui, Vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PaletteMode {
@@ -18,6 +18,7 @@ pub enum Command {
     GotoLine,
     ShowGit,
     ToggleTerminal,
+    ToggleWrap,
     ReplaceInFile,
     CloseTab,
     ToggleSidebar,
@@ -63,6 +64,7 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Go to Line…", Command::GotoLine, "Ctrl+G"),
         ("Show Git Changes", Command::ShowGit, ""),
         ("Toggle Terminal", Command::ToggleTerminal, "Ctrl+J"),
+        ("Word Wrap", Command::ToggleWrap, "Alt+Z"),
         ("Replace in File…", Command::ReplaceInFile, "Ctrl+H"),
         ("Close Tab", Command::CloseTab, "Ctrl+W"),
         ("Toggle Sidebar", Command::ToggleSidebar, "Ctrl+B"),
@@ -160,7 +162,7 @@ pub fn show(
 
     // Scrim.
     egui::Area::new(egui::Id::unique("palette-scrim"))
-        .order(Order::Foreground)
+        .order(crate::ui::SCRIM_ORDER)
         .fixed_pos(pos2(0.0, 0.0))
         .interactable(true)
         .show(ctx, |ui| {
@@ -179,7 +181,7 @@ pub fn show(
             .min((screen.bottom() - 300.0).max(screen.top() + 24.0)),
     );
     egui::Area::new(egui::Id::unique("palette"))
-        .order(Order::Foreground)
+        .order(crate::ui::MODAL_ORDER)
         .fixed_pos(anchor)
         .interactable(true)
         .show(ctx, |ui| {

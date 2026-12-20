@@ -11,9 +11,18 @@ pub mod welcome;
 
 use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};
-use egui::{vec2, Color32, CornerRadius, Response, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{vec2, Color32, CornerRadius, Order, Response, RichText, Sense, Stroke, Ui, Vec2};
 
 /// Thin scrollbar that only thickens while the pointer is on the bar itself.
+///
+/// Scrims sit above the app, dialogs above their scrim.
+///
+/// egui paints areas of the same order in id order, so a dialog that shares
+/// its backdrop's order can land underneath it; dialogs therefore use the
+/// tooltip layer, which is always painted last.
+pub const SCRIM_ORDER: Order = Order::Foreground;
+pub const MODAL_ORDER: Order = Order::Tooltip;
+
 pub fn vscroll(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug) -> egui::ScrollArea {
     let rect = ui.available_rect_before_wrap();
     let on_bar = ui

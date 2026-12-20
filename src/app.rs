@@ -71,6 +71,7 @@ pub struct OxiApp {
     last_terminal_rect: egui::Rect,
     updater: crate::update::Updater,
     update_checked: bool,
+    saved_toast_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,6 +142,7 @@ impl OxiApp {
             settings_page: settings_view::Page::Appearance,
             updater: crate::update::Updater::new(),
             update_checked: false,
+            saved_toast_at: None,
             applied_font: settings.mono_size,
             applied_scale: settings.ui_scale,
             sidebar_open: settings.sidebar_open,
@@ -224,6 +226,19 @@ impl OxiApp {
             }
         }
         app
+    }
+
+    fn toggle_word_wrap(&mut self) {
+        self.settings.word_wrap = !self.settings.word_wrap;
+        self.settings.save();
+        self.toast(
+            if self.settings.word_wrap {
+                "Word wrap on"
+            } else {
+                "Word wrap off"
+            },
+            false,
+        );
     }
 
     fn toggle_terminal(&mut self) {
@@ -1322,6 +1337,9 @@ _Exported from OxiCode_
         if cmd && pressed(egui::Key::Comma) {
             self.settings_open = true;
         }
+        if alt && !cmd && pressed(egui::Key::Z) {
+            self.toggle_word_wrap();
+        }
         if cmd && pressed(egui::Key::J) {
             self.toggle_terminal();
         }
@@ -1386,6 +1404,7 @@ _Exported from OxiCode_
             C::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             C::ToggleAgent => self.agent_open = !self.agent_open,
             C::ToggleTerminal => self.toggle_terminal(),
+            C::ToggleWrap => self.toggle_word_wrap(),
             C::ShowGit => {
                 self.sidebar_open = true;
                 self.sidebar_view = SidebarView::Git;
@@ -2148,6 +2167,7 @@ _Exported from OxiCode_
                 font_size: self.settings.mono_size,
                 line_numbers: self.settings.show_line_numbers,
                 show_indents: true,
+                wrap: self.settings.word_wrap,
             };
             let out = editor_view::show(ui, &mut self.open[idx], theme::active(), &style);
             if out.save {
@@ -3011,7 +3031,7 @@ _Exported from OxiCode_
             });
 
         egui::Area::new(Id::unique("fs-prompt"))
-            .order(Order::Foreground)
+            .order(crate::ui::MODAL_ORDER)
             .fixed_pos(pos2(
                 screen.center().x - width / 2.0,
                 screen.center().y - 92.0,
@@ -3198,13 +3218,16 @@ _Exported from OxiCode_
                 self.applied_font = self.settings.mono_size;
                 self.applied_scale = self.settings.ui_scale;
                 self.settings.save();
+                self.saved_toast_at = Some(Instant::now());
             }
             if action.restart {
                 self.agent_cmd.send(Cmd::Restart);
                 self.agent.status = crate::agent::AgentStatus::Starting;
+                self.toast("Restarting the Kilo Code kernel…", false);
             }
             if action.refresh {
                 self.agent_cmd.send(Cmd::Refresh);
+                self.toast("Refreshing the model catalog…", false);
             }
             if action.check_updates {
                 self.updater.check();
@@ -3241,21 +3264,18 @@ _Exported from OxiCode_
                 self.agent_cmd.send(Cmd::SignOut);
                 self.agent.profile = None;
                 self.agent_open = true;
+                self.toast("Signed out of Kilo Code", false);
             }
             if action.test_sound {
                 crate::notify::play();
             }
             if action.add_model {
                 self.open_add_model(false);
+                self.settings_open = false;
             }
             if action.add_provider {
                 self.open_add_model(true);
-            }
-            if action.add_model {
-                self.open_add_model(false);
-            }
-            if action.add_provider {
-                self.open_add_model(true);
+                self.settings_open = false;
             }
             if action.close {
                 self.settings_open = false;
@@ -3280,7 +3300,7 @@ _Exported from OxiCode_
                         .rect_filled(rect, 0.0, Color32::from_black_alpha(130));
                 });
             egui::Area::new(Id::unique("close-modal"))
-                .order(Order::Foreground)
+                .order(crate::ui::MODAL_ORDER)
                 .fixed_pos(screen.center() - vec2(210.0, 80.0))
                 .show(ctx, |ui| {
                     Frame::new()
@@ -3352,7 +3372,7 @@ _Exported from OxiCode_
         }
         let mut dismiss: Option<usize> = None;
         egui::Area::new(Id::unique("toasts"))
-            .order(Order::Foreground)
+            .order(crate::ui::MODAL_ORDER)
             .anchor(
                 egui::Align2::RIGHT_BOTTOM,
                 vec2(
@@ -3556,8 +3576,34 @@ impl eframe::App for OxiApp {
             self.update_checked = true;
             self.updater.check();
         }
+        let phase_before = self.updater.phase.clone();
         if self.updater.poll() {
             ctx.request_repaint();
+            match (&phase_before, &self.updater.phase) {
+                (crate::update::Phase::Checking, crate::update::Phase::Available) => {
+                    let version = self
+                        .updater
+                        .release
+                        .as_ref()
+                        .map(|r| r.version.clone())
+                        .unwrap_or_default();
+                    self.toast(format!("OxiCode {version} is ready to install"), false);
+                }
+                (crate::update::Phase::Downloading, crate::update::Phase::Ready) => {
+                    self.toast("Update downloaded — restart to install", false);
+                }
+                (crate::update::Phase::Downloading, crate::update::Phase::Failed) => {
+                    let note = self.updater.note.clone();
+                    self.toast(format!("Update failed: {note}"), true);
+                }
+                _ => {}
+            }
+        }
+        if let Some(at) = self.saved_toast_at {
+            if at.elapsed() > Duration::from_millis(900) {
+                self.saved_toast_at = None;
+                self.toast("Settings saved", false);
+            }
         }
         let git_visible = self.sidebar_open && matches!(self.sidebar_view, SidebarView::Git);
         let git_stale = self

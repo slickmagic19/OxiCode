@@ -14,6 +14,58 @@ pub enum Picker {
     Reasoning,
 }
 
+/// One wrapped row of the prompt, matching the text field's own layout.
+const ROW_H: f32 = 19.5;
+/// Card padding above the text.
+const PAD_TOP: f32 = 8.0;
+/// Footer lane (chips, send control) plus the gap above it.
+const FOOTER_H: f32 = 44.0;
+/// A prompt taller than this scrolls inside the field instead of the panel.
+const MAX_ROWS: usize = 8;
+const MIN_ROWS: usize = 2;
+const PANEL_INSET: f32 = 14.0;
+const TEXT_INSET_LEFT: f32 = 16.0;
+const TEXT_INSET_RIGHT: f32 = 8.0;
+
+fn text_width(panel_w: f32) -> f32 {
+    (panel_w - PANEL_INSET * 2.0 - TEXT_INSET_LEFT - TEXT_INSET_RIGHT).max(60.0)
+}
+
+/// How many rows the prompt needs at this panel width, clamped to the card.
+fn rows_for(ctx: &egui::Context, text: &str, panel_w: f32) -> usize {
+    if text.trim().is_empty() {
+        return MIN_ROWS;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = text_width(panel_w);
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: crate::theme::ui_font(13.5),
+            color: Color32::WHITE,
+            ..Default::default()
+        },
+    );
+    let rows = ctx.fonts_mut(|f| f.layout_job(job)).rows.len();
+    rows.clamp(MIN_ROWS, MAX_ROWS)
+}
+
+/// Height of the card itself (attachments excluded).
+pub fn card_height(ctx: &egui::Context, state: &AgentUi, panel_w: f32) -> f32 {
+    PAD_TOP + rows_for(ctx, &state.composer, panel_w) as f32 * ROW_H + FOOTER_H
+}
+
+/// Total height the composer needs inside the panel, attachments included.
+pub fn height(ctx: &egui::Context, state: &AgentUi, panel_w: f32) -> f32 {
+    let strip = if state.attachments.is_empty() {
+        0.0
+    } else {
+        38.0
+    };
+    6.0 + strip + card_height(ctx, state, panel_w)
+}
+
 pub fn composer(
     ui: &mut Ui,
     data: &AgentData,
@@ -56,10 +108,12 @@ pub fn composer(
         top += 38.0;
     }
 
-    // The card itself: an exact rect, so the geometry can never drift.
+    // The card itself: an exact rect sized to the prompt, so a long draft grows
+    // the card instead of spilling over the chips and the send control.
+    let card_h = card_height(ui.ctx(), state, rect.width());
     let box_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 14.0, top),
-        egui::pos2(rect.right() - 14.0, top + 92.0),
+        egui::pos2(rect.left() + PANEL_INSET, top),
+        egui::pos2(rect.right() - PANEL_INSET, top + card_h),
     );
     ui.painter().rect(
         box_rect,
@@ -76,12 +130,14 @@ pub fn composer(
         egui::StrokeKind::Inside,
     );
 
-    let inner_left = box_rect.left() + 16.0;
-    let inner_right = box_rect.right() - 8.0;
+    let inner_left = box_rect.left() + TEXT_INSET_LEFT;
+    let inner_right = box_rect.right() - TEXT_INSET_RIGHT;
+    let rows = rows_for(ui.ctx(), &state.composer, rect.width());
     let text_rect = egui::Rect::from_min_max(
-        egui::pos2(inner_left, box_rect.top() + 8.0),
-        egui::pos2(inner_right, box_rect.top() + 50.0),
+        egui::pos2(inner_left, box_rect.top() + PAD_TOP),
+        egui::pos2(inner_right, box_rect.bottom() - FOOTER_H),
     );
+    let _ = rows;
     let mut text_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(text_rect)
@@ -166,13 +222,22 @@ pub fn composer(
         .agent_name
         .filter(|a| !a.is_empty())
         .unwrap_or("build");
+    let agent_label = super::upper_first(agent);
+    let account_w = match &data.profile {
+        Some(profile) => (account_width(ui, profile.display(), theme)).min(140.0),
+        None => sign_in_width(ui),
+    };
+    let reserved = 30.0 + 8.0 + account_w + 12.0;
+    let mut budget = (row_rect.width() - reserved).max(72.0);
+    let agent_w = chip_width(ui, &agent_label);
     let agent_chip = dd_chip(
         &mut row,
         Icon::Robot,
-        &super::upper_first(agent),
+        &agent_label,
         theme,
         state.picker == Some(Picker::Agent),
     );
+    budget -= agent_w + 8.0;
     if agent_chip.clicked() {
         state.picker = if state.picker == Some(Picker::Agent) {
             None
@@ -191,10 +256,11 @@ pub fn composer(
                 .to_string()
         })
         .unwrap_or_else(|| "Auto".to_string());
+    let model_text_w = (budget - CHIP_CHROME).clamp(24.0, 150.0);
     let model_chip = dd_chip(
         &mut row,
         Icon::Cpu,
-        &crate::design::ellipsize(&model_label, 150.0, 6.2),
+        &crate::design::ellipsize(&model_label, model_text_w, 6.2),
         theme,
         state.picker == Some(Picker::Model),
     );
@@ -206,10 +272,11 @@ pub fn composer(
         };
     }
     chip_rects.push((Picker::Model, model_chip.rect));
+    budget -= model_chip.rect.width() + 8.0;
     // The effort chip only exists for models that offer a choice; the label is
     // the level itself, with the sparkle carrying the meaning.
     let variants = variants_for(data, prefs.model);
-    if !variants.is_empty() {
+    if !variants.is_empty() && budget >= chip_width(ui, "Auto") {
         let current = prefs
             .reasoning
             .filter(|v| variants.iter().any(|x| x.eq_ignore_ascii_case(v)));
@@ -262,6 +329,36 @@ pub fn composer(
         send = true;
     }
     send
+}
+
+/// Width `dd_chip` will take for `label` (galley plus its icons and padding).
+const CHIP_CHROME: f32 = 54.0;
+
+fn chip_width(ui: &Ui, label: &str) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        crate::theme::ui_font(12.0),
+        Color32::WHITE,
+    );
+    galley.size().x.min(200.0) + CHIP_CHROME
+}
+
+fn account_width(ui: &Ui, name: &str, theme: &Theme) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        name.to_owned(),
+        crate::theme::ui_font(11.5),
+        theme.text_faint,
+    );
+    galley.size().x + 24.0
+}
+
+fn sign_in_width(ui: &Ui) -> f32 {
+    let galley = ui.painter().layout_no_wrap(
+        "Sign in".to_owned(),
+        crate::theme::ui_font(11.5),
+        Color32::WHITE,
+    );
+    galley.size().x + 26.0
 }
 
 /// Signed-in identity, quiet enough to live in the composer footer.
@@ -462,7 +559,7 @@ fn picker(
     let mut chosen: Option<AgentAction> = None;
     let pos = egui::pos2(anchor.left(), anchor.top() - 6.0);
     egui::Area::new(egui::Id::unique("composer-picker"))
-        .order(egui::Order::Foreground)
+        .order(crate::ui::MODAL_ORDER)
         .fixed_pos(pos)
         .pivot(egui::Align2::LEFT_BOTTOM)
         .show(ctx, |ui| {

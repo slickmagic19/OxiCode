@@ -219,7 +219,7 @@ timers, image attachments, auto-updates. The code stays small and auditable.
 ```sh
 cargo run --release          # build and launch
 cargo build --release        # target/release/oxicode.exe (~6.6 MB)
-cargo test                   # 126 unit + 5 transport + 9 UI + 3 update tests
+cargo test                   # 120 unit + 5 transport + 11 UI + 3 update tests
 ```
 
 The release profile uses `opt-level = "s"`, fat LTO, `codegen-units = 1`,

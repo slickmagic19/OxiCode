@@ -6,7 +6,7 @@ use crate::config::Settings;
 use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};
 use crate::update::{Phase, Updater};
-use egui::{pos2, vec2, Color32, CornerRadius, Layout, Margin, Order, RichText, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Ui};
 
 #[derive(Default)]
 pub struct SettingsAction {
@@ -105,14 +105,15 @@ pub fn show(
         update,
     } = view;
     let screen = ctx.content_rect();
-    let width = 780.0f32.min(screen.width() - 32.0);
+    let width = (screen.width() - 24.0).clamp(320.0, 780.0);
+    let compact = width < 640.0;
     let mut action = SettingsAction::default();
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         action.close = true;
     }
 
     egui::Area::new(egui::Id::unique("settings-scrim"))
-        .order(Order::Foreground)
+        .order(crate::ui::SCRIM_ORDER)
         .fixed_pos(pos2(0.0, 0.0))
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
@@ -123,9 +124,9 @@ pub fn show(
             }
         });
 
-    let modal_h = (screen.height() - 88.0).clamp(440.0, 720.0);
+    let modal_h = (screen.height() - 40.0).clamp(300.0, 720.0);
     egui::Area::new(egui::Id::unique("settings-modal"))
-        .order(Order::Foreground)
+        .order(crate::ui::MODAL_ORDER)
         .fixed_pos(pos2(
             screen.center().x - width / 2.0,
             screen.top() + ((screen.height() - modal_h) * 0.5).max(space::S),
@@ -175,32 +176,59 @@ pub fn show(
                     crate::ui::hline(ui, theme);
 
                     let body_h = ui.available_height();
+
+                    // A narrow window turns the sidebar into a tab strip on
+                    // top, so the page never gets squeezed into a sliver.
+                    if compact {
+                        ui.horizontal(|ui| {
+                            ui.add_space(space::M);
+                            crate::ui::hscroll(ui, "settings-nav-compact")
+                                .max_height(34.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = space::XS;
+                                        for candidate in Page::ALL {
+                                            if compact_tab(ui, candidate, *page, theme).clicked() {
+                                                *page = candidate;
+                                            }
+                                        }
+                                    });
+                                });
+                        });
+                        ui.add_space(space::S);
+                        crate::ui::hline(ui, theme);
+                    }
+
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        // Navigation
-                        let (nav_rect, _) =
-                            ui.allocate_exact_size(vec2(NAV_W, body_h), Sense::hover());
-                        ui.painter()
-                            .rect_filled(nav_rect, CornerRadius::ZERO, theme.bg);
-                        ui.painter().line_segment(
-                            [nav_rect.right_top(), nav_rect.right_bottom()],
-                            Stroke::new(1.0, theme.border),
-                        );
-                        let mut nav_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(nav_rect.shrink2(vec2(0.0, space::M)))
-                                .layout(Layout::top_down(egui::Align::Min)),
-                        );
-                        nav_ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                        nav_ui.add_space(space::XS);
-                        for candidate in Page::ALL {
-                            if nav_row(&mut nav_ui, candidate, *page, theme).clicked() {
-                                *page = candidate;
+                        if !compact {
+                            // Navigation
+                            let (nav_rect, _) =
+                                ui.allocate_exact_size(vec2(NAV_W, body_h), Sense::hover());
+                            ui.painter()
+                                .rect_filled(nav_rect, CornerRadius::ZERO, theme.bg);
+                            ui.painter().line_segment(
+                                [nav_rect.right_top(), nav_rect.right_bottom()],
+                                Stroke::new(1.0, theme.border),
+                            );
+                            let mut nav_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(nav_rect.shrink2(vec2(0.0, space::M)))
+                                    .layout(Layout::top_down(egui::Align::Min)),
+                            );
+                            nav_ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                            nav_ui.add_space(space::XS);
+                            for candidate in Page::ALL {
+                                if nav_row(&mut nav_ui, candidate, *page, theme).clicked() {
+                                    *page = candidate;
+                                }
                             }
                         }
 
                         // Content
-                        let content_w = width - NAV_W;
+                        let content_w = if compact { width } else { width - NAV_W };
+                        let gutter = if compact { space::M } else { space::XL };
                         crate::ui::vscroll(ui, "settings-page")
                             .max_height(body_h)
                             .auto_shrink([false, false])
@@ -208,9 +236,9 @@ pub fn show(
                                 ui.set_width(content_w);
                                 ui.add_space(space::L);
                                 ui.horizontal(|ui| {
-                                    ui.add_space(space::XL);
+                                    ui.add_space(gutter);
                                     ui.vertical(|ui| {
-                                        ui.set_width(content_w - space::XL * 2.0);
+                                        ui.set_width(content_w - gutter * 2.0);
                                         match *page {
                                             Page::Appearance => {
                                                 appearance(ui, settings, theme, &mut action)
@@ -244,6 +272,45 @@ pub fn show(
                 });
         });
     action
+}
+
+fn compact_tab(ui: &mut Ui, page: Page, current: Page, theme: &Theme) -> egui::Response {
+    let active = page == current;
+    let galley =
+        ui.painter()
+            .layout_no_wrap(page.label().to_owned(), theme::ui_font(12.0), theme.text);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 30.0, 28.0), Sense::click());
+    let fill = if active {
+        theme.surface_hi
+    } else if resp.hovered() {
+        theme.panel_soft
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(space::RADIUS_S), fill);
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(12.0, 12.0)),
+        page.icon(),
+        if active {
+            theme.accent
+        } else {
+            theme.text_faint
+        },
+        1.1,
+    );
+    ui.painter().text(
+        pos2(rect.left() + 24.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        page.label(),
+        theme::ui_font(12.0),
+        if active { theme.text } else { theme.text_dim },
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 fn nav_row(ui: &mut Ui, page: Page, current: Page, theme: &Theme) -> egui::Response {
@@ -305,7 +372,16 @@ fn group(ui: &mut Ui, theme: &Theme, title: &str, add: impl FnOnce(&mut Ui)) {
 
 fn row(ui: &mut Ui, theme: &Theme, label: &str, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.5).color(theme.text_dim));
+        let control_w = 168.0f32.min(ui.available_width() * 0.6);
+        let label_w = (ui.available_width() - control_w - space::S).max(40.0);
+        ui.add(
+            egui::Label::new(RichText::new(label).size(12.5).color(theme.text_dim))
+                .truncate()
+                .wrap_mode(egui::TextWrapMode::Truncate),
+        );
+        ui.scope(|ui| {
+            ui.set_max_width(label_w.max(40.0));
+        });
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| add(ui));
     });
 }
@@ -551,6 +627,13 @@ fn appearance(ui: &mut Ui, settings: &mut Settings, theme: &Theme, action: &mut 
             "Open Maximized",
             "Start OxiCode filling the screen. On by default.",
             &mut settings.maximized,
+        );
+        action.edited |= toggle(
+            ui,
+            theme,
+            "Word Wrap",
+            "Soft-wrap long lines in the editor. Alt+Z toggles it from anywhere.",
+            &mut settings.word_wrap,
         );
         action.edited |= toggle(
             ui,

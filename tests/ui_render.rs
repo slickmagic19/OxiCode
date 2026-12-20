@@ -125,6 +125,7 @@ fn editor_renders_with_syntax_and_gutter() {
         font_size: 12.5,
         line_numbers: true,
         show_indents: true,
+        wrap: false,
     };
     let output = frame(&ctx, size, |ui| {
         let out = editor_view::show(ui, &mut file, &DARK, &style);
@@ -204,6 +205,25 @@ fn agent_loading_state_fits_without_a_session() {
 }
 
 #[test]
+fn composer_grows_with_the_draft_and_stops_at_its_cap() {
+    let ctx = context();
+    let mut state = oxicode::ui::agent_panel::AgentUi::new();
+    let panel = 440.0;
+    let empty = oxicode::ui::agent_panel::composer::card_height(&ctx, &state, panel);
+    state.composer = "a short prompt".to_string();
+    let short = oxicode::ui::agent_panel::composer::card_height(&ctx, &state, panel);
+    state.composer = "a much longer prompt that keeps going and going so it has to wrap over a lot of rows in the composer card, more words here, and even more words to be sure it exceeds the minimum height by a wide margin, plus a final clause.".to_string();
+    let long = oxicode::ui::agent_panel::composer::card_height(&ctx, &state, panel);
+    state.composer = "word ".repeat(400);
+    let huge = oxicode::ui::agent_panel::composer::card_height(&ctx, &state, panel);
+    assert_eq!(short, empty, "a single line keeps the two-row card");
+    assert!(long > short, "long drafts grow the card");
+    assert!(huge > long, "more rows still grow it");
+    assert!(huge < 400.0, "the card stops before eating the panel");
+    assert!(huge <= 8.0 * 20.0 + 60.0, "capped at eight rows");
+}
+
+#[test]
 fn agent_signin_card_fits_at_minimum_width() {
     let ctx = context();
     let size = vec2(1000.0, 620.0);
@@ -243,6 +263,38 @@ fn agent_signin_card_fits_at_minimum_width() {
             });
     });
     assert_inside(&output, size);
+}
+
+#[test]
+fn editor_wraps_long_lines_when_asked() {
+    let ctx = context();
+    let size = vec2(900.0, 560.0);
+    let long = "let value = some_function(argument_one, argument_two, argument_three, argument_four, argument_five, argument_six, argument_seven);";
+    let mut file = OpenFile::new(Buffer::from_text(
+        None,
+        &format!(
+            "{long}
+{}
+",
+            long.repeat(2)
+        ),
+    ));
+    let style = EditorStyle {
+        font_size: 12.5,
+        line_numbers: true,
+        show_indents: true,
+        wrap: true,
+    };
+    let output = frame(&ctx, size, |ui| {
+        let _ = editor_view::show(ui, &mut file, &DARK, &style);
+    });
+    assert_inside(&output, size);
+    let layout = file.view.wrap_layout.as_ref().expect("wrap layout");
+    assert_eq!(layout.heights().len(), 3);
+    assert!(
+        layout.heights()[0] > 20.0,
+        "a long line wraps into more than one row"
+    );
 }
 
 #[test]

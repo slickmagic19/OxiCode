@@ -35,6 +35,7 @@ pub struct ViewState {
     pub replace_text: String,
     pub replace_focus: bool,
     max_col_cache: (u64, usize),
+    pub wrap_layout: Option<WrapLayout>,
 }
 
 impl Default for ViewState {
@@ -58,6 +59,7 @@ impl Default for ViewState {
             replace_text: String::new(),
             replace_focus: false,
             max_col_cache: (u64::MAX, 0),
+            wrap_layout: None,
         }
     }
 }
@@ -92,6 +94,175 @@ pub struct EditorStyle {
     pub font_size: f32,
     pub line_numbers: bool,
     pub show_indents: bool,
+    /// Soft wrap long lines to the viewport (`Alt+Z`).
+    pub wrap: bool,
+}
+
+/// Soft-wrap geometry for the whole buffer: where each line starts and how
+/// tall it is once wrapped, cached against the buffer revision and width.
+pub struct WrapLayout {
+    rev: u64,
+    width: f32,
+    size: f32,
+    tops: Vec<f32>,
+    heights: Vec<f32>,
+    total: f32,
+}
+
+impl WrapLayout {
+    /// Rows the wrapped buffer occupies, for tests and metrics.
+    pub fn heights(&self) -> &[f32] {
+        &self.heights
+    }
+}
+
+impl WrapLayout {
+    fn line_at(&self, y: f32) -> usize {
+        if self.tops.is_empty() {
+            return 0;
+        }
+        match self
+            .tops
+            .binary_search_by(|t| t.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        }
+    }
+}
+
+/// Lay out every line at `width` and remember where each one starts.
+fn build_wrap(
+    ctx: &egui::Context,
+    buffer: &Buffer,
+    font: &FontId,
+    width: f32,
+    size: f32,
+    row_h: f32,
+) -> WrapLayout {
+    let mut tops = Vec::with_capacity(buffer.line_count());
+    let mut heights = Vec::with_capacity(buffer.line_count());
+    let mut y = 0.0f32;
+    for line in 0..buffer.line_count() {
+        let chars = buffer.line_chars(line);
+        let text = expand_tabs(&chars, 4);
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = width;
+        job.append(
+            &text,
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: egui::Color32::WHITE,
+                line_height: Some(row_h),
+                ..Default::default()
+            },
+        );
+        let galley = ctx.fonts_mut(|f| f.layout_job(job));
+        let h = galley.size().y.max(row_h);
+        tops.push(y);
+        heights.push(h);
+        y += h;
+    }
+    WrapLayout {
+        rev: buffer.rev,
+        width,
+        size,
+        tops,
+        heights,
+        total: y,
+    }
+}
+
+/// Galley for one line, wrapped to `width` with syntax colours applied.
+#[allow(clippy::too_many_arguments)]
+fn line_galley(
+    ctx: &egui::Context,
+    buffer: &Buffer,
+    spans: &[Vec<Span>],
+    line: usize,
+    theme: &Theme,
+    font: &FontId,
+    row_h: f32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let chars = buffer.line_chars(line);
+    let map = char_map(&chars, 4);
+    let expanded = expand_tabs(&chars, 4);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width;
+    job.first_row_min_height = row_h;
+    let mut cursor = 0usize;
+    let push = |job: &mut egui::text::LayoutJob, text: &str, color: egui::Color32| {
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color,
+                line_height: Some(row_h),
+                ..Default::default()
+            },
+        );
+    };
+    for span in spans.get(line).map(|s| s.as_slice()).unwrap_or(&[]) {
+        if span.start >= chars.len() || span.end <= span.start {
+            continue;
+        }
+        let start = span.start.max(cursor).min(chars.len());
+        let end = span.end.min(chars.len());
+        if end <= start {
+            continue;
+        }
+        let s = map[start];
+        let e = if end >= chars.len() {
+            expanded.len()
+        } else {
+            map[end]
+        };
+        if s > cursor {
+            let plain: String = expanded.chars().skip(cursor).take(s - cursor).collect();
+            push(&mut job, &plain, theme.text);
+        }
+        let text: String = expanded.chars().skip(s).take(e.saturating_sub(s)).collect();
+        push(&mut job, &text, theme::syntax_color(theme, span.tok));
+        cursor = e;
+    }
+    if cursor < expanded.len() {
+        let rest: String = expanded.chars().skip(cursor).collect();
+        push(&mut job, &rest, theme.text);
+    }
+    ctx.fonts_mut(|f| f.layout_job(job))
+}
+
+/// Rectangles covering `from..to` (buffer columns) inside a wrapped galley.
+fn range_rows(
+    galley: &egui::Galley,
+    chars: &[char],
+    from: usize,
+    to: usize,
+) -> Vec<(f32, f32, f32, f32)> {
+    let map = char_map(chars, 4);
+    let from_c = map[from.min(chars.len())];
+    let to_c = map[to.min(chars.len())];
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    for row in &galley.rows {
+        let start = index;
+        let end = index + row.glyphs.len();
+        index = end;
+        let a = from_c.max(start);
+        let b = to_c.min(end);
+        if b > a {
+            let x0 = row.glyphs[a - start].pos.x;
+            let last = &row.glyphs[b - start - 1];
+            let x1 = last.pos.x + last.advance_width;
+            let y0 = row.glyphs[a - start].pos.y - last.font_ascent;
+            let y1 = y0 + row.glyphs[a - start].line_height;
+            out.push((x0, x1.max(x0 + 1.0), y0, y1));
+        }
+    }
+    out
 }
 
 pub struct EditorOutput {
@@ -129,6 +300,30 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
     );
     let view_h = text_rect.height().max(1.0);
     let view_w = text_rect.width().max(1.0);
+    let wrap_w = (view_w - 18.0).max(120.0);
+    let mut wrap = file.view.wrap_layout.take();
+    if style.wrap {
+        let stale = match &wrap {
+            Some(w) => {
+                w.rev != file.buffer.rev
+                    || (w.width - wrap_w).abs() > 0.5
+                    || w.size != style.font_size
+            }
+            None => true,
+        };
+        if stale {
+            wrap = Some(build_wrap(
+                ui.ctx(),
+                &file.buffer,
+                &font,
+                wrap_w,
+                style.font_size,
+                row_h,
+            ));
+        }
+    } else {
+        wrap = None;
+    }
 
     let now = ui.input(|i| i.time);
     let focused = ui.memory(|m| m.has_focus(id));
@@ -138,7 +333,10 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
 
     let line_h = row_h;
     let line_count = file.buffer.line_count();
-    let content_h = line_count as f32 * line_h + PAD_TOP * 2.0 + 24.0;
+    let content_h = match &wrap {
+        Some(w) => w.total + PAD_TOP * 2.0 + 24.0,
+        None => line_count as f32 * line_h + PAD_TOP * 2.0 + 24.0,
+    };
     let max_scroll_y = (content_h - view_h).max(0.0);
     if file.view.max_col_cache.0 != file.buffer.rev {
         let max_col = file
@@ -150,7 +348,11 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             .unwrap_or(0);
         file.view.max_col_cache = (file.buffer.rev, max_col);
     }
-    let content_w = file.view.max_col_cache.1 as f32 * char_w + 48.0;
+    let content_w = if wrap.is_some() {
+        view_w
+    } else {
+        file.view.max_col_cache.1 as f32 * char_w + 48.0
+    };
     let max_scroll_x = (content_w - view_w).max(0.0);
     let mut user_scrolled = false;
 
@@ -186,7 +388,20 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         let on_scrollbar = pointer.is_some_and(|p| p.x > rect.right() - 16.0);
         if resp.double_clicked() && !on_scrollbar {
             if let Some(p) = pointer {
-                let pos = hit_test(p, rect, text_rect, view, buffer, row_h, char_w);
+                let pos = hit_test(
+                    ui,
+                    p,
+                    text_rect,
+                    view,
+                    buffer,
+                    spans,
+                    theme,
+                    &font,
+                    row_h,
+                    char_w,
+                    wrap.as_ref(),
+                    wrap_w,
+                );
                 buffer.set_cursor(pos, false);
                 buffer.select_word();
                 view.last_input = now;
@@ -201,7 +416,20 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                         ((p.x - text_rect.left()) / text_rect.width().max(1.0)).clamp(0.0, 1.0);
                     view.scroll_x = frac * max_scroll_x;
                 } else {
-                    let pos = hit_test(p, rect, text_rect, view, buffer, row_h, char_w);
+                    let pos = hit_test(
+                        ui,
+                        p,
+                        text_rect,
+                        view,
+                        buffer,
+                        spans,
+                        theme,
+                        &font,
+                        row_h,
+                        char_w,
+                        wrap.as_ref(),
+                        wrap_w,
+                    );
                     let shift = ui.input(|i| i.modifiers.shift);
                     buffer.set_cursor(pos, shift);
                     let dbl = view
@@ -225,7 +453,20 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                         ((p.x - text_rect.left()) / text_rect.width().max(1.0)).clamp(0.0, 1.0);
                     view.scroll_x = frac * max_scroll_x;
                 } else {
-                    let pos = hit_test(p, rect, text_rect, view, buffer, row_h, char_w);
+                    let pos = hit_test(
+                        ui,
+                        p,
+                        text_rect,
+                        view,
+                        buffer,
+                        spans,
+                        theme,
+                        &font,
+                        row_h,
+                        char_w,
+                        wrap.as_ref(),
+                        wrap_w,
+                    );
                     buffer.set_cursor(pos, true);
                     view.last_input = now;
                 }
@@ -241,19 +482,30 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         let caret_moved = view.seen_cursor != Some(buffer.cursor);
         view.seen_cursor = Some(buffer.cursor);
         if focused && caret_moved && !on_scrollbar && !user_scrolled {
-            let cursor_y = buffer.cursor.line as f32 * line_h;
+            let cursor_y = match &wrap {
+                Some(w) => w.tops[buffer.cursor.line.min(w.tops.len().saturating_sub(1))],
+                None => buffer.cursor.line as f32 * line_h,
+            };
+            let cursor_span = match &wrap {
+                Some(w) => w.heights[buffer.cursor.line.min(w.heights.len().saturating_sub(1))],
+                None => line_h,
+            };
             if cursor_y - view.scroll_y < 0.0 {
                 view.scroll_y = cursor_y;
-            } else if cursor_y + line_h - view.scroll_y > view_h - 4.0 {
-                view.scroll_y = cursor_y + line_h - view_h + 4.0;
+            } else if cursor_y + cursor_span - view.scroll_y > view_h - 4.0 {
+                view.scroll_y = cursor_y + cursor_span - view_h + 4.0;
             }
-            let chars = buffer.line_chars(buffer.cursor.line);
-            let map = char_map(&chars, 4);
-            let cursor_x = map[buffer.cursor.col.min(chars.len())] as f32 * char_w;
-            if cursor_x - view.scroll_x < 0.0 {
-                view.scroll_x = cursor_x;
-            } else if cursor_x + char_w * 2.0 - view.scroll_x > view_w - 8.0 {
-                view.scroll_x = cursor_x + char_w * 2.0 - view_w + 8.0;
+            if wrap.is_none() {
+                let chars = buffer.line_chars(buffer.cursor.line);
+                let map = char_map(&chars, 4);
+                let cursor_x = map[buffer.cursor.col.min(chars.len())] as f32 * char_w;
+                if cursor_x - view.scroll_x < 0.0 {
+                    view.scroll_x = cursor_x;
+                } else if cursor_x + char_w * 2.0 - view.scroll_x > view_w - 8.0 {
+                    view.scroll_x = cursor_x + char_w * 2.0 - view_w + 8.0;
+                }
+            } else {
+                view.scroll_x = 0.0;
             }
         }
         view.scroll_y = view.scroll_y.clamp(0.0, max_scroll_y);
@@ -262,9 +514,23 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         find_matches(buffer, view);
 
         paint_editor(
-            ui, rect, text_rect, buffer, spans, view, theme, style, &font, char_w, row_h, focused,
+            ui,
+            rect,
+            text_rect,
+            buffer,
+            spans,
+            view,
+            theme,
+            style,
+            &font,
+            char_w,
+            row_h,
+            focused,
             now,
+            wrap.as_ref(),
+            wrap_w,
         );
+        view.wrap_layout = wrap;
 
         if view.find_open {
             find_bar(ui, file, theme, rect, text_rect, char_w, row_h, &mut out);
@@ -274,7 +540,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
     if content_h > view_h + 1.0 {
         editor_scrollbar(ui, rect, theme, &file.view, content_h, view_h);
     }
-    if content_w > view_w + 1.0 {
+    if content_w > view_w + 1.0 && file.view.wrap_layout.is_none() {
         editor_hscrollbar(ui, rect, text_rect, theme, &file.view, content_w, view_w);
     }
 
@@ -363,7 +629,16 @@ fn paint_editor(
     row_h: f32,
     focused: bool,
     now: f64,
+    wrap: Option<&WrapLayout>,
+    wrap_w: f32,
 ) {
+    if let Some(wrap) = wrap {
+        paint_wrapped(
+            ui, rect, text_rect, buffer, spans, view, theme, style, font, wrap, wrap_w, char_w,
+            focused, now,
+        );
+        return;
+    }
     let painter = ui.painter();
     let line_h = row_h;
     let text_painter = painter.with_clip_rect(text_rect);
@@ -464,6 +739,7 @@ fn paint_editor(
     // Indent guides.
     if style.show_indents {
         let guide = theme.border_soft;
+        #[allow(clippy::needless_range_loop)]
         for line in first..last {
             let chars = buffer.line_chars(line);
             let lead = chars
@@ -611,20 +887,228 @@ fn paint_editor(
     }
 }
 
+/// Painting for soft-wrapped buffers: every line is placed at its cached top,
+/// so selection, search hits, the caret and the gutter follow the wrapped rows.
+#[allow(clippy::too_many_arguments)]
+fn paint_wrapped(
+    ui: &Ui,
+    rect: Rect,
+    text_rect: Rect,
+    buffer: &Buffer,
+    spans: &[Vec<Span>],
+    view: &ViewState,
+    theme: &Theme,
+    style: &EditorStyle,
+    font: &FontId,
+    wrap: &WrapLayout,
+    wrap_w: f32,
+    char_w: f32,
+    focused: bool,
+    now: f64,
+) {
+    if wrap.tops.is_empty() {
+        return;
+    }
+    let painter = ui.painter();
+    let text_painter = painter.with_clip_rect(text_rect);
+    let row_h = ui.ctx().fonts_mut(|f| f.row_height(font)).max(10.0);
+    let first = wrap.line_at(view.scroll_y);
+    let last = (wrap.line_at(view.scroll_y + text_rect.height()) + 1).min(buffer.line_count());
+    let selection = buffer.selection();
+    let caret = buffer.cursor;
+    let brackets = bracket_pair(buffer, caret.line, caret.col);
+    let top_of = |line: usize| text_rect.top() + wrap.tops[line] - view.scroll_y;
+
+    if focused {
+        let top = top_of(caret.line);
+        let h = wrap.heights[caret.line];
+        painter.rect_filled(
+            Rect::from_min_max(pos2(text_rect.left(), top), pos2(rect.right(), top + h)),
+            0.0,
+            theme.line_hl,
+        );
+    }
+
+    for line in first..last {
+        let galley = line_galley(ui.ctx(), buffer, spans, line, theme, font, row_h, wrap_w);
+        let top = top_of(line);
+        let chars = buffer.line_chars(line);
+
+        if let Some((start, end)) = selection {
+            if line >= start.line && line <= end.line {
+                let from = if line == start.line { start.col } else { 0 };
+                let to = if line == end.line {
+                    end.col
+                } else {
+                    chars.len()
+                };
+                for (x0, x1, y0, y1) in range_rows(&galley, &chars, from, to) {
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            pos2(text_rect.left() + x0, top + y0),
+                            pos2(text_rect.left() + x1, top + y1),
+                        ),
+                        2.0,
+                        theme.selection,
+                    );
+                }
+            }
+        }
+
+        if view.find_open && !view.find_query.is_empty() {
+            for (idx, (start, end)) in view.find_matches.iter().enumerate() {
+                if start.line != line {
+                    continue;
+                }
+                let from = start.col;
+                let to = if end.line == line {
+                    end.col
+                } else {
+                    chars.len()
+                };
+                let color = if idx == view.find_index {
+                    Color32::from_rgba_unmultiplied(0x00, 0x7a, 0xff, 90)
+                } else {
+                    Color32::from_rgba_unmultiplied(0x00, 0x7a, 0xff, 32)
+                };
+                for (x0, x1, y0, y1) in range_rows(&galley, &chars, from, to) {
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            pos2(text_rect.left() + x0, top + y0),
+                            pos2(text_rect.left() + x1, top + y1),
+                        ),
+                        2.0,
+                        color,
+                    );
+                }
+            }
+        }
+
+        if let Some((a, b)) = brackets {
+            for p in [a, b] {
+                if p.line != line {
+                    continue;
+                }
+                for (x0, x1, y0, y1) in range_rows(&galley, &chars, p.col, p.col + 1) {
+                    let r = Rect::from_min_max(
+                        pos2(text_rect.left() + x0 - 1.0, top + y0),
+                        pos2(text_rect.left() + x1 + 1.0, top + y1),
+                    );
+                    painter.rect_filled(r, 2.0, theme.selection);
+                    painter.rect_stroke(
+                        r,
+                        2.0,
+                        Stroke::new(1.0, theme.accent.gamma_multiply(0.55)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+
+        text_painter.galley(pos2(text_rect.left(), top), galley.clone(), theme.text);
+
+        if focused && caret.line == line {
+            let blink = ((now - view.last_input) % 1.15) < 0.68;
+            if blink {
+                let map = char_map(&chars, 4);
+                let idx = map[caret.col.min(chars.len())];
+                let r = galley.pos_from_cursor(egui::text::CCursor::new(idx));
+                text_painter.rect_filled(
+                    Rect::from_min_size(
+                        pos2(text_rect.left() + r.min.x, top + r.min.y + 1.0),
+                        vec2(r.width().max(1.6), r.height() - 2.0),
+                    ),
+                    1.0,
+                    theme.accent,
+                );
+            }
+        }
+
+        if style.line_numbers {
+            let is_current = line == caret.line;
+            let color = if is_current {
+                theme.text_dim
+            } else {
+                theme.text_faint
+            };
+            let nf = theme::mono_font(style.font_size - 1.0);
+            let galley = painter.layout_no_wrap((line + 1).to_string(), nf, color);
+            let pos = pos2(
+                text_rect.left() - 10.0 - galley.size().x,
+                top + (row_h - galley.size().y) * 0.5,
+            );
+            painter
+                .with_clip_rect(Rect::from_min_max(
+                    rect.min,
+                    pos2(text_rect.left(), rect.bottom()),
+                ))
+                .galley(pos, galley, color);
+        }
+    }
+
+    if style.show_indents {
+        let guide = theme.border_soft;
+        for (line, height) in (first..last).zip(wrap.heights.iter().skip(first)) {
+            let chars = buffer.line_chars(line);
+            let lead = chars
+                .iter()
+                .take_while(|c| **c == ' ' || **c == '\t')
+                .count();
+            let map = char_map(&chars, 4);
+            let width = map[lead];
+            let top = top_of(line);
+            let mut col = 4;
+            while col < width {
+                let x = text_rect.left() + col as f32 * char_w;
+                painter.line_segment(
+                    [pos2(x, top + 2.0), pos2(x, top + height - 2.0)],
+                    Stroke::new(1.0, guide),
+                );
+                col += 4;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn hit_test(
+    ui: &Ui,
     pointer: egui::Pos2,
-    _rect: Rect,
     text_rect: Rect,
     view: &ViewState,
     buffer: &Buffer,
+    spans: &[Vec<Span>],
+    theme: &Theme,
+    font: &FontId,
     row_h: f32,
     char_w: f32,
+    wrap: Option<&WrapLayout>,
+    wrap_w: f32,
 ) -> Pos {
     let local_y = pointer.y - text_rect.top() + view.scroll_y;
-    let line = ((local_y / row_h).floor().max(0.0) as usize).min(buffer.line_count() - 1);
+    let line = match wrap {
+        Some(w) => w.line_at(local_y),
+        None => (local_y / row_h).floor().max(0.0) as usize,
+    }
+    .min(buffer.line_count().saturating_sub(1));
     let chars = buffer.line_chars(line);
-    let target = ((pointer.x - text_rect.left() + view.scroll_x) / char_w).max(0.0);
     let map = char_map(&chars, 4);
+    if let Some(w) = wrap {
+        let galley = line_galley(ui.ctx(), buffer, spans, line, theme, font, row_h, wrap_w);
+        let local = egui::vec2(
+            pointer.x - text_rect.left(),
+            local_y - w.tops.get(line).copied().unwrap_or(0.0),
+        );
+        let target: usize = galley.cursor_from_pos(local).index.into();
+        let mut best = 0usize;
+        for (i, &m) in map.iter().enumerate().take(chars.len() + 1) {
+            if m <= target {
+                best = i;
+            }
+        }
+        return Pos::new(line, best);
+    }
+    let target = ((pointer.x - text_rect.left() + view.scroll_x) / char_w).max(0.0);
     let mut best = 0usize;
     for (i, &m) in map.iter().enumerate().take(chars.len() + 1) {
         if m as f32 <= target + 0.5 {

@@ -4,7 +4,7 @@
 //! cards), a changes section with Keep / Reject, and the undocked composer.
 
 mod changes;
-mod composer;
+pub mod composer;
 mod style;
 mod tabs;
 mod transcript;
@@ -251,11 +251,8 @@ pub fn show(
 
     let mut bottom = avail.bottom();
 
-    // 1) Composer on the floor.
-    let mut composer_h = 114.0;
-    if !state.attachments.is_empty() {
-        composer_h += 38.0;
-    }
+    // 1) Composer on the floor, as tall as the draft needs.
+    let composer_h = composer::height(ui.ctx(), state, avail.width());
     let composer_rect = egui::Rect::from_min_max(
         egui::pos2(avail.left(), bottom - composer_h),
         egui::pos2(avail.right(), bottom),
@@ -274,8 +271,8 @@ pub fn show(
         };
         let h = 12.0 + 28.0 + list_h + 6.0;
         let rect = egui::Rect::from_min_max(
-            egui::pos2(avail.left(), bottom - h),
-            egui::pos2(avail.right(), bottom),
+            egui::pos2(avail.left() + 14.0, bottom - h),
+            egui::pos2(avail.right() - 14.0, bottom),
         );
         bottom -= h;
         let mut child = child_ui(ui, rect);
@@ -381,6 +378,7 @@ pub fn show(
             ui.add_space(26.0);
         });
         pin_bar(ui, list_rect, data, state, theme, &out);
+        jump_to_latest(ui, list_rect, state, theme, &out);
     }
 
     // 9) Composer.
@@ -393,6 +391,79 @@ pub fn show(
         lightbox(ui.ctx(), state, theme);
     }
     actions
+}
+
+/// Floating "jump to latest" control, shown whenever the view is scrolled away
+/// from the newest message.
+fn jump_to_latest(
+    ui: &mut Ui,
+    list_rect: egui::Rect,
+    state: &mut AgentUi,
+    theme: &Theme,
+    out: &egui::scroll_area::ScrollAreaOutput<()>,
+) {
+    let max_offset = (out.content_size.y - out.inner_rect.height()).max(0.0);
+    if out.state.clamped_offset().y >= max_offset - 8.0 {
+        return;
+    }
+    let size = 30.0;
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(
+            list_rect.right() - size - 16.0,
+            list_rect.bottom() - size - 12.0,
+        ),
+        egui::Vec2::splat(size),
+    );
+    let resp = ui.interact(
+        rect,
+        egui::Id::unique("agent-jump-latest"),
+        egui::Sense::click(),
+    );
+    let hover = resp.hovered();
+    ui.painter().circle_filled(
+        rect.center(),
+        size / 2.0,
+        if hover {
+            theme.surface_hi
+        } else {
+            theme.surface
+        },
+    );
+    ui.painter().circle_stroke(
+        rect.center(),
+        size / 2.0,
+        egui::Stroke::new(
+            1.0,
+            if hover {
+                theme.accent
+            } else {
+                theme.border_strong
+            },
+        ),
+    );
+    crate::icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(14.0)),
+        crate::icons::Icon::ArrowDown,
+        if hover {
+            theme.accent_text
+        } else {
+            theme.text_dim
+        },
+        1.1,
+    );
+    if hover {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        state.stick_bottom = true;
+        state.chat_scroll = Some(f32::MAX / 4.0);
+    }
+    resp.on_hover_text(
+        egui::RichText::new("Jump to latest")
+            .size(11.0)
+            .color(theme.text_dim),
+    );
 }
 
 /// The question that owns the visible part of the transcript, pinned to the top
@@ -844,7 +915,7 @@ fn lightbox(ctx: &egui::Context, state: &mut AgentUi, theme: &Theme) {
     let screen = ctx.content_rect();
     let mut clicked = false;
     egui::Area::new(egui::Id::unique("img-lightbox"))
-        .order(egui::Order::Foreground)
+        .order(crate::ui::MODAL_ORDER)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
