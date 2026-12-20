@@ -1,0 +1,3991 @@
+use crate::agent::{self, types::RunStatus, Cmd, Ev};
+use crate::config::Settings;
+use crate::design;
+use crate::editor::{Buffer, Pos};
+use crate::fs_ops::{self, SearchHit};
+use crate::icons::{self, Icon};
+use crate::theme::{self, space};
+use crate::ui::agent_panel::{self, AgentAction, AgentData, AgentUi};
+use crate::ui::editor_view::{self, EditorStyle, OpenFile};
+use crate::ui::explorer::{self, FsAction, SearchState, TreeState};
+use crate::ui::palette::{self, PaletteAction, PaletteMode, PaletteState};
+use crate::ui::{settings_view, welcome};
+use egui::{
+    pos2, vec2, Align, Color32, CornerRadius, Frame, Id, Label, Layout, Margin, Order, RichText,
+    Sense, Stroke, Ui, ViewportCommand,
+};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+pub struct OxiApp {
+    settings: Settings,
+    workspace: Option<PathBuf>,
+    index: Vec<String>,
+    index_pending: bool,
+    jobs_tx: Sender<JobResult>,
+    jobs_rx: Receiver<JobResult>,
+    open: Vec<OpenFile>,
+    active: Option<usize>,
+    tree: TreeState,
+    sidebar_view: SidebarView,
+    search: SearchState,
+    git: crate::ui::git_view::GitUi,
+    creating: Option<NewEntry>,
+    fs_prompt: Option<FsPrompt>,
+    add_model: Option<crate::ui::add_model::AddModelState>,
+    agent: AgentData,
+    agent_ui: AgentUi,
+    agent_cmd: agent::WorkerHandle,
+    agent_rx: Receiver<Ev>,
+    palette: PaletteState,
+    settings_open: bool,
+    settings_page: settings_view::Page,
+    window_focused: bool,
+    attention: bool,
+    closed_tabs: Vec<(std::path::PathBuf, crate::editor::Pos)>,
+    last_watch: Instant,
+    last_recovery: Instant,
+    pending_recovery: Vec<(std::path::PathBuf, String)>,
+    goto: Option<String>,
+    rename_session: Option<(String, String)>,
+    rename_focus: bool,
+    terminal: crate::ui::terminal_view::TerminalUi,
+    toasts: Vec<Toast>,
+    sidebar_open: bool,
+    agent_open: bool,
+    close_confirm: Option<usize>,
+    pending_discard: Option<String>,
+    diff_view: Option<(String, String)>,
+    applied_font: f32,
+    applied_scale: f32,
+    sidebar_width: f32,
+    agent_width: f32,
+    title: String,
+    started: Instant,
+    pending_session_focus: bool,
+    fitted_window: bool,
+    drag_edge: Option<DragEdge>,
+    last_agent_rect: egui::Rect,
+    last_sidebar_rect: egui::Rect,
+    last_terminal_rect: egui::Rect,
+    updater: crate::update::Updater,
+    update_checked: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragEdge {
+    Sidebar,
+    Agent,
+    Terminal,
+}
+
+enum JobResult {
+    Index(Vec<String>),
+    Search(Vec<SearchHit>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarView {
+    Files,
+    Search,
+    Git,
+}
+
+struct Toast {
+    text: String,
+    error: bool,
+    at: Instant,
+}
+
+struct NewEntry {
+    is_dir: bool,
+    name: String,
+    parent: PathBuf,
+    focus: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    Rename,
+    Delete,
+}
+
+struct FsPrompt {
+    kind: PromptKind,
+    target: PathBuf,
+    value: String,
+}
+
+impl OxiApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let settings = Settings::load();
+        theme::install_fonts(&cc.egui_ctx);
+        if let Some(system) = cc.egui_ctx.system_theme() {
+            theme::set_system_dark(system == egui::Theme::Dark);
+        }
+        theme::set_accent(settings.accent());
+        theme::set_mode(settings.mode());
+        theme::apply_style(&cc.egui_ctx, settings.mono_size, settings.ui_scale);
+        crate::clipboard::watch_paste(cc.egui_ctx.clone());
+        crate::agent::kilo::cleanup_recorded_servers();
+        let terminal_height = settings.terminal_height;
+        let terminal_visible = settings.terminal_visible;
+        let pending_recovery = crate::recovery::take_pending(
+            settings.last_folder.as_deref().map(std::path::Path::new),
+        );
+        let (jobs_tx, jobs_rx) = channel();
+        let (ev_tx, agent_rx) = channel();
+        let agent_cmd = agent::spawn(ev_tx);
+        let mut app = Self {
+            settings_page: settings_view::Page::Appearance,
+            updater: crate::update::Updater::new(),
+            update_checked: false,
+            applied_font: settings.mono_size,
+            applied_scale: settings.ui_scale,
+            sidebar_open: settings.sidebar_open,
+            agent_open: settings.agent_open,
+            sidebar_width: design::clamp_sidebar_width(settings.sidebar_width),
+            agent_width: design::clamp_agent_width(settings.agent_width),
+            settings,
+            workspace: None,
+            index: Vec::new(),
+            index_pending: false,
+            jobs_tx,
+            jobs_rx,
+            open: Vec::new(),
+            active: None,
+            tree: TreeState::default(),
+            sidebar_view: SidebarView::Files,
+            search: SearchState::default(),
+            git: crate::ui::git_view::GitUi::default(),
+            creating: None,
+            fs_prompt: None,
+            add_model: None,
+            agent: AgentData::default(),
+            agent_ui: AgentUi::new(),
+            agent_cmd,
+            agent_rx,
+            palette: PaletteState::default(),
+            settings_open: false,
+            window_focused: true,
+            attention: false,
+            closed_tabs: Vec::new(),
+            last_watch: Instant::now(),
+            last_recovery: Instant::now(),
+            pending_recovery,
+            goto: None,
+            rename_session: None,
+            rename_focus: false,
+            terminal: crate::ui::terminal_view::TerminalUi::new(terminal_height),
+            toasts: Vec::new(),
+            close_confirm: None,
+            pending_discard: None,
+            diff_view: None,
+            title: String::new(),
+            started: Instant::now(),
+            pending_session_focus: false,
+            fitted_window: false,
+            drag_edge: None,
+            last_agent_rect: egui::Rect::NOTHING,
+            last_sidebar_rect: egui::Rect::NOTHING,
+            last_terminal_rect: egui::Rect::NOTHING,
+        };
+
+        let restore_root = app.settings.initial_folder();
+        let restore_files = app.settings.open_files.clone();
+        let restore_active = app.settings.active_file.clone();
+        if terminal_visible {
+            let cwd = restore_root
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            app.terminal.open(&cwd);
+        }
+        if let Some(root) = restore_root {
+            app.set_workspace(root, false);
+            for rel in restore_files {
+                let path = app.workspace.clone().unwrap_or_default().join(&rel);
+                if path.is_file() {
+                    app.open_file(path, None, None);
+                }
+            }
+            if let Some(rel) = restore_active {
+                if let Some(root) = app.workspace.clone() {
+                    let path = root.join(rel);
+                    if let Some(i) = app
+                        .open
+                        .iter()
+                        .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+                    {
+                        app.active = Some(i);
+                    }
+                }
+            }
+        }
+        app
+    }
+
+    fn toggle_terminal(&mut self) {
+        if self.terminal.visible {
+            self.terminal.close();
+        } else {
+            let cwd = self
+                .workspace
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            self.terminal.open(&cwd);
+        }
+        self.settings.terminal_visible = self.terminal.visible;
+    }
+
+    fn refresh_git(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        self.git.status = crate::git::status(&root);
+        if self.git.last_refresh.is_none() {
+            crate::agent::kilo::cleanup_stale_servers(&root);
+        }
+        self.git.last_refresh = Some(Instant::now());
+    }
+
+    fn git_action(&mut self, action: impl FnOnce(&std::path::Path) -> Result<(), String>) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        match action(&root) {
+            Ok(()) => self.refresh_git(),
+            Err(err) => self.toast(err, true),
+        }
+    }
+
+    fn poll_recovery(&mut self) {
+        if self.last_recovery.elapsed() < Duration::from_secs(15) {
+            return;
+        }
+        self.last_recovery = Instant::now();
+        self.refresh_recovery();
+    }
+
+    fn refresh_recovery(&mut self) {
+        let Some(ws) = self.workspace.clone() else {
+            return;
+        };
+        let files: Vec<(std::path::PathBuf, String)> = self
+            .open
+            .iter()
+            .filter(|f| f.buffer.dirty)
+            .filter_map(|f| f.buffer.path.clone().map(|p| (p, f.buffer.text())))
+            .collect();
+        if files.is_empty() {
+            crate::recovery::clear();
+        } else {
+            crate::recovery::save(&ws, &files);
+        }
+    }
+
+    fn apply_recovery(&mut self) {
+        if self.pending_recovery.is_empty() || self.workspace.is_none() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_recovery);
+        let mut restored = 0usize;
+        for (path, text) in pending {
+            self.open_file(path.clone(), None, None);
+            if let Some(idx) = self
+                .open
+                .iter()
+                .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+            {
+                if self.open[idx].buffer.text() != text {
+                    self.open[idx].buffer.reload(&text);
+                    self.open[idx].buffer.dirty = true;
+                    restored += 1;
+                }
+            }
+        }
+        if restored > 0 {
+            self.toast(
+                format!(
+                    "Recovered {restored} unsaved file{}",
+                    if restored == 1 { "" } else { "s" }
+                ),
+                false,
+            );
+        }
+    }
+
+    fn poll_disk(&mut self) {
+        if self.last_watch.elapsed() < Duration::from_millis(2000) {
+            return;
+        }
+        self.last_watch = Instant::now();
+        for idx in 0..self.open.len() {
+            let Some(path) = self.open[idx].buffer.path.clone() else {
+                continue;
+            };
+            let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if self.open[idx].disk_mtime.is_some_and(|m| m == mtime) {
+                continue;
+            }
+            let first_seen = self.open[idx].disk_mtime.is_none();
+            self.open[idx].disk_mtime = Some(mtime);
+            if first_seen {
+                continue;
+            }
+            if self.open[idx].buffer.dirty {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.toast(format!("{name} changed on disk — keep or reload"), false);
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                self.open[idx].buffer.reload(&text);
+            }
+        }
+    }
+
+    fn export_chat(&mut self) {
+        if self.agent.messages.is_empty() {
+            self.toast("Nothing to export yet", false);
+            return;
+        }
+        let title = self
+            .agent
+            .active_title()
+            .filter(|t| !t.is_empty())
+            .unwrap_or("OxiCode chat")
+            .to_string();
+        let mut body = format!(
+            "# {title}
+
+_Exported from OxiCode_
+"
+        );
+        for msg in &self.agent.messages {
+            let who = if msg.is_user() {
+                "You"
+            } else if msg.is_assistant() {
+                "OxiCode"
+            } else {
+                continue;
+            };
+            let text = msg.plain_text();
+            if text.trim().is_empty() {
+                continue;
+            }
+            body.push_str(&format!(
+                "
+## {who}
+
+{text}
+"
+            ));
+        }
+        let slug: String = title
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-').to_string();
+        let slug = if slug.is_empty() {
+            "chat".to_string()
+        } else {
+            slug
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dir = self
+            .workspace
+            .clone()
+            .or_else(|| Some(crate::config::Settings::dir()));
+        let Some(dir) = dir else {
+            self.toast("No folder available to export into", true);
+            return;
+        };
+        let path = dir.join(format!("{slug}-{stamp}.md"));
+        match crate::fs_ops::write_text(&path, &body) {
+            Ok(()) => {
+                let shown = crate::util::display_path(&path, self.workspace.as_deref());
+                self.toast(format!("Exported conversation to {shown}"), false);
+            }
+            Err(e) => self.toast(format!("Export failed: {e}"), true),
+        }
+    }
+
+    fn wants_notification(&self) -> bool {
+        self.settings.notifications
+            && (!self.settings.notify_only_unfocused || !self.window_focused)
+    }
+
+    fn ping_window(&mut self) {
+        if !self.window_focused {
+            self.attention = true;
+        }
+    }
+
+    fn toast(&mut self, text: impl Into<String>, error: bool) {
+        let mut text = text.into();
+        let mut lines: Vec<&str> = text.lines().take(4).collect();
+        if text.lines().count() > 4 {
+            lines.push("…");
+        }
+        text = lines.join(
+            "
+",
+        );
+        if text.chars().count() > 320 {
+            let cut: String = text.chars().take(317).collect();
+            text = format!("{cut}…");
+        }
+        self.toasts.push(Toast {
+            text,
+            error,
+            at: Instant::now(),
+        });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn workspace_name(&self) -> String {
+        self.workspace
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "No folder".to_string())
+    }
+
+    fn set_workspace(&mut self, root: PathBuf, remember: bool) {
+        self.workspace = Some(root.clone());
+        self.open.clear();
+        self.active = None;
+        self.tree = TreeState::default();
+        self.index.clear();
+        self.search = SearchState::default();
+        self.git = crate::ui::git_view::GitUi::default();
+        if self.terminal.visible {
+            self.terminal.restart(&root);
+        }
+        self.title.clear();
+        if remember {
+            self.settings.remember_folder(&root);
+            self.settings.open_files.clear();
+            self.settings.active_file = None;
+            self.settings.save();
+        }
+        self.settings.sidebar_open = self.sidebar_open;
+        self.index_pending = false;
+        self.agent_cmd.send(Cmd::Init {
+            root: root.clone(),
+            kilo_bin: self.settings.kilo_bin.clone(),
+        });
+        if remember {
+            self.toast(format!("Opened {}", root.display()), false);
+        }
+    }
+
+    fn ensure_index(&mut self) {
+        if !self.index.is_empty() || self.index_pending {
+            return;
+        }
+        if let Some(root) = self.workspace.clone() {
+            self.index_pending = true;
+            let tx = self.jobs_tx.clone();
+            std::thread::spawn(move || {
+                let files = fs_ops::index_files(&root, fs_ops::MAX_INDEX_FILES);
+                let _ = tx.send(JobResult::Index(files));
+            });
+        }
+    }
+
+    fn choose_folder(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Open folder in OxiCode")
+            .pick_folder()
+        {
+            self.set_workspace(dir, true);
+        }
+    }
+
+    fn open_file(&mut self, path: PathBuf, line: Option<usize>, col: Option<usize>) {
+        if let Some(idx) = self
+            .open
+            .iter()
+            .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+        {
+            self.active = Some(idx);
+            if let Some(line) = line {
+                self.goto(idx, line, col.unwrap_or(1));
+            }
+            return;
+        }
+        match fs_ops::read_text(&path) {
+            Ok(text) => {
+                if let Some(root) = self.workspace.as_ref() {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        let rel = rel
+                            .to_string_lossy()
+                            .replace(std::path::MAIN_SEPARATOR, "/");
+                        self.settings.remember_file(&rel);
+                    }
+                }
+                let buffer = Buffer::from_text(Some(path.clone()), &text);
+                self.open.push(OpenFile::new(buffer));
+                let idx = self.open.len() - 1;
+                self.active = Some(idx);
+                self.remember_open_files();
+                if let Some(line) = line {
+                    self.goto(idx, line, col.unwrap_or(1));
+                }
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    fn goto(&mut self, idx: usize, line: usize, col: usize) {
+        if let Some(file) = self.open.get_mut(idx) {
+            let line = line.saturating_sub(1).min(file.buffer.line_count() - 1);
+            let col = col.saturating_sub(1);
+            file.buffer.set_cursor(Pos::new(line, col), false);
+            file.view.scroll_y = (line.saturating_sub(4)) as f32 * (self.settings.mono_size * 1.65);
+            file.view.scroll_x = 0.0;
+        }
+    }
+
+    fn remember_open_files(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        self.settings.open_files = self
+            .open
+            .iter()
+            .filter_map(|f| f.buffer.path.as_ref())
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| p.to_string_lossy().to_string())
+            })
+            .collect();
+        self.settings.active_file = self
+            .active
+            .and_then(|i| self.open.get(i))
+            .and_then(|f| f.buffer.path.as_ref())
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| p.to_string_lossy().to_string())
+            });
+        self.settings.save();
+    }
+
+    fn save_tab(&mut self, idx: usize) -> bool {
+        let Some(file) = self.open.get_mut(idx) else {
+            return false;
+        };
+        let Some(path) = file.buffer.path.clone() else {
+            return false;
+        };
+        match fs_ops::write_text(&path, &file.buffer.text()) {
+            Ok(()) => {
+                file.buffer.mark_saved();
+                file.disk_mtime = std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.toast(format!("Saved {name}"), false);
+                self.tree.invalidate();
+                self.refresh_recovery();
+                true
+            }
+            Err(e) => {
+                self.toast(format!("Save failed: {e}"), true);
+                false
+            }
+        }
+    }
+
+    fn save_active(&mut self) {
+        if let Some(idx) = self.active {
+            self.save_tab(idx);
+        }
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if idx >= self.open.len() {
+            return;
+        }
+        let removed = self.open.remove(idx);
+        if let Some(path) = removed.buffer.path.clone() {
+            self.closed_tabs.push((path, removed.buffer.cursor));
+            if self.closed_tabs.len() > 24 {
+                self.closed_tabs.remove(0);
+            }
+        }
+        self.active = match self.active {
+            Some(a) if a == idx => {
+                if self.open.is_empty() {
+                    None
+                } else {
+                    Some(a.min(self.open.len() - 1))
+                }
+            }
+            Some(a) if a > idx => Some(a - 1),
+            other => other,
+        };
+        self.remember_open_files();
+    }
+
+    fn reopen_closed(&mut self) {
+        if let Some((path, cursor)) = self.closed_tabs.pop() {
+            if path.exists() {
+                self.open_file(path, Some(cursor.line + 1), Some(cursor.col));
+            } else {
+                self.toast("That file no longer exists", true);
+            }
+        } else {
+            self.toast("No recently closed tabs", false);
+        }
+    }
+
+    fn save_all(&mut self) {
+        let mut saved = 0usize;
+        for idx in 0..self.open.len() {
+            if self.open[idx].buffer.dirty && self.save_tab(idx) {
+                saved += 1;
+            }
+        }
+        if saved > 0 {
+            self.toast(
+                format!("Saved {saved} file{}", if saved == 1 { "" } else { "s" }),
+                false,
+            );
+        }
+    }
+
+    fn request_close(&mut self, idx: usize) {
+        match self.open.get(idx) {
+            Some(f) if f.buffer.dirty => self.close_confirm = Some(idx),
+            Some(_) => self.close_tab(idx),
+            None => {}
+        }
+    }
+
+    fn run_search(&mut self) {
+        self.search.running = true;
+        self.search.searched = true;
+        let (Some(root), q) = (self.workspace.clone(), self.search.query.clone()) else {
+            return;
+        };
+        if q.trim().is_empty() {
+            self.search.results.clear();
+            self.search.running = false;
+            return;
+        }
+        let tx = self.jobs_tx.clone();
+        let case = self.search.case;
+        let whole = self.search.whole_word;
+        let regex = self.search.regex;
+        self.search.regex_error = None;
+        if regex {
+            if let Err(err) = regex_lite::Regex::new(&q) {
+                self.search.regex_error = Some(format!("Invalid pattern: {err}"));
+                self.search.results.clear();
+                self.search.running = false;
+                return;
+            }
+        }
+        std::thread::spawn(move || {
+            let hits = fs_ops::search_files(&root, &q, case, whole, regex, 400);
+            let _ = tx.send(JobResult::Search(hits));
+        });
+    }
+
+    fn open_palette(&mut self, mode: PaletteMode) {
+        if mode == PaletteMode::Files {
+            self.ensure_index();
+        }
+        self.palette.open = true;
+        self.palette.mode = mode;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.palette.focus = true;
+    }
+
+    fn poll_jobs(&mut self) {
+        while let Ok(job) = self.jobs_rx.try_recv() {
+            match job {
+                JobResult::Index(mut files) => {
+                    files.shrink_to_fit();
+                    self.index = files;
+                    self.index_pending = false;
+                }
+                JobResult::Search(hits) => {
+                    self.search.results = hits;
+                    self.search.running = false;
+                }
+            }
+        }
+    }
+
+    fn poll_agent(&mut self) {
+        while let Ok(ev) = self.agent_rx.try_recv() {
+            match ev {
+                Ev::Status(status) => {
+                    let was_ready = self.agent.ready();
+                    self.agent.status = status;
+                    if !was_ready && self.agent.ready() {
+                        if self.settings.model.is_none() {
+                            let all = &self.agent.models;
+                            if let Some(m) = all
+                                .iter()
+                                .find(|m| m.model_id.contains("auto"))
+                                .or_else(|| {
+                                    all.iter().find(|m| m.label.to_lowercase().contains("free"))
+                                })
+                                .or_else(|| all.first())
+                            {
+                                self.settings.model = Some(m.choice());
+                            }
+                        }
+                        if self.settings.agent.is_none() {
+                            let names: Vec<String> =
+                                self.agent.agents.iter().map(|a| a.name.clone()).collect();
+                            self.settings.agent = if names.iter().any(|n| n == "build") {
+                                Some("build".into())
+                            } else {
+                                names.into_iter().next()
+                            };
+                        }
+                    }
+                }
+                Ev::Connected(ok) => self.agent.connected = ok,
+                Ev::Notice(text) => self.toast(text, false),
+                Ev::SignIn { url, code } => {
+                    self.agent.signin.waiting = true;
+                    self.agent.signin.error = None;
+                    if url.is_some() {
+                        self.agent.signin.url = url;
+                    }
+                    if code.is_some() {
+                        self.agent.signin.code = code;
+                    }
+                }
+                Ev::SignedIn => {
+                    self.agent.signin = crate::agent::types::SignInState::default();
+                    self.toast("Signed in to Kilo Code", false);
+                    self.agent_cmd.send(Cmd::Refresh);
+                }
+                Ev::Profile(profile) => {
+                    self.agent.profile = profile;
+                }
+                Ev::SignInFailed(text) => {
+                    self.agent.signin.waiting = false;
+                    self.agent.installing = false;
+                    self.toast(text.clone(), true);
+                    self.agent.signin.error = Some(text);
+                }
+                Ev::Installing(active) => self.agent.installing = active,
+                Ev::Catalog { models, agents } => {
+                    if self.settings.model.is_none() {
+                        if let Some(m) = models
+                            .iter()
+                            .find(|m| m.model_id.contains("auto"))
+                            .or_else(|| models.first())
+                        {
+                            self.settings.model = Some(m.choice());
+                        }
+                    }
+                    self.agent.models = models;
+                    self.agent.agents = agents;
+                    if self.settings.agent.is_none() {
+                        self.settings.agent = self
+                            .agent
+                            .agents
+                            .iter()
+                            .find(|a| a.name == "build")
+                            .map(|a| a.name.clone())
+                            .or_else(|| self.agent.agents.first().map(|a| a.name.clone()));
+                    }
+                }
+                Ev::Sessions(sessions) => {
+                    self.agent.sessions = sessions;
+                    let keep = self
+                        .agent
+                        .active
+                        .as_ref()
+                        .map(|a| self.agent.sessions.iter().any(|s| &s.id == a))
+                        .unwrap_or(false);
+                    if !keep {
+                        if let Some(first) = self.agent.sessions.first() {
+                            let id = first.id.clone();
+                            self.agent.active = Some(id.clone());
+                            self.agent.messages.clear();
+                            self.agent.todos.clear();
+                            self.agent_cmd.send(Cmd::SelectSession(id));
+                        }
+                    }
+                }
+                Ev::Messages {
+                    session,
+                    mut messages,
+                    todos,
+                    status,
+                } => {
+                    trim_messages(&mut messages);
+                    if self.agent.active.as_deref() == Some(session.as_str())
+                        || self.agent.active.is_none()
+                    {
+                        let was_busy = self.agent.is_busy();
+                        self.agent.messages = messages;
+                        self.agent.todos = todos;
+                        self.agent.run = status;
+                        if was_busy && status == crate::agent::RunStatus::Idle {
+                            self.agent_ui.stick_bottom = true;
+                        }
+                    }
+                }
+                Ev::SessionCreated(id) => {
+                    self.agent.active = Some(id.clone());
+                    self.agent.messages.clear();
+                    self.agent.todos.clear();
+                    self.agent.run = crate::agent::RunStatus::Idle;
+                    self.agent_cmd.send(Cmd::SelectSession(id));
+                    self.pending_session_focus = true;
+                }
+                Ev::SessionGone(id) => {
+                    if self.agent.active.as_deref() == Some(id.as_str()) {
+                        self.agent.active = None;
+                        self.agent.messages.clear();
+                    }
+                    self.agent_cmd.send(Cmd::Refresh);
+                }
+                Ev::Permission(card) => {
+                    if self.settings.full_auto {
+                        self.agent_cmd.send(Cmd::Permission {
+                            session: card.session_id.clone(),
+                            permission: card.permission_id.clone(),
+                            response: "always",
+                        });
+                    } else if !self
+                        .agent
+                        .permissions
+                        .iter()
+                        .any(|p| p.permission_id == card.permission_id)
+                    {
+                        if self.wants_notification() {
+                            let what = if card.title.is_empty() {
+                                "Kilo needs your approval".to_string()
+                            } else {
+                                format!("Kilo needs approval: {}", card.title)
+                            };
+                            self.toast(what.clone(), false);
+                            crate::notify::toast("OxiCode", &what);
+                            if self.settings.notification_sound {
+                                crate::notify::play();
+                            }
+                            self.ping_window();
+                        }
+                        self.agent.permissions.push(card);
+                    }
+                }
+                Ev::PermissionCleared {
+                    session,
+                    permission,
+                } => {
+                    self.agent
+                        .permissions
+                        .retain(|p| !(p.session_id == session && p.permission_id == permission));
+                }
+                Ev::Busy { session, status } => {
+                    if self.agent.active.as_deref() == Some(session.as_str()) || session.is_empty()
+                    {
+                        let finished =
+                            self.agent.run != RunStatus::Idle && status == RunStatus::Idle;
+                        self.agent.run = status;
+                        if finished && self.wants_notification() {
+                            self.toast("Agent run finished".to_string(), false);
+                            crate::notify::toast("OxiCode", "Agent run finished");
+                            if self.settings.notification_sound {
+                                crate::notify::play();
+                            }
+                            self.ping_window();
+                        }
+                    }
+                }
+                Ev::Log(line) => {
+                    self.agent.logs.push(line);
+                    if self.agent.logs.len() > 400 {
+                        self.agent.logs.remove(0);
+                    }
+                }
+                Ev::Error(err) => {
+                    self.agent.error = Some(err.clone());
+                    self.toast(err, true);
+                }
+            }
+        }
+    }
+
+    /// Re-read a file the agent changed so an open editor tab shows the
+    /// reverted (or freshly written) content instead of a stale buffer.
+    fn reload_panel_file(&mut self, rel: &str) {
+        let abs = self
+            .workspace
+            .clone()
+            .map(|root| root.join(rel))
+            .unwrap_or_else(|| std::path::PathBuf::from(rel));
+        let Ok(text) = std::fs::read_to_string(&abs) else {
+            return;
+        };
+        if let Some(file) = self
+            .open
+            .iter_mut()
+            .find(|f| f.buffer.path.as_deref() == Some(abs.as_path()))
+        {
+            file.buffer = crate::editor::Buffer::from_text(Some(abs), &text);
+        }
+    }
+
+    fn handle_agent_actions(&mut self, actions: Vec<AgentAction>) {
+        for action in actions {
+            match action {
+                AgentAction::NewSession => {
+                    self.agent_cmd.send(Cmd::NewSession);
+                }
+                AgentAction::SelectSession(id) => {
+                    self.agent.active = Some(id.clone());
+                    self.agent.messages.clear();
+                    self.agent.todos.clear();
+                    self.agent.run = crate::agent::RunStatus::Idle;
+                    self.agent_cmd.send(Cmd::SelectSession(id));
+                }
+                AgentAction::DeleteSession(id) => self.agent_cmd.send(Cmd::DeleteSession(id)),
+                AgentAction::Refresh => self.agent_cmd.send(Cmd::Refresh),
+                AgentAction::Restart => {
+                    self.agent.status = crate::agent::AgentStatus::Starting;
+                    self.agent.error = None;
+                    self.agent_cmd.send(Cmd::Restart);
+                }
+                AgentAction::AttachPaths(paths) => {
+                    for path in paths {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "file".into());
+                        match std::fs::read(&path) {
+                            Ok(bytes) => {
+                                let slice = &bytes[..bytes.len().min(128 * 1024)];
+                                match std::str::from_utf8(slice) {
+                                    Ok(text) => self.agent_ui.attachments.push(
+                                        crate::ui::agent_panel::Attachment::text(
+                                            name,
+                                            text.to_string(),
+                                        ),
+                                    ),
+                                    Err(_) => self.toast(
+                                        format!("{name} is not a text file (paste images instead)"),
+                                        true,
+                                    ),
+                                }
+                            }
+                            Err(err) => self.toast(err.to_string(), true),
+                        }
+                    }
+                }
+                AgentAction::PasteClipboard => {
+                    if let Some((w, h, rgba)) = crate::clipboard::image() {
+                        self.agent_ui
+                            .attachments
+                            .push(crate::ui::agent_panel::Attachment {
+                                name: format!("pasted-image-{w}x{h}.png"),
+                                content: String::new(),
+                                image: Some(crate::ui::agent_panel::ImageAttachment {
+                                    width: w,
+                                    height: h,
+                                    rgba: std::sync::Arc::new(rgba.clone()),
+                                    png: std::sync::Arc::new(
+                                        crate::image_util::clipboard_png(w, h, &rgba)
+                                            .unwrap_or_default(),
+                                    ),
+                                }),
+                                texture: None,
+                            });
+                    } else {
+                        let files = crate::clipboard::files();
+                        if !files.is_empty() {
+                            for path in files {
+                                let name = path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "file".into());
+                                if let Ok(bytes) = std::fs::read(&path) {
+                                    let slice = &bytes[..bytes.len().min(128 * 1024)];
+                                    if let Ok(text) = std::str::from_utf8(slice) {
+                                        self.agent_ui.attachments.push(
+                                            crate::ui::agent_panel::Attachment::text(
+                                                name,
+                                                text.to_string(),
+                                            ),
+                                        );
+                                        continue;
+                                    }
+                                }
+                                let _ = name;
+                            }
+                        }
+                    }
+                }
+                AgentAction::AttachFile => {
+                    if let Some(files) = rfd::FileDialog::new()
+                        .set_title("Attach files")
+                        .pick_files()
+                    {
+                        for path in files {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "file".into());
+                            match std::fs::read(&path) {
+                                Ok(bytes) => {
+                                    let slice = &bytes[..bytes.len().min(128 * 1024)];
+                                    if let Ok(text) = std::str::from_utf8(slice) {
+                                        self.agent_ui.attachments.push(
+                                            crate::ui::agent_panel::Attachment::text(
+                                                name,
+                                                text.to_string(),
+                                            ),
+                                        );
+                                    } else {
+                                        self.toast(format!("{name} is not a text file"), true);
+                                    }
+                                }
+                                Err(err) => self.toast(err.to_string(), true),
+                            }
+                        }
+                    }
+                }
+                AgentAction::RemoveAttachment(idx) => {
+                    if idx < self.agent_ui.attachments.len() {
+                        self.agent_ui.attachments.remove(idx);
+                    }
+                }
+                AgentAction::Send => {
+                    let mut text = self.agent_ui.composer.trim().to_string();
+                    let atts = std::mem::take(&mut self.agent_ui.attachments);
+                    let mut images: Vec<(String, Vec<u8>)> = Vec::new();
+                    let vision = self.model_reads_images();
+                    for a in &atts {
+                        if let Some(image) = &a.image {
+                            if vision && !image.png.is_empty() {
+                                images.push((a.name.clone(), image.png.to_vec()));
+                                continue;
+                            }
+                            text.push_str(&format!(
+                                "\n\nAttached image: {} ({}x{})",
+                                a.name, image.width, image.height
+                            ));
+                            continue;
+                        }
+                        text.push_str(&format!(
+                            "\n\nAttached file: {}\n```\n{}\n```",
+                            a.name, a.content
+                        ));
+                    }
+                    if !atts.is_empty() {
+                        self.agent_ui.next_att_id += 1;
+                        let id = format!("a{}", self.agent_ui.next_att_id);
+                        text.push_str(&format!("\n[[oxi:att:{id}]]"));
+                        self.agent_ui.sent.push((id, atts));
+                        if self.agent_ui.sent.len() > 24 {
+                            self.agent_ui.sent.remove(0);
+                        }
+                    }
+                    if text.is_empty() {
+                        continue;
+                    }
+                    self.agent_ui.composer.clear();
+                    self.agent_ui.stick_bottom = true;
+                    self.agent.error = None;
+                    self.agent_cmd.send(Cmd::Send {
+                        text,
+                        model: self.settings.model.clone(),
+                        agent: self.settings.agent.clone(),
+                        variant: self.reasoning_variant(),
+                        images,
+                    });
+                }
+                AgentAction::KeepChange { path, fp } => {
+                    let session = self.agent.active.clone().unwrap_or_default();
+                    self.agent_ui
+                        .reviewed
+                        .insert(format!("{session}|{path}|{fp}"));
+                }
+                AgentAction::RejectChange { path, fp } => {
+                    let session = self.agent.active.clone().unwrap_or_default();
+                    let entries = crate::ui::agent_panel::derive_changes(&self.agent.messages);
+                    if let Some(entry) = entries.iter().find(|e| e.path == path) {
+                        match crate::ui::agent_panel::revert(entry, self.workspace.as_deref()) {
+                            Ok(msg) => {
+                                self.agent_ui
+                                    .reviewed
+                                    .insert(format!("{session}|{path}|{fp}"));
+                                self.reload_panel_file(&path);
+                                self.toast(msg, false);
+                            }
+                            Err(err) => self.toast(err, true),
+                        }
+                    }
+                }
+                AgentAction::KeepAllChanges => {
+                    let session = self.agent.active.clone().unwrap_or_default();
+                    for entry in crate::ui::agent_panel::derive_changes(&self.agent.messages) {
+                        self.agent_ui
+                            .reviewed
+                            .insert(format!("{session}|{}|{}", entry.path, entry.fp));
+                    }
+                }
+                AgentAction::RejectAllChanges => {
+                    let session = self.agent.active.clone().unwrap_or_default();
+                    let mut reverted = 0;
+                    let mut failed = 0;
+                    for entry in crate::ui::agent_panel::derive_changes(&self.agent.messages) {
+                        let key = format!("{session}|{}|{}", entry.path, entry.fp);
+                        if self.agent_ui.reviewed.contains(&key) {
+                            continue;
+                        }
+                        match crate::ui::agent_panel::revert(&entry, self.workspace.as_deref()) {
+                            Ok(_) => {
+                                self.agent_ui.reviewed.insert(key);
+                                self.reload_panel_file(&entry.path);
+                                reverted += 1;
+                            }
+                            Err(_) => failed += 1,
+                        }
+                    }
+                    if reverted > 0 {
+                        self.toast(format!("Reverted {reverted} file(s)"), false);
+                    }
+                    if failed > 0 {
+                        self.toast(
+                            format!("{failed} file(s) left as the agent wrote them"),
+                            true,
+                        );
+                    }
+                }
+                AgentAction::OpenFile(path) => {
+                    let abs = self
+                        .workspace
+                        .clone()
+                        .map(|root| root.join(&path))
+                        .unwrap_or_else(|| std::path::PathBuf::from(&path));
+                    if abs.is_file() {
+                        self.open_file(abs, None, None);
+                    }
+                }
+                AgentAction::ExportChat => self.export_chat(),
+                AgentAction::TogglePin(id) => {
+                    if let Some(pos) = self.settings.pinned_sessions.iter().position(|p| p == &id) {
+                        self.settings.pinned_sessions.remove(pos);
+                    } else {
+                        self.settings.pinned_sessions.push(id);
+                    }
+                    self.settings.save();
+                }
+                AgentAction::RenameSession(id) => {
+                    let current = self
+                        .agent
+                        .title_for(&id)
+                        .unwrap_or("Untitled session")
+                        .to_string();
+                    self.rename_session = Some((id, current));
+                    self.rename_focus = true;
+                }
+                AgentAction::RetryLast => {
+                    if let Some(text) = self
+                        .agent
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.is_user())
+                        .map(|m| m.plain_text())
+                    {
+                        self.agent_ui.stick_bottom = true;
+                        self.agent.error = None;
+                        self.agent_cmd.send(Cmd::Send {
+                            text,
+                            model: self.settings.model.clone(),
+                            agent: self.settings.agent.clone(),
+                            variant: self.reasoning_variant(),
+                            images: Vec::new(),
+                        });
+                    }
+                }
+                AgentAction::EditPrompt(idx) => {
+                    if let Some(msg) = self.agent.messages.get(idx) {
+                        self.agent_ui.composer = msg.plain_text();
+                        self.agent_ui.focus_composer = true;
+                    }
+                }
+                AgentAction::Abort => self.agent_cmd.send(Cmd::Abort),
+                AgentAction::Permission {
+                    session,
+                    permission,
+                    response,
+                } => {
+                    self.agent_cmd.send(Cmd::Permission {
+                        session,
+                        permission,
+                        response,
+                    });
+                }
+                AgentAction::AddModel => self.open_add_model(false),
+                AgentAction::AddProvider => self.open_add_model(true),
+                AgentAction::SetModel(m) => {
+                    self.settings.model = if m.provider_id.is_empty() && m.model_id.is_empty() {
+                        None
+                    } else {
+                        Some(m.choice())
+                    };
+                    self.settings.save();
+                }
+                AgentAction::SetReasoning(variant) => {
+                    self.settings.reasoning = variant;
+                    self.settings.save();
+                }
+                AgentAction::SetAgent(name) => {
+                    self.settings.agent = Some(name);
+                    self.settings.save();
+                }
+                AgentAction::ClearError => self.agent.error = None,
+                AgentAction::OpenSettings => self.settings_open = true,
+                AgentAction::Suggest(text) => {
+                    self.agent_ui.composer = text;
+                    self.agent_ui.focus_composer = true;
+                }
+                AgentAction::SignIn => self.agent_cmd.send(Cmd::SignIn),
+                AgentAction::CancelSignIn => {
+                    self.agent.signin.waiting = false;
+                    self.agent_cmd.send(Cmd::CancelSignIn);
+                }
+                AgentAction::InstallKilo => self.agent_cmd.send(Cmd::InstallKilo),
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let (cmd, shift, alt) =
+            ctx.input(|i| (i.modifiers.command, i.modifiers.shift, i.modifiers.alt));
+        let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
+        if cmd && shift && pressed(egui::Key::P) {
+            self.open_palette(PaletteMode::Commands);
+        } else if cmd && pressed(egui::Key::P) {
+            self.open_palette(PaletteMode::Files);
+        }
+        if cmd && shift && pressed(egui::Key::F) {
+            self.sidebar_open = true;
+            self.sidebar_view = SidebarView::Search;
+            self.search.focus = true;
+        }
+        if cmd && shift && pressed(egui::Key::T) {
+            self.reopen_closed();
+        }
+        if cmd && alt && pressed(egui::Key::S) {
+            self.save_all();
+        }
+        if cmd && !shift && pressed(egui::Key::G) {
+            self.goto = Some(String::new());
+        }
+        if cmd && pressed(egui::Key::O) {
+            self.choose_folder();
+        }
+        if cmd && pressed(egui::Key::B) {
+            self.sidebar_open = !self.sidebar_open;
+        }
+        if cmd && pressed(egui::Key::Backtick) {
+            self.agent_open = !self.agent_open;
+        }
+        if cmd && pressed(egui::Key::Comma) {
+            self.settings_open = true;
+        }
+        if cmd && pressed(egui::Key::J) {
+            self.toggle_terminal();
+        }
+        if cmd && pressed(egui::Key::W) && self.active.is_some() {
+            if let Some(idx) = self.active {
+                self.request_close(idx);
+            }
+        }
+        if cmd && pressed(egui::Key::S) {
+            self.save_active();
+        }
+        if cmd && alt && pressed(egui::Key::N) {
+            self.agent_open = true;
+            self.agent_cmd.send(Cmd::NewSession);
+        }
+        if cmd && pressed(egui::Key::Tab) && self.open.len() > 1 {
+            if let Some(idx) = self.active {
+                self.active = Some((idx + 1) % self.open.len());
+            }
+        }
+    }
+
+    fn handle_palette(&mut self, ctx: &egui::Context) {
+        if let Some(action) = palette::show(
+            ctx,
+            &mut self.palette,
+            &self.index,
+            &self.settings.recent_files,
+            theme::active(),
+        ) {
+            match action {
+                PaletteAction::OpenFile(rel) => {
+                    if let Some(root) = self.workspace.clone() {
+                        self.open_file(root.join(rel), None, None);
+                    }
+                }
+                PaletteAction::Command(cmd) => self.run_command(cmd),
+            }
+        }
+    }
+
+    fn run_command(&mut self, cmd: palette::Command) {
+        use palette::Command as C;
+        match cmd {
+            C::OpenFolder => self.choose_folder(),
+            C::Save => self.save_active(),
+            C::SaveAll => self.save_all(),
+            C::ReopenTab => self.reopen_closed(),
+            C::GotoLine => self.goto = Some(String::new()),
+            C::ReplaceInFile => {
+                if let Some(idx) = self.active {
+                    self.open[idx].view.find_open = true;
+                    self.open[idx].view.replace_open = true;
+                    self.open[idx].view.find_focus = true;
+                }
+            }
+            C::CloseTab => {
+                if let Some(idx) = self.active {
+                    self.request_close(idx);
+                }
+            }
+            C::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            C::ToggleAgent => self.agent_open = !self.agent_open,
+            C::ToggleTerminal => self.toggle_terminal(),
+            C::ShowGit => {
+                self.sidebar_open = true;
+                self.sidebar_view = SidebarView::Git;
+                self.refresh_git();
+            }
+            C::ToggleFullAuto => {
+                self.settings.full_auto = !self.settings.full_auto;
+                self.settings.save();
+                self.toast(
+                    format!(
+                        "Full auto approvals {}",
+                        if self.settings.full_auto { "on" } else { "off" }
+                    ),
+                    false,
+                );
+            }
+            C::Settings => self.settings_open = true,
+            C::NewSession => {
+                self.agent_open = true;
+                self.agent_cmd.send(Cmd::NewSession);
+            }
+            C::RefreshAgent => self.agent_cmd.send(Cmd::Refresh),
+            C::RestartAgent => {
+                self.agent.status = crate::agent::AgentStatus::Starting;
+                self.agent_cmd.send(Cmd::Restart);
+            }
+        }
+    }
+
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        for path in dropped {
+            if path.is_dir() {
+                self.set_workspace(path, true);
+            } else {
+                self.open_file(path, None, None);
+            }
+        }
+    }
+
+    /// Whether the selected model can actually see images; clipboard pictures
+    /// only go over as file parts when it can.
+    fn model_reads_images(&self) -> bool {
+        let Some(model) = self.settings.model.as_ref() else {
+            return false;
+        };
+        self.agent
+            .models
+            .iter()
+            .find(|m| m.provider_id == model.provider_id && m.model_id == model.model_id)
+            .map(|m| m.vision)
+            .unwrap_or(false)
+    }
+
+    /// The reasoning variant to send with the next prompt: the saved choice,
+    /// only while the selected model actually offers it.
+    fn reasoning_variant(&self) -> Option<String> {
+        let want = self.settings.reasoning.clone()?;
+        let model = self.settings.model.as_ref()?;
+        let offered = self
+            .agent
+            .models
+            .iter()
+            .find(|m| m.provider_id == model.provider_id && m.model_id == model.model_id)
+            .map(|m| m.variants.iter().any(|v| v.eq_ignore_ascii_case(&want)))
+            .unwrap_or(false);
+        offered.then_some(want)
+    }
+
+    fn titlebar(&mut self, ui: &mut Ui) {
+        let rect = ui.max_rect();
+        let cy = rect.center().y;
+
+        let mut x = rect.left() + space::L;
+        let logo = egui::Rect::from_min_size(pos2(x, cy - 9.0), vec2(18.0, 18.0));
+        icons::logo(ui.painter(), logo, theme::active().text);
+        x += 18.0 + space::S;
+        let galley = ui.painter().layout_no_wrap(
+            "OxiCode".to_owned(),
+            theme::ui_medium(13.0),
+            theme::active().text,
+        );
+        let title_w = galley.size().x;
+        ui.painter().galley(
+            pos2(x, cy - galley.size().y * 0.5),
+            galley,
+            theme::active().text,
+        );
+        x += title_w + space::S;
+
+        // Right-hand controls.
+        let icon = 28.0;
+        let mut rx = rect.right() - space::L - icon;
+        let settings_resp = chrome_icon(
+            ui,
+            egui::Rect::from_min_size(pos2(rx, cy - icon / 2.0), vec2(icon, icon)),
+            Icon::Sliders,
+            "Settings (Ctrl+,)",
+        );
+        rx -= icon + space::XS;
+        let agent_resp = chrome_icon(
+            ui,
+            egui::Rect::from_min_size(pos2(rx, cy - icon / 2.0), vec2(icon, icon)),
+            Icon::PanelRight,
+            if self.agent_open {
+                "Hide agent (Ctrl+`)"
+            } else {
+                "Show agent (Ctrl+`)"
+            },
+        );
+        if self.agent.ready() {
+            ui.painter().circle_filled(
+                agent_resp.rect.right_top() + vec2(-5.0, 5.0),
+                2.6,
+                theme::active().accent,
+            );
+        }
+        rx -= icon + space::XS;
+        let sidebar_resp = chrome_icon(
+            ui,
+            egui::Rect::from_min_size(pos2(rx, cy - icon / 2.0), vec2(icon, icon)),
+            Icon::PanelLeft,
+            "Toggle sidebar (Ctrl+B)",
+        );
+
+        let pane_left = rect.left()
+            + if self.sidebar_open {
+                self.sidebar_width
+            } else {
+                0.0
+            };
+        let pane_right = rect.right()
+            - if self.agent_open {
+                self.agent_width
+            } else {
+                0.0
+            };
+
+        // Workspace breadcrumb (skip when it repeats the app name).
+        let show_crumb = self
+            .workspace
+            .as_ref()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| !n.to_string_lossy().eq_ignore_ascii_case("oxicode"))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if show_crumb {
+            let sep = ui.painter().layout_no_wrap(
+                "/".to_owned(),
+                theme::ui_font(12.0),
+                theme::active().text_disabled,
+            );
+            let sep_w = sep.size().x;
+            let name_left = x + sep_w + space::S;
+            let budget = (pane_left - space::M - name_left).max(0.0);
+            if budget > 24.0 {
+                ui.painter().galley(
+                    pos2(x, cy - sep.size().y * 0.5),
+                    sep,
+                    theme::active().text_disabled,
+                );
+                let name = design::ellipsize(&self.workspace_name(), budget, 6.4);
+                ui.painter().text(
+                    pos2(name_left, cy),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    theme::ui_font(12.0),
+                    theme::active().text_dim,
+                );
+            }
+        }
+
+        // Centered search affordance, centered over the editor pane.
+        let left_edge = pane_left + space::L;
+        let right_edge = (pane_right - space::L).max(left_edge);
+        let sw = ((right_edge - left_edge) * 0.62).clamp(180.0, 420.0);
+        if right_edge - left_edge > sw + 24.0 {
+            let srect = egui::Rect::from_min_size(
+                pos2(left_edge + (right_edge - left_edge - sw) * 0.5, cy - 14.0),
+                vec2(sw, 28.0),
+            );
+            let hovered = ui.rect_contains_pointer(srect);
+            ui.painter().rect_filled(
+                srect,
+                egui::CornerRadius::same(space::RADIUS_S),
+                if hovered {
+                    theme::active().surface_hi
+                } else {
+                    theme::active().surface
+                },
+            );
+            ui.painter().rect_stroke(
+                srect,
+                egui::CornerRadius::same(space::RADIUS_S),
+                Stroke::new(
+                    1.0,
+                    if hovered {
+                        theme::active().border_strong
+                    } else {
+                        theme::active().border
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            icons::paint(
+                ui.painter(),
+                egui::Rect::from_min_size(srect.min + vec2(9.0, 8.0), vec2(13.0, 13.0)),
+                Icon::Search,
+                theme::active().text_faint,
+                1.3,
+            );
+            ui.painter().text(
+                pos2(srect.left() + 29.0, cy),
+                egui::Align2::LEFT_CENTER,
+                "Search files",
+                theme::ui_font(12.0),
+                theme::active().text_faint,
+            );
+            let key = ui.painter().layout_no_wrap(
+                "Ctrl P".to_owned(),
+                theme::ui_font(10.0),
+                theme::active().text_disabled,
+            );
+            ui.painter().galley(
+                pos2(
+                    srect.right() - key.size().x - space::M,
+                    cy - key.size().y * 0.5,
+                ),
+                key,
+                theme::active().text_disabled,
+            );
+            let resp = ui.interact(srect, Id::unique("titlebar-search"), Sense::click());
+            if resp.clicked() {
+                self.open_palette(PaletteMode::Files);
+            }
+        }
+
+        ui.painter().line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            Stroke::new(1.0, theme::active().border_soft),
+        );
+
+        if settings_resp.clicked() {
+            self.settings_open = true;
+        }
+        if agent_resp.clicked() {
+            self.agent_open = !self.agent_open;
+        }
+        if sidebar_resp.clicked() {
+            self.sidebar_open = !self.sidebar_open;
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        ui.add_space(space::S);
+        // Files / search segments.
+        let seg_w = ui.available_width() - space::L * 2.0;
+        ui.horizontal(|ui| {
+            ui.add_space(space::L);
+            egui::Frame::new()
+                .fill(theme::active().surface)
+                .stroke(Stroke::new(1.0, theme::active().border_soft))
+                .corner_radius(egui::CornerRadius::same(space::RADIUS_M))
+                .inner_margin(Margin::same(3))
+                .show(ui, |ui| {
+                    ui.set_width(seg_w - 6.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let third = (seg_w - 14.0) / 3.0;
+                        if segment(
+                            ui,
+                            "Explorer",
+                            self.sidebar_view == SidebarView::Files,
+                            third,
+                        ) {
+                            self.sidebar_view = SidebarView::Files;
+                        }
+                        if segment(
+                            ui,
+                            "Search",
+                            self.sidebar_view == SidebarView::Search,
+                            third,
+                        ) {
+                            if self.sidebar_view != SidebarView::Search {
+                                self.search.focus = true;
+                            }
+                            self.sidebar_view = SidebarView::Search;
+                        }
+                        if segment(ui, "Git", self.sidebar_view == SidebarView::Git, third) {
+                            self.sidebar_view = SidebarView::Git;
+                            self.refresh_git();
+                        }
+                    });
+                });
+        });
+        ui.add_space(space::S);
+        ui.horizontal(|ui| {
+            ui.add_space(space::S);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(space::S);
+                if crate::ui::icon_button(ui, Icon::Plus, 28.0, "New file", theme::active())
+                    .clicked()
+                {
+                    self.creating = Some(NewEntry {
+                        is_dir: false,
+                        name: String::new(),
+                        parent: self.workspace.clone().unwrap_or_default(),
+                        focus: true,
+                    });
+                    self.sidebar_view = SidebarView::Files;
+                }
+                if crate::ui::icon_button(
+                    ui,
+                    Icon::Refresh,
+                    28.0,
+                    "Refresh explorer",
+                    theme::active(),
+                )
+                .clicked()
+                {
+                    self.tree.invalidate();
+                    self.index.clear();
+                    self.index_pending = false;
+                    self.ensure_index();
+                }
+                if crate::ui::icon_button(
+                    ui,
+                    Icon::Folder,
+                    28.0,
+                    "Open folder (Ctrl+O)",
+                    theme::active(),
+                )
+                .clicked()
+                {
+                    self.choose_folder();
+                }
+            });
+        });
+        ui.add_space(space::S);
+
+        ui.horizontal(|ui| {
+            ui.add_space(space::L - 1.0);
+            crate::ui::hline(ui, theme::active());
+        });
+        ui.add_space(space::XS);
+
+        if self.creating.is_some() {
+            let mut submit_name: Option<String> = None;
+            let mut cancel = false;
+            {
+                let entry = self.creating.as_mut().expect("checked above");
+                let label = if entry.is_dir {
+                    "Folder name"
+                } else {
+                    "File name"
+                };
+                let hint = match self.workspace.as_deref() {
+                    Some(root) => {
+                        let rel = crate::util::display_path(&entry.parent, Some(root));
+                        if rel.is_empty() {
+                            label.to_string()
+                        } else {
+                            format!("{label} in {rel}")
+                        }
+                    }
+                    None => label.to_string(),
+                };
+                ui.horizontal(|ui| {
+                    ui.add_space(space::L);
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut entry.name)
+                            .desired_width(ui.available_width() - space::L - 4.0)
+                            .hint_text(
+                                RichText::new(hint)
+                                    .size(11.5)
+                                    .color(theme::active().text_faint),
+                            )
+                            .margin(vec2(space::S, 5.0)),
+                    );
+                    if entry.focus {
+                        edit.request_focus();
+                        entry.focus = false;
+                    }
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let submit = enter && (edit.has_focus() || edit.lost_focus());
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel = true;
+                    } else if submit && !entry.name.trim().is_empty() {
+                        submit_name = Some(entry.name.trim().to_string());
+                    }
+                });
+            }
+            if cancel {
+                self.creating = None;
+            } else if let Some(name) = submit_name {
+                let entry = self.creating.take().expect("checked above");
+                if let Some(root) = self.workspace.clone() {
+                    if !entry.parent.starts_with(&root) {
+                        self.toast("That folder is outside the workspace", true);
+                    } else {
+                        match fs_ops::create_entry(&entry.parent, &name, entry.is_dir) {
+                            Ok(path) => {
+                                self.tree.open.insert(entry.parent.clone());
+                                self.tree.invalidate();
+                                if !entry.is_dir {
+                                    self.open_file(path, None, None);
+                                }
+                                self.reindex_workspace();
+                            }
+                            Err(e) => self.toast(e, true),
+                        }
+                    }
+                }
+            }
+            ui.add_space(space::XS);
+        }
+
+        if self.workspace.is_none() {
+            ui.add_space(space::XL);
+            ui.vertical_centered(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                icons::paint(
+                    ui.painter(),
+                    rect,
+                    Icon::Folder,
+                    theme::active().text_disabled,
+                    1.1,
+                );
+                ui.add_space(space::S);
+                ui.label(
+                    RichText::new("No folder open")
+                        .size(11.5)
+                        .color(theme::active().text_faint),
+                );
+                ui.add_space(space::S);
+                if crate::ui::primary_button(ui, "Open Folder", None, theme::active()).clicked() {
+                    self.choose_folder();
+                }
+            });
+            return;
+        }
+
+        match self.sidebar_view {
+            SidebarView::Files => {
+                let active = self
+                    .active
+                    .and_then(|i| self.open.get(i))
+                    .and_then(|f| f.buffer.path.clone());
+                if let Some(root) = self.workspace.clone() {
+                    if let Some(action) = explorer::show_tree(
+                        ui,
+                        &root,
+                        &mut self.tree,
+                        theme::active(),
+                        active.as_deref(),
+                    ) {
+                        self.handle_fs_action(action);
+                    }
+                }
+            }
+            SidebarView::Search => {
+                let root = self.workspace.clone();
+                let outcome =
+                    explorer::show_search(ui, &mut self.search, root.as_deref(), theme::active());
+                if outcome.run {
+                    self.run_search();
+                }
+                if let Some((path, line, col)) = outcome.open {
+                    self.open_file(path, Some(line), Some(col));
+                }
+            }
+            SidebarView::Git => {
+                let outcome = crate::ui::git_view::show(ui, &mut self.git, theme::active());
+                if outcome.refresh {
+                    self.refresh_git();
+                }
+                if outcome.stage_all {
+                    self.git_action(crate::git::stage_all);
+                }
+                if outcome.unstage_all {
+                    self.git_action(crate::git::unstage_all);
+                }
+                if outcome.commit {
+                    let message = self.git.message.clone();
+                    let result = self
+                        .workspace
+                        .clone()
+                        .ok_or_else(|| "No folder open".to_string())
+                        .and_then(|root| crate::git::commit(&root, &message));
+                    match result {
+                        Ok(()) => {
+                            self.git.message.clear();
+                            self.toast("Committed".to_string(), false);
+                            self.refresh_git();
+                        }
+                        Err(err) => self.toast(err, true),
+                    }
+                }
+                if let Some(rel) = outcome.open {
+                    if let Some(root) = self.workspace.clone() {
+                        self.open_file(root.join(rel), None, None);
+                    }
+                }
+                if let Some(rel) = outcome.discard {
+                    self.pending_discard = Some(rel);
+                }
+                if let Some(rel) = outcome.diff {
+                    if let Some(root) = self.workspace.clone() {
+                        match crate::git::diff(&root, &rel) {
+                            Ok(text) => self.diff_view = Some((rel, text)),
+                            Err(err) => self.toast(err, true),
+                        }
+                    }
+                }
+            }
+        }
+        ui.add_space(space::S);
+    }
+
+    fn tab_strip(&mut self, ui: &mut Ui) {
+        crate::ui::hscroll(ui, "tabs")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let mut close: Option<usize> = None;
+                    let mut close_others: Option<usize> = None;
+                    for (idx, file) in self.open.iter().enumerate() {
+                        let active = self.active == Some(idx);
+                        let name = file
+                            .buffer
+                            .path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Untitled".into());
+                        let dirty = file.buffer.dirty;
+                        let width = design::tab_width(&name);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(width, space::TAB), Sense::click());
+                        let resp = resp.on_hover_text(&name);
+                        if resp.middle_clicked() {
+                            close = Some(idx);
+                        }
+                        let abs = file.buffer.path.clone();
+                        resp.context_menu(|ui| {
+                            if ui.button("Copy Path").clicked() {
+                                if let Some(p) = abs.as_ref() {
+                                    ui.ctx().copy_text(p.to_string_lossy().to_string());
+                                }
+                                ui.close();
+                            }
+                            if ui.button("Copy Relative Path").clicked() {
+                                let rel = abs
+                                    .as_ref()
+                                    .and_then(|p| {
+                                        self.workspace
+                                            .as_ref()
+                                            .and_then(|root| p.strip_prefix(root).ok())
+                                    })
+                                    .map(|p| {
+                                        p.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")
+                                    })
+                                    .unwrap_or_else(|| name.clone());
+                                ui.ctx().copy_text(rel);
+                                ui.close();
+                            }
+                            if ui.button("Reveal in Explorer").clicked() {
+                                if let Some(p) = abs.as_ref() {
+                                    let mut cmd = std::process::Command::new("explorer");
+                                    let arg = format!("/select,{}", p.display());
+                                    cmd.arg(arg).spawn().ok();
+                                }
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Close").clicked() {
+                                close = Some(idx);
+                                ui.close();
+                            }
+                            if ui.button("Close Others").clicked() {
+                                close_others = Some(idx);
+                                ui.close();
+                            }
+                        });
+                        if active {
+                            ui.painter().rect_filled(rect, 0.0, theme::active().bg);
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    rect.min,
+                                    pos2(rect.right(), rect.top() + 2.0),
+                                ),
+                                0.0,
+                                theme::active().accent,
+                            );
+                        } else if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, 0.0, Color32::from_white_alpha(4));
+                        }
+                        if idx + 1 < self.open.len() || !active {
+                            ui.painter().line_segment(
+                                [
+                                    pos2(rect.right() - 0.5, rect.top() + 9.0),
+                                    pos2(rect.right() - 0.5, rect.bottom() - 9.0),
+                                ],
+                                Stroke::new(1.0, theme::active().border_soft),
+                            );
+                        }
+                        let icon_color = file
+                            .buffer
+                            .path
+                            .as_ref()
+                            .map(|p| crate::ui::explorer::file_color(p, theme::active()))
+                            .unwrap_or(theme::active().text_faint);
+                        let icon_color = if active {
+                            icon_color
+                        } else {
+                            icon_color.gamma_multiply(0.8)
+                        };
+                        icons::paint(
+                            ui.painter(),
+                            egui::Rect::from_min_size(
+                                rect.min + vec2(space::M, 12.0),
+                                vec2(14.0, 14.0),
+                            ),
+                            Icon::File,
+                            icon_color,
+                            1.1,
+                        );
+                        let label = design::ellipsize(&name, width - 56.0, 6.8);
+                        ui.painter().text(
+                            rect.min + vec2(space::M + 19.0, space::TAB * 0.5),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            if active {
+                                theme::ui_medium(12.5)
+                            } else {
+                                theme::ui_font(12.5)
+                            },
+                            if active {
+                                theme::active().text
+                            } else {
+                                theme::active().text_dim
+                            },
+                        );
+                        let close_rect = egui::Rect::from_center_size(
+                            pos2(rect.right() - 16.0, rect.center().y),
+                            vec2(18.0, 18.0),
+                        );
+                        if dirty {
+                            ui.painter().circle_filled(
+                                close_rect.center(),
+                                3.0,
+                                theme::active().accent,
+                            );
+                        }
+                        if !dirty || resp.hovered() {
+                            let close_resp = ui.interact(
+                                close_rect,
+                                Id::unique(("tab-close", idx)),
+                                Sense::click(),
+                            );
+                            if close_resp.hovered() && !dirty {
+                                ui.painter().rect_filled(
+                                    close_rect,
+                                    egui::CornerRadius::same(4),
+                                    Color32::from_white_alpha(10),
+                                );
+                            }
+                            if !dirty || close_resp.hovered() {
+                                icons::paint(
+                                    ui.painter(),
+                                    close_rect.shrink(5.0),
+                                    Icon::Close,
+                                    if close_resp.hovered() {
+                                        theme::active().text
+                                    } else {
+                                        theme::active().text_faint
+                                    },
+                                    1.0,
+                                );
+                            }
+                            if dirty && close_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    close_rect,
+                                    egui::CornerRadius::same(4),
+                                    Color32::from_white_alpha(10),
+                                );
+                            }
+                            if close_resp.clicked() {
+                                close = Some(idx);
+                            }
+                        }
+                        if resp.clicked() {
+                            self.active = Some(idx);
+                        }
+                    }
+                    if let Some(idx) = close {
+                        self.request_close(idx);
+                    }
+                    if let Some(keep) = close_others {
+                        let mut i = self.open.len();
+                        while i > 0 {
+                            i -= 1;
+                            if i != keep {
+                                self.request_close(i);
+                            }
+                        }
+                        if keep < self.open.len() {
+                            self.active = Some(keep.min(self.open.len().saturating_sub(1)));
+                        }
+                    }
+                });
+            });
+    }
+
+    fn editor_area(&mut self, ui: &mut Ui) {
+        if self.open.is_empty() {
+            let action = welcome::show(
+                ui,
+                &self.settings,
+                theme::active(),
+                self.workspace.is_some(),
+            );
+            if let Some(action) = action {
+                match action {
+                    welcome::WelcomeAction::OpenFolder => self.choose_folder(),
+                    welcome::WelcomeAction::OpenRecent(path) => self.set_workspace(path, true),
+                    welcome::WelcomeAction::OpenSettings => self.settings_open = true,
+                    welcome::WelcomeAction::OpenPalette => self.open_palette(PaletteMode::Files),
+                }
+            }
+            return;
+        }
+        let frame = Frame::new()
+            .fill(theme::active().panel)
+            .inner_margin(Margin::symmetric(0, 0));
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // The strip and its hairline close flush under the tabs: any item
+            // spacing here would leave a dead band below the tab row.
+            let gap = ui.spacing().item_spacing.y;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            self.tab_strip(ui);
+            crate::ui::hline(ui, theme::active());
+            ui.spacing_mut().item_spacing.y = gap;
+            let Some(idx) = self.active else { return };
+            if idx >= self.open.len() {
+                return;
+            }
+            let style = EditorStyle {
+                font_size: self.settings.mono_size,
+                line_numbers: self.settings.show_line_numbers,
+                show_indents: true,
+            };
+            let out = editor_view::show(ui, &mut self.open[idx], theme::active(), &style);
+            if out.save {
+                self.save_tab(idx);
+            }
+            if out.zoom != 0.0 {
+                let next = if out.zoom <= -1000.0 {
+                    12.5
+                } else {
+                    (self.settings.mono_size + out.zoom).clamp(10.0, 22.0)
+                };
+                if (next - self.settings.mono_size).abs() > f32::EPSILON {
+                    self.settings.mono_size = next;
+                    self.settings.save();
+                }
+            }
+        });
+    }
+
+    fn reindex_workspace(&mut self) {
+        if self.index.is_empty() && !self.index_pending {
+            return;
+        }
+        if let Some(root) = self.workspace.clone() {
+            self.index.clear();
+            self.index_pending = true;
+            let tx = self.jobs_tx.clone();
+            std::thread::spawn(move || {
+                let files = fs_ops::index_files(&root, fs_ops::MAX_INDEX_FILES);
+                let _ = tx.send(JobResult::Index(files));
+            });
+        }
+    }
+
+    fn handle_fs_action(&mut self, action: FsAction) {
+        match action {
+            FsAction::OpenFile(path) => self.open_file(path, None, None),
+            FsAction::NewEntry { parent, is_dir } => {
+                self.tree.open.insert(parent.clone());
+                self.sidebar_view = SidebarView::Files;
+                self.creating = Some(NewEntry {
+                    is_dir,
+                    name: String::new(),
+                    parent,
+                    focus: true,
+                });
+            }
+            FsAction::Rename(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                self.fs_prompt = Some(FsPrompt {
+                    kind: PromptKind::Rename,
+                    target: path,
+                    value: name,
+                });
+            }
+            FsAction::Delete(path) => {
+                self.fs_prompt = Some(FsPrompt {
+                    kind: PromptKind::Delete,
+                    target: path,
+                    value: String::new(),
+                });
+            }
+            FsAction::Reveal(path) => {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(format!("/select,{}", path.display()))
+                        .spawn();
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+                    }
+                }
+            }
+            FsAction::Refresh => {
+                self.tree.invalidate();
+                self.index.clear();
+                self.reindex_workspace();
+            }
+        }
+    }
+
+    fn statusbar(&mut self, ui: &mut Ui) {
+        let mut open_updates = false;
+        ui.horizontal_centered(|ui| {
+            ui.add_space(space::L);
+            let mut shown_path = false;
+            if let Some(idx) = self.active {
+                if let Some(file) = self.open.get(idx) {
+                    let rel = file
+                        .buffer
+                        .path
+                        .as_ref()
+                        .map(|p| crate::util::display_path(p, self.workspace.as_deref()))
+                        .unwrap_or_default();
+                    let label = ui.add(
+                        egui::Label::new(
+                            RichText::new(rel)
+                                .size(11.0)
+                                .color(theme::active().text_dim),
+                        )
+                        .truncate(),
+                    );
+                    let _ = label;
+                    if file.buffer.dirty {
+                        ui.label(RichText::new("●").size(9.0).color(theme::active().accent));
+                    }
+                    shown_path = true;
+
+                    let sel = file.buffer.selection().map(|(s, e)| {
+                        let mut count = 0usize;
+                        for line in s.line..=e.line {
+                            let len = file.buffer.len_of_line(line);
+                            let from = if line == s.line { s.col } else { 0 };
+                            let to = if line == e.line { e.col } else { len };
+                            count += to.saturating_sub(from);
+                            if line != e.line {
+                                count += 1;
+                            }
+                        }
+                        count
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(space::L);
+                        self.agent_badge(ui);
+                        open_updates |= self.update_badge(ui);
+                        self.usage_badge(ui);
+                        ui.add_space(space::M);
+                        ui.label(
+                            RichText::new(file.buffer.position_label())
+                                .size(11.0)
+                                .color(theme::active().text_faint),
+                        );
+                        if let Some(n) = sel.filter(|n| *n > 0) {
+                            ui.label(
+                                RichText::new(format!("{n} selected"))
+                                    .size(11.0)
+                                    .color(theme::active().text_faint),
+                            );
+                        }
+                        if self.git.status.repo && !self.git.status.branch.is_empty() {
+                            ui.label(
+                                RichText::new(&self.git.status.branch)
+                                    .size(11.0)
+                                    .color(theme::active().text_faint),
+                            )
+                            .on_hover_text("Current Git branch");
+                        }
+                        ui.label(
+                            RichText::new("UTF-8")
+                                .size(11.0)
+                                .color(theme::active().text_faint),
+                        );
+                        ui.label(
+                            RichText::new(file.buffer.lang.label())
+                                .size(11.0)
+                                .color(theme::active().text_faint),
+                        );
+                    });
+                }
+            }
+            if !shown_path {
+                ui.label(
+                    RichText::new("Ready")
+                        .size(11.0)
+                        .color(theme::active().text_faint),
+                );
+                if self.git.status.repo && !self.git.status.branch.is_empty() {
+                    ui.add_space(space::S);
+                    ui.label(
+                        RichText::new(&self.git.status.branch)
+                            .size(11.0)
+                            .color(theme::active().text_faint),
+                    )
+                    .on_hover_text("Current Git branch");
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(space::L);
+                    self.agent_badge(ui);
+                    open_updates |= self.update_badge(ui);
+                });
+            }
+        });
+        if open_updates {
+            self.settings_page = settings_view::Page::About;
+            self.settings_open = true;
+        }
+    }
+
+    fn update_badge(&self, ui: &mut Ui) -> bool {
+        if !self.updater.update_available() {
+            return false;
+        }
+        let Some(version) = self.updater.release.as_ref().map(|r| r.version.clone()) else {
+            return false;
+        };
+        let t = theme::active();
+        ui.add_space(space::M);
+        let resp = ui
+            .add(
+                egui::Label::new(
+                    RichText::new(format!("Update {version}"))
+                        .size(10.5)
+                        .color(t.accent_text),
+                )
+                .sense(egui::Sense::click()),
+            )
+            .on_hover_text("A newer OxiCode is ready to install");
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        resp.clicked()
+    }
+
+    fn usage_badge(&self, ui: &mut Ui) {
+        if !self.settings.show_usage || !self.agent.ready() {
+            return;
+        }
+        let usage = self.agent.usage();
+        if usage.total() == 0 && usage.cost <= 0.0 {
+            return;
+        }
+        let tokens = if usage.total() >= 10_000 {
+            format!("{:.1}k tok", usage.total() as f64 / 1000.0)
+        } else {
+            format!("{} tok", usage.total())
+        };
+        ui.add_space(space::M);
+        let label = ui.add(
+            egui::Label::new(
+                RichText::new(tokens)
+                    .size(10.5)
+                    .color(theme::active().text_faint),
+            )
+            .truncate(),
+        );
+        if usage.cost > 0.0 {
+            ui.add_space(space::XS);
+            ui.label(
+                RichText::new(format!("${:.4}", usage.cost))
+                    .size(10.5)
+                    .color(theme::active().text_faint),
+            );
+        }
+        let model = self
+            .settings
+            .model
+            .as_ref()
+            .map(|m| m.label())
+            .unwrap_or_else(|| "Auto".to_string());
+        let window = context_window_for(&self.settings.model);
+        let used = usage.total();
+        let pct = (used as f32 / window as f32 * 100.0).clamp(0.0, 100.0);
+        let label = label.on_hover_ui(|ui| {
+            let t = theme::active();
+            ui.set_width(186.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Context · {pct:.0}%"))
+                        .size(10.5)
+                        .color(t.text_faint),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {}",
+                            fmt_tokens(used as f64),
+                            fmt_tokens(window as f64)
+                        ))
+                        .size(10.5)
+                        .color(t.text_dim),
+                    );
+                });
+            });
+            let frac = (used as f32 / window as f32).clamp(0.0, 1.0);
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 4.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(2), t.surface_hi);
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height())),
+                egui::CornerRadius::same(2),
+                if frac > 0.9 { t.red } else { t.accent },
+            );
+            ui.add_space(6.0);
+            row(ui, "Input", &fmt_tokens(usage.input as f64));
+            row(ui, "Output", &fmt_tokens(usage.output as f64));
+            row(ui, "Total", &fmt_tokens(used as f64));
+            row(
+                ui,
+                "Cost",
+                &if usage.cost > 0.0 {
+                    format!("${:.4}", usage.cost)
+                } else {
+                    "$0.00".to_string()
+                },
+            );
+            row(ui, "Model", &model);
+        });
+        let _ = label;
+    }
+
+    fn agent_badge(&self, ui: &mut Ui) {
+        let (color, text) = match &self.agent.status {
+            crate::agent::AgentStatus::Ready { .. } => (
+                theme::active().accent,
+                if self.agent.is_busy() {
+                    "Agent Working"
+                } else {
+                    "Agent Ready"
+                },
+            ),
+            crate::agent::AgentStatus::Starting => (theme::active().yellow, "Agent Starting"),
+            crate::agent::AgentStatus::Offline(_) => (theme::active().red, "Agent Offline"),
+        };
+        ui.label(
+            RichText::new(text)
+                .size(11.0)
+                .color(theme::active().text_faint),
+        );
+        let (rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+        ui.painter().circle_filled(rect.center(), 3.0, color);
+    }
+
+    fn agent_section(&mut self, ui: &mut Ui) {
+        self.agent.titles = self.settings.session_titles.clone();
+        let model_label = self
+            .settings
+            .model
+            .as_ref()
+            .map(|m| m.label())
+            .unwrap_or_else(|| "Auto".into());
+        let _ = &model_label;
+        let actions = agent_panel::show(
+            ui,
+            &self.agent,
+            &mut self.agent_ui,
+            theme::active(),
+            agent_panel::AgentPrefs {
+                model: self.settings.model.as_ref(),
+                agent_name: self.settings.agent.as_deref(),
+                full_auto: self.settings.full_auto,
+                free_only: self.settings.free_agents_only,
+                reasoning: self.settings.reasoning.as_deref(),
+                pinned: &self.settings.pinned_sessions,
+            },
+        );
+        self.handle_agent_actions(actions);
+        if self.pending_session_focus {
+            self.pending_session_focus = false;
+            self.agent_ui.focus_composer = true;
+        }
+    }
+
+    fn open_add_model(&mut self, provider_mode: bool) {
+        let providers = crate::model_config::config_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| crate::model_config::providers(&text))
+            .unwrap_or_default();
+        let current = self
+            .settings
+            .model
+            .as_ref()
+            .map(|m| m.provider_id.clone())
+            .unwrap_or_default();
+        let provider = if provider_mode {
+            String::new()
+        } else if providers.contains(&current) {
+            current
+        } else {
+            providers.first().cloned().unwrap_or_default()
+        };
+        let mut state = crate::ui::add_model::AddModelState::new(provider, providers);
+        state.provider_mode = provider_mode;
+        self.add_model = Some(state);
+    }
+
+    fn add_model_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut form) = self.add_model.take() else {
+            return;
+        };
+        crate::ui::add_model::show(ctx, &mut form);
+        if form.close {
+            return;
+        }
+        if form.submit {
+            let Some(path) = crate::model_config::config_path() else {
+                form.error = Some("Could not locate Kilo's config folder.".into());
+                form.submit = false;
+                self.add_model = Some(form);
+                return;
+            };
+            match crate::model_config::add_provider_model(
+                &path,
+                &form.provider,
+                &form.base_url,
+                &form.api_key,
+                &form.model_id,
+                &form.name,
+            ) {
+                Ok(()) => {
+                    let provider_id = form.provider.trim().to_string();
+                    let model_id = form.model_id.trim().to_string();
+                    let label = if form.name.trim().is_empty() {
+                        model_id.clone()
+                    } else {
+                        form.name.trim().to_string()
+                    };
+                    self.settings.model = Some(crate::config::ModelChoice {
+                        provider_id,
+                        model_id,
+                    });
+                    self.settings.save();
+                    self.agent_cmd.send(Cmd::Restart);
+                    self.agent.status = crate::agent::AgentStatus::Starting;
+                    self.toast(format!("Added {label} — restarting Kilo"), false);
+                    return;
+                }
+                Err(err) => {
+                    form.error = Some(err);
+                    form.submit = false;
+                }
+            }
+        }
+        self.add_model = Some(form);
+    }
+
+    fn rename_modal(&mut self, ctx: &egui::Context) {
+        let Some((id, mut value)) = self.rename_session.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut submit = false;
+        let screen = ctx.content_rect();
+        let width = 360.0f32.min(screen.width() - 40.0);
+        egui::Area::new(Id::unique("rename-scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.left_top())
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        egui::Area::new(Id::unique("rename-session"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(
+                screen.center().x - width / 2.0,
+                (screen.top() + screen.height() * 0.25).max(screen.top() + 40.0),
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::active().surface)
+                    .stroke(Stroke::new(1.0, theme::active().border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
+                    .inner_margin(Margin::same(space::M as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(width - space::M * 2.0);
+                        ui.label(
+                            RichText::new("Rename Session")
+                                .font(crate::theme::ui_medium(12.5))
+                                .color(theme::active().text),
+                        );
+                        ui.add_space(space::S);
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut value)
+                                .hint_text("Session name")
+                                .desired_width(f32::INFINITY)
+                                .margin(vec2(space::S, 6.0)),
+                        );
+                        if self.rename_focus {
+                            edit.request_focus();
+                            self.rename_focus = false;
+                        }
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter && (edit.has_focus() || edit.lost_focus()) {
+                            submit = true;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close = true;
+                        }
+                    });
+            });
+        if submit && !close {
+            let name = value.trim().to_string();
+            if name.is_empty() {
+                self.settings.session_titles.remove(&id);
+            } else {
+                self.settings
+                    .session_titles
+                    .insert(id.clone(), name.clone());
+            }
+            self.settings.save();
+            self.agent.titles = self.settings.session_titles.clone();
+            self.toast(
+                format!(
+                    "Renamed session to {}",
+                    if name.is_empty() { "Untitled" } else { &name }
+                ),
+                false,
+            );
+            close = true;
+        }
+        if !close {
+            self.rename_session = Some((id, value));
+        }
+    }
+
+    fn discard_modal(&mut self, ctx: &egui::Context) {
+        let Some(rel) = self.pending_discard.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut confirm = false;
+        let screen = ctx.content_rect();
+        let width = 360.0f32.min(screen.width() - 40.0);
+        egui::Area::new(Id::unique("discard-scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.left_top())
+            .interactable(false)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+            });
+        egui::Area::new(Id::unique("discard-modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(
+                screen.center().x - width / 2.0,
+                (screen.top() + screen.height() * 0.3).max(screen.top() + 40.0),
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::active().surface)
+                    .stroke(Stroke::new(1.0, theme::active().border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
+                    .inner_margin(Margin::same(space::M as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(width - space::M * 2.0);
+                        ui.label(
+                            RichText::new("Discard changes")
+                                .font(crate::theme::ui_medium(12.5))
+                                .color(theme::active().text),
+                        );
+                        ui.add_space(space::XS);
+                        ui.label(
+                            RichText::new(format!(
+                                "Throw away local changes to {}? This cannot be undone.",
+                                rel
+                            ))
+                            .size(11.5)
+                            .color(theme::active().text_dim),
+                        );
+                        ui.add_space(space::M);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Discard").size(11.0).color(Color32::WHITE),
+                                    )
+                                    .fill(theme::active().red)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(space::RADIUS_S))
+                                    .min_size(vec2(78.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                confirm = true;
+                            }
+                            if crate::ui::ghost_button(ui, "Cancel", theme::active()).clicked() {
+                                close = true;
+                            }
+                        });
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close = true;
+                        }
+                    });
+            });
+        if confirm {
+            if let Some(root) = self.workspace.clone() {
+                match crate::git::discard(&root, &rel) {
+                    Ok(()) => {
+                        self.toast(format!("Discarded {rel}"), false);
+                        self.refresh_git();
+                    }
+                    Err(err) => self.toast(err, true),
+                }
+            }
+            self.pending_discard = None;
+        } else if close {
+            self.pending_discard = None;
+        }
+    }
+
+    fn diff_modal(&mut self, ctx: &egui::Context) {
+        let Some((path, diff)) = self.diff_view.clone() else {
+            return;
+        };
+        let mut close = false;
+        let screen = ctx.content_rect();
+        let width = 820.0f32.min(screen.width() - 60.0);
+        let height = (screen.height() - 120.0).min(620.0);
+        egui::Area::new(Id::unique("diff-scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.left_top())
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        egui::Area::new(Id::unique("diff-modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(
+                screen.center().x - width / 2.0,
+                (screen.center().y - height / 2.0).max(screen.top() + 30.0),
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::active().panel)
+                    .stroke(Stroke::new(1.0, theme::active().border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 16],
+                        blur: 40,
+                        spread: 0,
+                        color: Color32::from_black_alpha(120),
+                    })
+                    .inner_margin(Margin::ZERO)
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.horizontal(|ui| {
+                            ui.add_space(space::M);
+                            ui.label(
+                                RichText::new("Diff")
+                                    .size(11.0)
+                                    .color(theme::active().text_faint)
+                                    .extra_letter_spacing(0.6),
+                            );
+                            ui.label(RichText::new(&path).size(11.5).color(theme::active().text));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(space::S);
+                                    if crate::ui::icon_button(
+                                        ui,
+                                        crate::icons::Icon::Close,
+                                        22.0,
+                                        "Close",
+                                        theme::active(),
+                                    )
+                                    .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("{} lines", diff.lines().count()))
+                                            .size(10.0)
+                                            .color(theme::active().text_disabled),
+                                    );
+                                },
+                            );
+                        });
+                        crate::ui::hline(ui, theme::active());
+                        crate::ui::vscroll(ui, "diff-body")
+                            .max_height(height - 42.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(width - 2.0);
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for line in diff.lines() {
+                                    let color =
+                                        if line.starts_with("+++") || line.starts_with("---") {
+                                            theme::active().text_faint
+                                        } else if line.starts_with('+') {
+                                            theme::active().green
+                                        } else if line.starts_with('-') {
+                                            theme::active().red
+                                        } else if line.starts_with("@@") {
+                                            theme::active().accent
+                                        } else {
+                                            theme::active().text_dim
+                                        };
+                                    let bg = if line.starts_with('+') {
+                                        Color32::from_rgba_unmultiplied(0x30, 0xd1, 0x58, 16)
+                                    } else if line.starts_with('-') {
+                                        Color32::from_rgba_unmultiplied(0xf4, 0x45, 0x3a, 16)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 17.0),
+                                        Sense::hover(),
+                                    );
+                                    if bg != Color32::TRANSPARENT {
+                                        ui.painter().rect_filled(rect, 0.0, bg);
+                                    }
+                                    ui.painter().text(
+                                        pos2(rect.left() + space::M, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        line,
+                                        crate::theme::mono_font(11.0),
+                                        color,
+                                    );
+                                }
+                            });
+                    });
+            });
+        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.diff_view = None;
+        }
+    }
+
+    fn goto_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut value) = self.goto.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut submit = false;
+        let screen = ctx.content_rect();
+        let width = 340.0f32.min(screen.width() - 40.0);
+        egui::Area::new(Id::unique("goto-scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.left_top())
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        egui::Area::new(Id::unique("goto"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(
+                screen.center().x - width / 2.0,
+                (screen.top() + screen.height() * 0.22).max(screen.top() + 40.0),
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::active().surface)
+                    .stroke(Stroke::new(1.0, theme::active().border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
+                    .inner_margin(Margin::same(space::M as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(width - space::M * 2.0);
+                        ui.label(
+                            RichText::new("Go to Line")
+                                .font(crate::theme::ui_medium(12.5))
+                                .color(theme::active().text),
+                        );
+                        ui.add_space(space::S);
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(&mut value)
+                                .hint_text("Line or line:column")
+                                .desired_width(f32::INFINITY)
+                                .margin(vec2(space::S, 6.0)),
+                        );
+                        if edit.gained_focus() || value.is_empty() {
+                            edit.request_focus();
+                        }
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter && (edit.has_focus() || edit.lost_focus()) {
+                            submit = true;
+                        }
+                        if let Some(idx) = self.active {
+                            let total = self.open[idx].buffer.line_count();
+                            ui.add_space(space::XS);
+                            ui.label(
+                                RichText::new(format!("1 – {total}"))
+                                    .size(10.0)
+                                    .color(theme::active().text_faint),
+                            );
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close = true;
+                        }
+                    });
+            });
+        if submit && !close {
+            let mut parts = value.split(':');
+            let line = parts
+                .next()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let col = parts
+                .next()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1);
+            if line > 0 {
+                if let Some(idx) = self.active {
+                    let buffer = &mut self.open[idx].buffer;
+                    let line = line.min(buffer.line_count()).saturating_sub(1);
+                    let col = col.saturating_sub(1).min(buffer.len_of_line(line));
+                    buffer.set_cursor(crate::editor::Pos::new(line, col), false);
+                    let row = self.settings.mono_size * 1.45;
+                    self.open[idx].view.scroll_y = (line.saturating_sub(2)) as f32 * row;
+                }
+            }
+            close = true;
+        }
+        if !close {
+            self.goto = Some(value);
+        }
+    }
+
+    fn fs_prompt(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.fs_prompt.take() else {
+            return;
+        };
+        let screen = ctx.content_rect();
+        let width = 400.0f32.min(screen.width() - 40.0);
+        let name = prompt
+            .target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| prompt.target.display().to_string());
+        let is_dir = prompt.target.is_dir();
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut closed = false;
+
+        egui::Area::new(Id::unique("fs-prompt-scrim"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+                if resp.clicked() {
+                    cancel = true;
+                }
+            });
+
+        egui::Area::new(Id::unique("fs-prompt"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(
+                screen.center().x - width / 2.0,
+                screen.center().y - 92.0,
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::active().surface)
+                    .stroke(Stroke::new(1.0, theme::active().border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .inner_margin(Margin::same(space::L as i8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 18],
+                        blur: 44,
+                        spread: 0,
+                        color: Color32::from_black_alpha(190),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(width - 32.0);
+                        let title = match prompt.kind {
+                            PromptKind::Rename => "Rename",
+                            PromptKind::Delete => "Delete",
+                        };
+                        ui.label(
+                            RichText::new(title)
+                                .font(theme::ui_medium(13.5))
+                                .color(theme::active().text),
+                        );
+                        ui.add_space(space::M);
+                        if prompt.kind == PromptKind::Rename {
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut prompt.value)
+                                    .desired_width(ui.available_width())
+                                    .margin(vec2(space::S, 6.0)),
+                            );
+                            edit.request_focus();
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                && !prompt.value.trim().is_empty()
+                            {
+                                confirm = true;
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(format!("Delete “{name}”?"))
+                                    .size(12.5)
+                                    .color(theme::active().text_dim),
+                            );
+                            ui.add_space(space::XS);
+                            ui.label(
+                                RichText::new(if is_dir {
+                                    "The folder and everything inside it will be removed. This cannot be undone."
+                                } else {
+                                    "This file will be removed. This cannot be undone."
+                                })
+                                .size(10.5)
+                                .color(theme::active().text_faint),
+                            );
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            cancel = true;
+                        }
+                        ui.add_space(space::L);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let label = match prompt.kind {
+                                    PromptKind::Rename => "Rename",
+                                    PromptKind::Delete => "Delete",
+                                };
+                                let fill = if prompt.kind == PromptKind::Delete {
+                                    theme::active().red
+                                } else {
+                                    theme::active().accent
+                                };
+                                let button =
+                                    egui::Button::new(RichText::new(label).size(12.0).color(Color32::WHITE))
+                                        .fill(fill)
+                                        .corner_radius(CornerRadius::same(space::RADIUS_M))
+                                        .min_size(vec2(76.0, 28.0));
+                                if ui.add(button).clicked()
+                                    && (prompt.kind == PromptKind::Delete
+                                        || !prompt.value.trim().is_empty())
+                                {
+                                    confirm = true;
+                                }
+                                ui.add_space(space::XS);
+                                if crate::ui::secondary_button(ui, "Cancel", theme::active()).clicked() {
+                                    cancel = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if cancel {
+            closed = true;
+        }
+        if confirm && !closed {
+            let root = self.workspace.clone();
+            if let Some(root) = root {
+                match prompt.kind {
+                    PromptKind::Rename => {
+                        match fs_ops::rename_entry(&root, &prompt.target, &prompt.value) {
+                            Ok(new_path) => {
+                                for file in &mut self.open {
+                                    if let Some(path) = file.buffer.path.as_mut() {
+                                        if *path == prompt.target {
+                                            *path = new_path.clone();
+                                        } else if let Ok(rest) = path.strip_prefix(&prompt.target) {
+                                            *path = new_path.join(rest);
+                                        }
+                                    }
+                                }
+                                self.tree.invalidate();
+                                self.reindex_workspace();
+                                let label = new_path
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "item".into());
+                                self.toast(format!("Renamed to {label}"), false);
+                                closed = true;
+                            }
+                            Err(e) => {
+                                self.toast(e, true);
+                            }
+                        }
+                    }
+                    PromptKind::Delete => match fs_ops::delete_entry(&root, &prompt.target) {
+                        Ok(()) => {
+                            self.open.retain(|file| {
+                                file.buffer
+                                    .path
+                                    .as_deref()
+                                    .map(|p| !p.starts_with(&prompt.target))
+                                    .unwrap_or(true)
+                            });
+                            if self
+                                .active
+                                .map(|idx| idx >= self.open.len())
+                                .unwrap_or(false)
+                            {
+                                self.active = self.open.len().checked_sub(1);
+                            }
+                            self.tree.invalidate();
+                            self.reindex_workspace();
+                            self.toast(format!("Deleted {name}"), false);
+                            closed = true;
+                        }
+                        Err(e) => {
+                            self.toast(e, true);
+                        }
+                    },
+                }
+            }
+        }
+        if !closed {
+            self.fs_prompt = Some(prompt);
+        }
+    }
+
+    fn modals(&mut self, ctx: &egui::Context) {
+        if self.settings_open {
+            let model_label = self
+                .settings
+                .model
+                .as_ref()
+                .map(|m| m.label())
+                .unwrap_or_else(|| "Auto (server default)".into());
+            let action = settings_view::show(
+                ctx,
+                &mut self.settings,
+                settings_view::View {
+                    status: &self.agent.status,
+                    model_label: &model_label,
+                    usage: self.agent.usage(),
+                    profile: self.agent.profile.as_ref(),
+                    update: &self.updater,
+                },
+                &mut self.settings_page,
+                theme::active(),
+            );
+            if action.edited {
+                crate::theme::set_accent(self.settings.accent());
+                crate::theme::set_mode(self.settings.mode());
+                crate::theme::apply_style(ctx, self.settings.mono_size, self.settings.ui_scale);
+                self.applied_font = self.settings.mono_size;
+                self.applied_scale = self.settings.ui_scale;
+                self.settings.save();
+            }
+            if action.restart {
+                self.agent_cmd.send(Cmd::Restart);
+                self.agent.status = crate::agent::AgentStatus::Starting;
+            }
+            if action.refresh {
+                self.agent_cmd.send(Cmd::Refresh);
+            }
+            if action.check_updates {
+                self.updater.check();
+            }
+            if action.install_update {
+                match self.updater.phase {
+                    crate::update::Phase::Available => self.updater.download(),
+                    crate::update::Phase::Ready => {
+                        if self.updater.install() {
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if action.open_releases {
+                let url = self
+                    .updater
+                    .release
+                    .as_ref()
+                    .map(|r| r.page.clone())
+                    .unwrap_or_else(|| crate::update::releases_page(crate::update::REPO));
+                crate::update::open_url(&url);
+            }
+            if action.sign_in {
+                self.agent.signin.waiting = true;
+                self.agent.signin.error = None;
+                self.agent_cmd.send(Cmd::SignIn);
+                self.settings_open = false;
+                self.agent_open = true;
+            }
+            if action.sign_out {
+                self.agent_cmd.send(Cmd::SignOut);
+                self.agent.profile = None;
+                self.agent_open = true;
+            }
+            if action.test_sound {
+                crate::notify::play();
+            }
+            if action.add_model {
+                self.open_add_model(false);
+            }
+            if action.add_provider {
+                self.open_add_model(true);
+            }
+            if action.add_model {
+                self.open_add_model(false);
+            }
+            if action.add_provider {
+                self.open_add_model(true);
+            }
+            if action.close {
+                self.settings_open = false;
+            }
+        }
+        if let Some(idx) = self.close_confirm {
+            let name = self
+                .open
+                .get(idx)
+                .and_then(|f| f.buffer.path.as_ref())
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let mut decided: Option<u8> = None;
+            let screen = ctx.content_rect();
+            egui::Area::new(Id::unique("close-scrim"))
+                .order(Order::Foreground)
+                .fixed_pos(pos2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                    ui.painter()
+                        .rect_filled(rect, 0.0, Color32::from_black_alpha(130));
+                });
+            egui::Area::new(Id::unique("close-modal"))
+                .order(Order::Foreground)
+                .fixed_pos(screen.center() - vec2(210.0, 80.0))
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(theme::active().surface)
+                        .stroke(Stroke::new(1.0, theme::active().border_strong))
+                        .corner_radius(CornerRadius::same(space::RADIUS_L))
+                        .inner_margin(Margin::same(space::XL as i8))
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 18],
+                            blur: 48,
+                            spread: 0,
+                            color: Color32::from_black_alpha(200),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(420.0);
+                            ui.label(
+                                RichText::new(format!("Save changes to {name}?"))
+                                    .font(theme::ui_medium(14.0))
+                                    .color(theme::active().text),
+                            );
+                            ui.add_space(space::XS);
+                            ui.label(
+                                RichText::new("Your edits will be lost if you discard them.")
+                                    .size(12.0)
+                                    .color(theme::active().text_dim),
+                            );
+                            ui.add_space(space::XL);
+                            ui.horizontal(|ui| {
+                                if crate::ui::primary_button(ui, "Save", None, theme::active())
+                                    .clicked()
+                                {
+                                    decided = Some(1);
+                                }
+                                if crate::ui::ghost_button(ui, "Discard", theme::active()).clicked()
+                                {
+                                    decided = Some(2);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if crate::ui::ghost_button(ui, "Cancel", theme::active())
+                                        .clicked()
+                                    {
+                                        decided = Some(0);
+                                    }
+                                });
+                            });
+                        });
+                });
+            match decided {
+                Some(1) => {
+                    self.save_tab(idx);
+                    self.close_tab(idx);
+                    self.close_confirm = None;
+                }
+                Some(2) => {
+                    self.close_tab(idx);
+                    self.close_confirm = None;
+                }
+                Some(0) => self.close_confirm = None,
+                _ => {}
+            }
+        }
+    }
+
+    fn toasts(&mut self, ctx: &egui::Context) {
+        self.toasts
+            .retain(|t| t.at.elapsed() < Duration::from_secs(6));
+        if self.toasts.is_empty() {
+            return;
+        }
+        let mut dismiss: Option<usize> = None;
+        egui::Area::new(Id::unique("toasts"))
+            .order(Order::Foreground)
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                vec2(
+                    -space::L,
+                    -(space::STATUSBAR + design::COMPOSER_HEIGHT + space::M),
+                ),
+            )
+            .show(ctx, |ui| {
+                for (i, toast) in self.toasts.iter().enumerate().rev() {
+                    Frame::new()
+                        .fill(theme::active().surface_hi)
+                        .stroke(Stroke::new(
+                            1.0,
+                            if toast.error {
+                                theme::active().red.gamma_multiply(0.55)
+                            } else {
+                                theme::active().border_strong
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(space::RADIUS_M))
+                        .inner_margin(Margin::symmetric(space::M as i8, space::S as i8))
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 8],
+                            blur: 24,
+                            spread: 0,
+                            color: Color32::from_black_alpha(140),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(300.0);
+                            ui.horizontal(|ui| {
+                                let (dot, _) =
+                                    ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                                ui.painter().circle_filled(
+                                    dot.center(),
+                                    3.5,
+                                    if toast.error {
+                                        theme::active().red
+                                    } else {
+                                        theme::active().accent
+                                    },
+                                );
+                                ui.add_space(space::XS);
+                                ui.add(
+                                    Label::new(RichText::new(&toast.text).size(11.5).color(
+                                        if toast.error {
+                                            theme::active().red
+                                        } else {
+                                            theme::active().text
+                                        },
+                                    ))
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Min),
+                                    |ui| {
+                                        if crate::ui::icon_button(
+                                            ui,
+                                            crate::icons::Icon::Close,
+                                            18.0,
+                                            "Dismiss",
+                                            theme::active(),
+                                        )
+                                        .clicked()
+                                        {
+                                            dismiss = Some(i);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(space::S);
+                }
+            });
+        if let Some(i) = dismiss {
+            if i < self.toasts.len() {
+                self.toasts.remove(i);
+            }
+        }
+    }
+
+    /// Panel splitters are driven here instead of by egui's built-in resize
+    /// handles so the editor's full-area drag sense can never swallow them and
+    /// the width never snaps back after release.
+    fn handle_panel_drag(&mut self, ctx: &egui::Context) {
+        let was_dragging = self.drag_edge.is_some();
+        let (pressed, down) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.any_down()));
+        let pos = ctx.input(|i| i.pointer.interact_pos());
+        let Some(p) = pos else {
+            if !down {
+                self.drag_edge = None;
+            }
+            return;
+        };
+        let band = 5.0;
+        if pressed {
+            self.drag_edge = None;
+            if self.agent_open
+                && self.last_agent_rect != egui::Rect::NOTHING
+                && (p.x - self.last_agent_rect.left()).abs() <= band
+            {
+                self.drag_edge = Some(DragEdge::Agent);
+            } else if self.sidebar_open
+                && self.last_sidebar_rect != egui::Rect::NOTHING
+                && (p.x - self.last_sidebar_rect.right()).abs() <= band
+            {
+                self.drag_edge = Some(DragEdge::Sidebar);
+            }
+        }
+        if !down {
+            self.drag_edge = None;
+        }
+        if let Some(edge) = self.drag_edge {
+            match edge {
+                DragEdge::Agent => {
+                    if self.last_agent_rect != egui::Rect::NOTHING {
+                        self.agent_width =
+                            design::clamp_agent_width(self.last_agent_rect.right() - p.x);
+                    }
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                DragEdge::Sidebar => {
+                    if self.last_sidebar_rect != egui::Rect::NOTHING {
+                        self.sidebar_width =
+                            design::clamp_sidebar_width(p.x - self.last_sidebar_rect.left());
+                    }
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                DragEdge::Terminal => {
+                    if self.last_terminal_rect != egui::Rect::NOTHING {
+                        self.terminal.height =
+                            (self.last_terminal_rect.bottom() - p.y).clamp(150.0, 420.0);
+                        self.settings.terminal_height = self.terminal.height;
+                    }
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+            }
+        }
+        if was_dragging && self.drag_edge.is_none() {
+            self.settings.save();
+        }
+    }
+
+    fn ensure_title(&mut self, ctx: &egui::Context) {
+        let name = self.workspace_name();
+        let title = if name.eq_ignore_ascii_case("OxiCode") || name.is_empty() {
+            "OxiCode".to_string()
+        } else {
+            format!("{name} — OxiCode")
+        };
+        if title != self.title {
+            self.title = title.clone();
+            ctx.send_viewport_cmd(ViewportCommand::Title(title));
+        }
+    }
+}
+
+impl eframe::App for OxiApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if !self.fitted_window {
+            if self.settings.maximized {
+                self.fitted_window = true;
+            } else if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
+                let max_h = (monitor.y - 80.0).max(620.0);
+                let current = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+                if let Some(current) = current {
+                    let mut size = current;
+                    size.x = size.x.min(monitor.x * 0.94).max(880.0);
+                    size.y = size.y.min(max_h).max(540.0);
+                    if (size - current).length() > 1.0 {
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+                    }
+                    // Keep the whole window on screen even when a saved size or
+                    // a small display would push the right edge (and the agent
+                    // send button) past the desktop.
+                    let pos = pos2(
+                        ((monitor.x - size.x) * 0.5).max(0.0),
+                        ((monitor.y - 40.0 - size.y) * 0.5).max(0.0),
+                    );
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+                }
+                self.fitted_window = true;
+            }
+        }
+        if !self.settings.maximized {
+            if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+                if rect.width() > 400.0 && rect.height() > 300.0 {
+                    self.settings.window = Some((rect.width(), rect.height()));
+                }
+            }
+        }
+        self.poll_jobs();
+        self.poll_disk();
+        self.poll_recovery();
+        self.apply_recovery();
+        if self.settings.auto_check_updates
+            && !self.update_checked
+            && self.started.elapsed().as_millis() > 1200
+        {
+            self.update_checked = true;
+            self.updater.check();
+        }
+        if self.updater.poll() {
+            ctx.request_repaint();
+        }
+        let git_visible = self.sidebar_open && matches!(self.sidebar_view, SidebarView::Git);
+        let git_stale = self
+            .git
+            .last_refresh
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(if git_visible { 4 } else { 12 }));
+        if self.workspace.is_some() && (git_visible || git_stale) && git_stale {
+            self.refresh_git();
+        }
+        self.poll_agent();
+        if self.attention {
+            self.attention = false;
+            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
+        }
+        if (self.settings.mono_size - self.applied_font).abs() > f32::EPSILON
+            || (self.settings.ui_scale - self.applied_scale).abs() > f32::EPSILON
+        {
+            theme::apply_style(&ctx, self.settings.mono_size, self.settings.ui_scale);
+            self.applied_font = self.settings.mono_size;
+            self.applied_scale = self.settings.ui_scale;
+        }
+        if !self.settings_open && !self.palette.open && self.fs_prompt.is_none() {
+            self.handle_shortcuts(&ctx);
+        }
+        self.handle_drops(&ctx);
+        self.handle_panel_drag(&ctx);
+        self.ensure_title(&ctx);
+
+        egui::Panel::top("titlebar")
+            .exact_size(space::TITLEBAR)
+            .frame(
+                Frame::new()
+                    .fill(theme::active().panel)
+                    .inner_margin(Margin::ZERO),
+            )
+            .show(ui, |ui| self.titlebar(ui));
+
+        egui::Panel::bottom("statusbar")
+            .exact_size(space::STATUSBAR)
+            .frame(
+                Frame::new()
+                    .fill(theme::active().panel)
+                    .inner_margin(Margin::ZERO),
+            )
+            .show(ui, |ui| {
+                ui.painter().line_segment(
+                    [ui.max_rect().left_top(), ui.max_rect().right_top()],
+                    Stroke::new(1.0, theme::active().border_soft),
+                );
+                self.statusbar(ui);
+            });
+
+        if self.terminal.visible {
+            let term_h = self
+                .terminal
+                .height
+                .clamp(150.0, (ui.available_height() - 180.0).max(150.0));
+            self.terminal.height = term_h;
+            let panel = egui::Panel::bottom("terminal-shell")
+                .resizable(false)
+                .default_size(term_h)
+                .min_size(term_h)
+                .max_size(term_h)
+                .frame(
+                    Frame::new()
+                        .fill(theme::active().panel)
+                        .inner_margin(Margin::ZERO),
+                );
+            let resp = panel.show(ui, |ui| {
+                let outcome =
+                    crate::ui::terminal_view::show(ui, &mut self.terminal, theme::active());
+                if outcome.clear {
+                    if let Some(term) = self.terminal.term.as_ref() {
+                        term.clear();
+                    }
+                }
+                if outcome.toggle_size {
+                    self.terminal.height = if self.terminal.height > 300.0 {
+                        200.0
+                    } else {
+                        380.0
+                    };
+                    self.settings.terminal_height = self.terminal.height;
+                }
+                if outcome.resize_delta.abs() > f32::EPSILON {
+                    self.terminal.height =
+                        (self.terminal.height + outcome.resize_delta).clamp(150.0, 420.0);
+                    self.settings.terminal_height = self.terminal.height;
+                }
+                if outcome.restart {
+                    let cwd = self
+                        .workspace
+                        .clone()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    self.terminal.restart(&cwd);
+                }
+                if outcome.close {
+                    self.terminal.close();
+                }
+            });
+            self.last_terminal_rect = resp.response.rect;
+            self.settings.terminal_height = self.terminal.height;
+            self.settings.terminal_visible = self.terminal.visible;
+        }
+
+        if self.sidebar_open {
+            let panel = egui::Panel::left("sidebar")
+                .resizable(false)
+                .default_size(self.sidebar_width)
+                .min_size(self.sidebar_width)
+                .max_size(self.sidebar_width)
+                .frame(
+                    Frame::new()
+                        .fill(theme::active().panel)
+                        .inner_margin(Margin::ZERO),
+                );
+            let resp = panel.show(ui, |ui| {
+                ui.painter().line_segment(
+                    [ui.max_rect().right_top(), ui.max_rect().right_bottom()],
+                    Stroke::new(1.0, theme::active().border_soft),
+                );
+                self.sidebar(ui);
+            });
+            self.last_sidebar_rect = resp.response.rect;
+        }
+
+        if self.agent_open {
+            let panel = egui::Panel::right("agent")
+                .resizable(false)
+                .default_size(self.agent_width)
+                .min_size(self.agent_width)
+                .max_size(self.agent_width)
+                .frame(
+                    Frame::new()
+                        .fill(theme::active().panel)
+                        .inner_margin(Margin::ZERO),
+                );
+            let resp = panel.show(ui, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [rect.left_top(), rect.left_bottom()],
+                    Stroke::new(1.0, theme::active().border_soft),
+                );
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                self.agent_section(&mut child);
+            });
+            self.last_agent_rect = resp.response.rect;
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::active().bg)
+                    .inner_margin(Margin::ZERO),
+            )
+            .show(ui, |ui| self.editor_area(ui));
+
+        // Splitter strips sit above the editor so a drag on the boundary resizes
+        // the panel instead of selecting text.
+        let mut strips: Vec<(&str, egui::Rect, DragEdge, egui::CursorIcon)> = Vec::new();
+        if self.agent_open && self.last_agent_rect != egui::Rect::NOTHING {
+            let r = self.last_agent_rect;
+            strips.push((
+                "split-agent",
+                egui::Rect::from_min_max(
+                    pos2(r.left() - 4.0, r.top()),
+                    pos2(r.left() + 4.0, r.bottom()),
+                ),
+                DragEdge::Agent,
+                egui::CursorIcon::ResizeHorizontal,
+            ));
+        }
+        if self.sidebar_open && self.last_sidebar_rect != egui::Rect::NOTHING {
+            let r = self.last_sidebar_rect;
+            strips.push((
+                "split-sidebar",
+                egui::Rect::from_min_max(
+                    pos2(r.right() - 4.0, r.top()),
+                    pos2(r.right() + 4.0, r.bottom()),
+                ),
+                DragEdge::Sidebar,
+                egui::CursorIcon::ResizeHorizontal,
+            ));
+        }
+        if self.terminal.visible && self.last_terminal_rect != egui::Rect::NOTHING {
+            let r = self.last_terminal_rect;
+            strips.push((
+                "split-terminal",
+                egui::Rect::from_min_max(
+                    pos2(r.left(), r.top() - 4.0),
+                    pos2(r.right(), r.top() + 4.0),
+                ),
+                DragEdge::Terminal,
+                egui::CursorIcon::ResizeVertical,
+            ));
+        }
+        for (id, rect, edge, icon) in strips {
+            let resp = ui.interact(rect, ui.scope_id().with(id), Sense::drag());
+            if resp.hovered() || resp.dragged() {
+                ctx.set_cursor_icon(icon);
+            }
+            if resp.drag_started() {
+                self.drag_edge = Some(edge);
+            }
+        }
+
+        self.handle_palette(&ctx);
+        self.modals(&ctx);
+        if (self.pending_discard.is_some() || self.diff_view.is_some())
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.pending_discard = None;
+            self.diff_view = None;
+        }
+        self.add_model_modal(&ctx);
+        self.goto_modal(&ctx);
+        self.rename_modal(&ctx);
+        self.discard_modal(&ctx);
+        self.diff_modal(&ctx);
+        self.fs_prompt(&ctx);
+        self.toasts(&ctx);
+
+        self.settings.sidebar_open = self.sidebar_open;
+        self.settings.agent_open = self.agent_open;
+        self.settings.sidebar_width = self.sidebar_width;
+        self.settings.agent_width = self.agent_width;
+
+        if self.agent.is_busy()
+            || matches!(self.agent.status, crate::agent::AgentStatus::Starting)
+            || !self.toasts.is_empty()
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(1500));
+        }
+        let _ = self.started;
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.terminal.close();
+        crate::recovery::clear();
+        self.settings.open_files = self.settings.open_files.clone();
+        self.settings.save();
+        self.agent_cmd.send(Cmd::Shutdown);
+        std::thread::sleep(Duration::from_millis(400));
+        if let Some(root) = self.workspace.clone() {
+            crate::agent::kilo::cleanup_orphans(&root);
+            crate::agent::kilo::cleanup_servers_now(&root);
+            crate::agent::kilo::cleanup_kilos_started_within(self.started.elapsed().as_secs());
+        }
+    }
+}
+
+const MAX_TOOL_OUTPUT: usize = 32 * 1024;
+const MAX_TOOL_INPUT: usize = 16 * 1024;
+
+fn fmt_tokens(n: f64) -> String {
+    if n >= 1_000_000.0 {
+        format!("{:.2}M", n / 1_000_000.0)
+    } else if n >= 1_000.0 {
+        format!("{:.1}k", n / 1_000.0)
+    } else {
+        format!("{}", n as u64)
+    }
+}
+
+/// Best-effort context window for the picker's models; the kernel does not
+/// report limits, so this maps the common families.
+fn context_window_for(model: &Option<crate::config::ModelChoice>) -> u64 {
+    let id = model
+        .as_ref()
+        .map(|m| m.model_id.to_lowercase())
+        .unwrap_or_default();
+    if id.contains("gemini") || id.contains("gpt-4.1") || id.contains("gpt-5") {
+        1_048_576
+    } else if id.contains("claude") {
+        204_800
+    } else if id.contains("kimi") || id.contains("qwen") {
+        262_144
+    } else {
+        131_072
+    }
+}
+
+fn row(ui: &mut egui::Ui, key: &str, value: &str) {
+    let t = theme::active();
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 15.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.text(
+        egui::pos2(rect.left(), rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        key,
+        theme::ui_font(10.5),
+        t.text_faint,
+    );
+    painter.text(
+        egui::pos2(rect.right(), rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        crate::design::ellipsize(value, 118.0, 6.2),
+        theme::ui_font(10.5),
+        t.text_dim,
+    );
+}
+
+fn truncate_text(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut cut = max;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    text.push_str(
+        "
+
+… output truncated to keep memory low",
+    );
+}
+
+fn trim_json_strings(value: &mut serde_json::Value, max: usize) {
+    match value {
+        serde_json::Value::String(text) => truncate_text(text, max),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                trim_json_strings(item, max);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                trim_json_strings(item, max);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn trim_messages(messages: &mut [crate::agent::types::Message]) {
+    for message in messages {
+        for part in &mut message.parts {
+            if let Some(state) = part.state.as_mut() {
+                if let Some(output) = state.output.as_mut() {
+                    truncate_text(output, MAX_TOOL_OUTPUT);
+                }
+                if let Some(error) = state.error.as_mut() {
+                    truncate_text(error, 8 * 1024);
+                }
+                trim_json_strings(&mut state.input, MAX_TOOL_INPUT);
+            }
+        }
+    }
+}
+
+impl Drop for OxiApp {
+    fn drop(&mut self) {
+        self.agent_cmd.send(Cmd::Shutdown);
+    }
+}
+
+fn chrome_icon(ui: &mut Ui, rect: egui::Rect, icon: Icon, tip: &str) -> egui::Response {
+    let resp = ui.interact(rect, Id::unique(("chrome", tip)), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(space::RADIUS_S),
+            Color32::from_white_alpha(9),
+        );
+    }
+    icons::paint(
+        ui.painter(),
+        rect.shrink(8.0),
+        icon,
+        if resp.hovered() {
+            theme::active().text
+        } else {
+            theme::active().text_dim
+        },
+        1.4,
+    );
+    resp.on_hover_text(
+        RichText::new(tip)
+            .size(11.0)
+            .color(theme::active().text_dim),
+    )
+}
+
+fn segment(ui: &mut Ui, label: &str, active: bool, width: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
+    if active {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(6),
+            theme::active().surface_hi,
+        );
+    } else if resp.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(6),
+            Color32::from_white_alpha(5),
+        );
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        if active {
+            theme::ui_medium(11.5)
+        } else {
+            theme::ui_font(11.5)
+        },
+        if active {
+            theme::active().text
+        } else {
+            theme::active().text_faint
+        },
+    );
+    resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn app_name_is_stable() {
+        assert_eq!(crate::APP_NAME, "OxiCode");
+    }
+}

@@ -1,0 +1,676 @@
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// In-app Kilo account sign-in (device flow).
+#[derive(Clone, Debug, Default)]
+pub struct SignInState {
+    pub waiting: bool,
+    pub url: Option<String>,
+    pub code: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct SessionInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub time: SessionTime,
+    #[serde(default)]
+    pub tokens: Option<Value>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct SessionTime {
+    #[serde(default)]
+    pub created: u64,
+    #[serde(default)]
+    pub updated: u64,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct AgentInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub built_in: bool,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ModelInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub capabilities: Value,
+    /// Reasoning variants, either a map keyed by name or a bare list.
+    #[serde(default)]
+    pub variants: Value,
+}
+
+/// Variant names in the order the picker shows them.
+fn variant_order(name: &str) -> (u8, String) {
+    let rank = match name {
+        "none" | "off" => 0,
+        "minimal" | "low" => 1,
+        "medium" | "mid" => 2,
+        "high" => 3,
+        "max" => 4,
+        "xhigh" | "extra" => 5,
+        _ => 3,
+    };
+    (rank, name.to_lowercase())
+}
+
+fn variants_of(value: &Value) -> Vec<String> {
+    let mut names: Vec<String> = match value {
+        Value::Object(map) => map
+            .iter()
+            .filter(|(_, v)| v.get("disabled").and_then(Value::as_bool) != Some(true))
+            .map(|(k, _)| k.clone())
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.get("id").and_then(Value::as_str).map(str::to_string))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    names.sort_by_cached_key(|n| variant_order(n));
+    names.dedup();
+    names
+}
+
+/// The signed-in Kilo account, when there is one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    pub email: String,
+}
+
+impl Profile {
+    /// What to show next to the composer: the display name, else the address.
+    pub fn display(&self) -> &str {
+        if !self.name.is_empty() {
+            &self.name
+        } else {
+            &self.email
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Provider {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelInfo>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ProvidersResponse {
+    #[serde(default)]
+    pub providers: Vec<Provider>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ModelRef {
+    pub provider_id: String,
+    pub model_id: String,
+    pub label: String,
+    pub provider_label: String,
+    /// Reasoning variants the provider offers for this model (`low`, `high`,
+    /// `max`, …). Empty when the model has a single behaviour.
+    pub variants: Vec<String>,
+    /// The model accepts image input.
+    pub vision: bool,
+}
+
+impl ModelRef {
+    pub fn choice(&self) -> crate::config::ModelChoice {
+        crate::config::ModelChoice {
+            provider_id: self.provider_id.clone(),
+            model_id: self.model_id.clone(),
+        }
+    }
+
+    /// Best-effort free-tier detection used by the "free agents only" filter.
+    pub fn is_free(&self) -> bool {
+        let hay =
+            format!("{} {} {}", self.model_id, self.label, self.provider_label).to_lowercase();
+        hay.contains("free") || hay.contains("auto")
+    }
+
+    pub fn matches(&self, id: &str) -> bool {
+        self.model_id == id
+            || self.label == id
+            || format!("{}/{}", self.provider_id, self.model_id) == id
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct MessageInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub time: Option<Value>,
+    #[serde(default)]
+    pub error: Option<Value>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub tokens: Option<Value>,
+    #[serde(default)]
+    pub cost: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ToolState {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub input: Value,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub metadata: Value,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Part {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default, rename = "callID")]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub state: Option<ToolState>,
+    #[serde(default)]
+    pub synthetic: Option<bool>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
+    #[serde(default)]
+    pub hash: Option<String>,
+}
+
+impl Part {
+    pub fn text(&self) -> &str {
+        self.text.as_deref().unwrap_or("")
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Message {
+    #[serde(default)]
+    pub info: MessageInfo,
+    #[serde(default)]
+    pub parts: Vec<Part>,
+}
+
+pub fn export_markdown(title: &str, messages: &[Message]) -> String {
+    let mut body = format!(
+        "# {title}
+
+_Exported from OxiCode_
+"
+    );
+    for msg in messages {
+        let who = if msg.is_user() {
+            "You"
+        } else if msg.is_assistant() {
+            "OxiCode"
+        } else {
+            continue;
+        };
+        let text = msg.plain_text();
+        if text.trim().is_empty() {
+            continue;
+        }
+        body.push_str(&format!(
+            "
+## {who}
+
+{text}
+"
+        ));
+    }
+    body
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cost: f64,
+}
+
+impl Usage {
+    pub fn total(&self) -> u64 {
+        self.input + self.output
+    }
+}
+
+fn token_count(value: Option<&Value>) -> u64 {
+    let Some(value) = value else {
+        return 0;
+    };
+    if let Some(n) = value.as_u64() {
+        return n;
+    }
+    let field = |key: &str| value.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    let direct = field("input") + field("output");
+    if direct > 0 {
+        return direct;
+    }
+    value
+        .get("total")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(field("prompt") + field("completion"))
+}
+
+impl Message {
+    pub fn usage(&self) -> Usage {
+        Usage {
+            input: token_count(self.info.tokens.as_ref().and_then(|t| t.get("input"))),
+            output: token_count(self.info.tokens.as_ref().and_then(|t| t.get("output"))),
+            cost: self.info.cost.unwrap_or(0.0),
+        }
+    }
+
+    pub fn is_user(&self) -> bool {
+        self.info.role.eq_ignore_ascii_case("user")
+    }
+
+    pub fn is_assistant(&self) -> bool {
+        self.info.role.eq_ignore_ascii_case("assistant")
+    }
+
+    pub fn plain_text(&self) -> String {
+        self.parts
+            .iter()
+            .filter(|p| p.kind == "text")
+            .map(|p| p.text().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Todo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub priority: String,
+}
+
+impl Todo {
+    pub fn done(&self) -> bool {
+        matches!(self.status.as_str(), "completed" | "cancelled")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RunStatus {
+    #[default]
+    Idle,
+    Busy,
+    Retry,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PendingPermission {
+    pub session_id: String,
+    pub permission_id: String,
+    pub title: String,
+    pub kind: String,
+    pub target: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum AgentStatus {
+    Offline(String),
+    Starting,
+    Ready { version: String, cli: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentEvent {
+    pub kind: String,
+    pub props: Value,
+    pub directory: String,
+}
+
+/// Parse one upstream SSE data frame.
+pub fn parse_event(data: &str) -> Option<AgentEvent> {
+    let value: Value = serde_json::from_str(data).ok()?;
+    let inner = value.get("payload").unwrap_or(&value);
+    let kind = inner.get("type")?.as_str()?.to_string();
+    let props = inner.get("properties").cloned().unwrap_or(Value::Null);
+    if !props.is_object() {
+        return None;
+    }
+    let directory = value
+        .get("directory")
+        .and_then(|d| d.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some(AgentEvent {
+        kind,
+        props,
+        directory,
+    })
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{head}…")
+}
+
+/// Map a permission event payload (either the 1.18 or the newer shape).
+pub fn permission_from_props(props: &Value) -> Option<PendingPermission> {
+    let obj = props.as_object()?;
+    let id = obj.get("id")?.as_str()?.to_string();
+    let session_id = obj.get("sessionID")?.as_str()?.to_string();
+    let patterns: Vec<String> = obj
+        .get("patterns")
+        .and_then(|p| p.as_array())
+        .or_else(|| obj.get("pattern").and_then(|p| p.as_array()))
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let kind = obj
+        .get("permission")
+        .and_then(|v| v.as_str())
+        .or_else(|| obj.get("type").and_then(|v| v.as_str()))
+        .unwrap_or("tool")
+        .to_string();
+    let metadata = obj.get("metadata");
+    let what = obj
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| patterns.first().cloned())
+        .or_else(|| {
+            metadata
+                .and_then(|m| m.get("command"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            metadata
+                .and_then(|m| m.get("path"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| kind.clone());
+    let title = if what == kind || what.starts_with(&format!("{kind}: ")) {
+        what.clone()
+    } else {
+        format!("{kind}: {}", shorten(&what, 90))
+    };
+    let always: Vec<String> = obj
+        .get("always")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(PendingPermission {
+        session_id,
+        permission_id: id,
+        title: shorten(&title, 300),
+        kind,
+        target: shorten(&what, 300),
+        detail: if always.is_empty() {
+            None
+        } else {
+            Some(shorten(
+                &format!("“Always” remembers: {}", always.join(", ")),
+                300,
+            ))
+        },
+    })
+}
+
+pub fn parse_models(value: &Value) -> Vec<ModelRef> {
+    let providers: Vec<Provider> =
+        if let Some(arr) = value.get("providers").and_then(|p| p.as_array()) {
+            arr.iter()
+                .filter_map(|p| serde_json::from_value(p.clone()).ok())
+                .collect()
+        } else if let Some(arr) = value.get("all").and_then(|p| p.as_array()) {
+            arr.iter()
+                .filter_map(|p| serde_json::from_value(p.clone()).ok())
+                .collect()
+        } else {
+            serde_json::from_value::<ProvidersResponse>(value.clone())
+                .map(|r| r.providers)
+                .unwrap_or_default()
+        };
+    let mut out = Vec::new();
+    for p in providers {
+        let provider_label = if p.name.is_empty() {
+            p.id.clone()
+        } else {
+            p.name.clone()
+        };
+        for (id, model) in p.models {
+            let name = if model.name.is_empty() {
+                if model.id.is_empty() {
+                    id.clone()
+                } else {
+                    model.id.clone()
+                }
+            } else {
+                model.name
+            };
+            out.push(ModelRef {
+                provider_id: p.id.clone(),
+                model_id: if model.id.is_empty() { id } else { model.id },
+                label: name,
+                provider_label: provider_label.clone(),
+                variants: variants_of(&model.variants),
+                vision: model
+                    .capabilities
+                    .get("input")
+                    .and_then(|i| i.get("image"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+    }
+    out.sort_by_cached_key(|m| m.label.to_lowercase());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_variants_parse_in_effort_order() {
+        let value = serde_json::json!({
+            "providers": [{
+                "id": "p",
+                "name": "P",
+                "models": {
+                    "m": {
+                        "id": "m",
+                        "name": "Model",
+                        "variants": {
+                            "high": {},
+                            "none": {},
+                            "max": {},
+                            "low": { "disabled": true }
+                        }
+                    }
+                }
+            }]
+        });
+        let models = parse_models(&value);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].variants, vec!["none", "high", "max"]);
+    }
+
+    #[test]
+    fn aggregates_usage_tokens() {
+        let msg = Message {
+            info: MessageInfo {
+                id: "1".into(),
+                role: "assistant".into(),
+                tokens: Some(serde_json::json!({"input": 120, "output": 30})),
+                cost: Some(0.0025),
+                ..Default::default()
+            },
+            parts: vec![],
+        };
+        let usage = msg.usage();
+        assert_eq!(usage.input, 120);
+        assert_eq!(usage.output, 30);
+        assert_eq!(usage.total(), 150);
+        assert!((usage.cost - 0.0025).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exports_readable_markdown() {
+        let msgs = vec![
+            Message {
+                info: MessageInfo {
+                    id: "1".into(),
+                    role: "user".into(),
+                    ..Default::default()
+                },
+                parts: vec![Part {
+                    kind: "text".into(),
+                    text: Some("hello".into()),
+                    ..Default::default()
+                }],
+            },
+            Message {
+                info: MessageInfo {
+                    id: "2".into(),
+                    role: "assistant".into(),
+                    ..Default::default()
+                },
+                parts: vec![Part {
+                    kind: "text".into(),
+                    text: Some("world".into()),
+                    ..Default::default()
+                }],
+            },
+        ];
+        let md = export_markdown("Demo", &msgs);
+        assert!(md.starts_with("# Demo"));
+        assert!(md.contains(
+            "## You
+
+hello"
+        ));
+        assert!(md.contains(
+            "## OxiCode
+
+world"
+        ));
+    }
+
+    #[test]
+    fn parses_wrapped_and_bare_events() {
+        let wrapped = r#"{"directory":"/proj","payload":{"type":"session.idle","properties":{"sessionID":"s1"}}}"#;
+        let ev = parse_event(wrapped).unwrap();
+        assert_eq!(ev.kind, "session.idle");
+        assert_eq!(ev.props["sessionID"], "s1");
+        assert_eq!(ev.directory, "/proj");
+
+        let bare = r#"{"type":"message.updated","properties":{}}"#;
+        assert_eq!(parse_event(bare).unwrap().kind, "message.updated");
+        assert!(parse_event("not json").is_none());
+        assert!(parse_event(r#"{"type":"x","properties":[]}"#).is_none());
+    }
+
+    #[test]
+    fn maps_permission_payloads() {
+        let props = serde_json::json!({
+            "id":"per_1","sessionID":"ses_1","permission":"bash",
+            "patterns":["rm -rf /tmp/x"],"always":["rm *"],
+            "metadata":{"command":"rm -rf /tmp/x"}
+        });
+        let p = permission_from_props(&props).unwrap();
+        assert_eq!(p.permission_id, "per_1");
+        assert_eq!(p.kind, "bash");
+        assert!(p.title.contains("rm -rf /tmp/x"));
+        assert!(p.detail.unwrap().contains("rm *"));
+    }
+
+    #[test]
+    fn permissions_need_ids() {
+        assert!(permission_from_props(&serde_json::json!({"type":"edit"})).is_none());
+    }
+
+    #[test]
+    fn parses_model_catalog() {
+        let value = serde_json::json!({
+            "providers": [
+                {"id":"kilo","name":"Kilo","models":{"kilo-auto/free":{"id":"kilo-auto/free","name":"Kilo Auto (Free)"}}},
+                {"id":"openrouter","models":{"qwen/qwen3":{"id":"qwen/qwen3"}}}
+            ]
+        });
+        let models = parse_models(&value);
+        assert_eq!(models.len(), 2);
+        assert!(models.iter().any(|m| m.label == "Kilo Auto (Free)"));
+        assert!(models
+            .iter()
+            .any(|m| m.model_id == "qwen/qwen3" && m.label == "qwen/qwen3"));
+    }
+
+    #[test]
+    fn message_roles_and_text() {
+        let msg: Message = serde_json::from_str(
+            r#"{"info":{"role":"assistant"},"parts":[{"type":"text","text":"hi"},{"type":"tool","tool":"bash"}]}"#,
+        )
+        .unwrap();
+        assert!(msg.is_assistant());
+        assert_eq!(msg.plain_text(), "hi");
+    }
+}

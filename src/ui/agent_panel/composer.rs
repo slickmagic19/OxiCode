@@ -1,0 +1,637 @@
+//! Composer: the undocked card at the foot of the panel — attach strip, input,
+//! agent/model chips and the square send control (Barang `composer-box`).
+
+use super::style::dd_chip;
+use super::{AgentAction, AgentData, AgentPrefs, AgentUi, Attachment};
+use crate::icons::{self, Icon};
+use crate::theme::Theme;
+use egui::{Color32, CornerRadius, Margin, Sense, Stroke, Ui, Vec2};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Picker {
+    Agent,
+    Model,
+    Reasoning,
+}
+
+pub fn composer(
+    ui: &mut Ui,
+    data: &AgentData,
+    state: &mut AgentUi,
+    theme: &Theme,
+    prefs: AgentPrefs<'_>,
+    actions: &mut Vec<AgentAction>,
+) -> bool {
+    let mut send = false;
+    let rect = ui.max_rect();
+    let id = ui.scope_id().with("composer-edit");
+    let focused = ui.memory(|m| m.has_focus(id));
+    let enter = focused
+        && !ui.input(|i| i.modifiers.shift)
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+
+    let mut top = rect.top() + 6.0;
+
+    // Attachment strip, above the card, on the same 14 px grid.
+    if !state.attachments.is_empty() {
+        let mut remove = None;
+        let strip = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 14.0, top),
+            egui::vec2((rect.width() - 28.0).max(120.0), 30.0),
+        );
+        let mut strip_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(strip)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        strip_ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        for (i, a) in state.attachments.iter().enumerate() {
+            if attach_chip(&mut strip_ui, a, theme).clicked() {
+                remove = Some(i);
+            }
+        }
+        if let Some(i) = remove {
+            actions.push(AgentAction::RemoveAttachment(i));
+        }
+        top += 38.0;
+    }
+
+    // The card itself: an exact rect, so the geometry can never drift.
+    let box_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 14.0, top),
+        egui::pos2(rect.right() - 14.0, top + 92.0),
+    );
+    ui.painter().rect(
+        box_rect,
+        CornerRadius::same(6),
+        theme.surface,
+        Stroke::new(
+            1.0,
+            if focused {
+                super::style::tint(theme.border, theme.accent, 0.45)
+            } else {
+                theme.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner_left = box_rect.left() + 16.0;
+    let inner_right = box_rect.right() - 8.0;
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(inner_left, box_rect.top() + 8.0),
+        egui::pos2(inner_right, box_rect.top() + 50.0),
+    );
+    let mut text_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    text_ui.set_width(text_rect.width());
+
+    // Paste-to-attach runs before the text field: egui-winit turns Ctrl+V on a
+    // text clipboard into Event::Paste and drops the key event entirely, so an
+    // image only ever arrives as Event::PasteImage (which a TextEdit ignores)
+    // and a file copied in Explorer produces no event at all — the key is
+    // sniffed from the OS in that case.
+    let mut paste_paths: Option<Vec<std::path::PathBuf>> = None;
+    let mut paste_clipboard = false;
+    let ours = focused || ui.rect_contains_pointer(rect);
+    let ctrl_v = crate::clipboard::take_paste_hit();
+    text_ui.input_mut(|i| {
+        if ours {
+            if let Some(text) = i.events.iter().find_map(|e| match e {
+                egui::Event::Paste(t) => Some(t.clone()),
+                _ => None,
+            }) {
+                if let Some(paths) = super::pasted_file_paths(&text) {
+                    i.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
+                    paste_paths = Some(paths);
+                }
+            }
+            if i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::PasteImage(_)))
+            {
+                i.events
+                    .retain(|e| !matches!(e, egui::Event::PasteImage(_)));
+                paste_clipboard = true;
+            }
+        }
+    });
+    if !paste_clipboard && ours && ctrl_v && crate::clipboard::rich() {
+        paste_clipboard = true;
+    }
+    if let Some(paths) = paste_paths {
+        actions.push(AgentAction::AttachPaths(paths));
+    }
+    if paste_clipboard {
+        actions.push(AgentAction::PasteClipboard);
+    }
+
+    let edit = text_ui.add(
+        egui::TextEdit::multiline(&mut state.composer)
+            .id(id)
+            .frame(egui::Frame::NONE)
+            .desired_width(text_rect.width())
+            .desired_rows(2)
+            .hint_text(
+                egui::RichText::new("Ask, build, refactor…")
+                    .size(13.5)
+                    .color(theme.text_faint),
+            )
+            .font(crate::theme::ui_font(13.5))
+            .text_color(theme.text)
+            .margin(Vec2::ZERO),
+    );
+    if state.focus_composer {
+        edit.request_focus();
+        state.focus_composer = false;
+    }
+
+    // Footer row: agent chip, model chip, send control — pinned to the card's
+    // bottom edge with the same left inset as the text.
+    let row_rect = egui::Rect::from_min_max(
+        egui::pos2(inner_left, box_rect.bottom() - 38.0),
+        egui::pos2(inner_right, box_rect.bottom() - 8.0),
+    );
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(row_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let mut chip_rects: Vec<(Picker, egui::Rect)> = Vec::new();
+    row.spacing_mut().item_spacing.x = 8.0;
+    let agent = prefs
+        .agent_name
+        .filter(|a| !a.is_empty())
+        .unwrap_or("build");
+    let agent_chip = dd_chip(
+        &mut row,
+        Icon::Robot,
+        &super::upper_first(agent),
+        theme,
+        state.picker == Some(Picker::Agent),
+    );
+    if agent_chip.clicked() {
+        state.picker = if state.picker == Some(Picker::Agent) {
+            None
+        } else {
+            Some(Picker::Agent)
+        };
+    }
+    chip_rects.push((Picker::Agent, agent_chip.rect));
+    let model_label = prefs
+        .model
+        .map(|m| {
+            m.model_id
+                .rsplit('/')
+                .next()
+                .unwrap_or(&m.model_id)
+                .to_string()
+        })
+        .unwrap_or_else(|| "Auto".to_string());
+    let model_chip = dd_chip(
+        &mut row,
+        Icon::Cpu,
+        &crate::design::ellipsize(&model_label, 150.0, 6.2),
+        theme,
+        state.picker == Some(Picker::Model),
+    );
+    if model_chip.clicked() {
+        state.picker = if state.picker == Some(Picker::Model) {
+            None
+        } else {
+            Some(Picker::Model)
+        };
+    }
+    chip_rects.push((Picker::Model, model_chip.rect));
+    // The effort chip only exists for models that offer a choice; the label is
+    // the level itself, with the sparkle carrying the meaning.
+    let variants = variants_for(data, prefs.model);
+    if !variants.is_empty() {
+        let current = prefs
+            .reasoning
+            .filter(|v| variants.iter().any(|x| x.eq_ignore_ascii_case(v)));
+        let label = match current {
+            Some(v) => super::upper_first(v),
+            None => "Auto".to_string(),
+        };
+        let chip = dd_chip(
+            &mut row,
+            Icon::Sparkle,
+            &label,
+            theme,
+            state.picker == Some(Picker::Reasoning),
+        );
+        if chip.clicked() {
+            state.picker = if state.picker == Some(Picker::Reasoning) {
+                None
+            } else {
+                Some(Picker::Reasoning)
+            };
+        }
+        chip_rects.push((Picker::Reasoning, chip.rect));
+    }
+    row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let busy = data.is_busy();
+        let armed = !state.composer.trim().is_empty() || !state.attachments.is_empty();
+        if send_button(ui, busy, armed, theme) {
+            if busy {
+                actions.push(AgentAction::Abort);
+            } else {
+                send = true;
+            }
+        }
+        ui.add_space(2.0);
+        // Who is signed in, bottom right where the composer meets the panel
+        // edge: the account name, or the way in when there is none.
+        if let Some(profile) = &data.profile {
+            account_label(ui, profile.display(), theme);
+        } else if sign_in_chip(ui, theme) {
+            actions.push(AgentAction::SignIn);
+        }
+    });
+
+    for (which, rect) in chip_rects {
+        if state.picker == Some(which) {
+            picker(ui.ctx(), rect, data, state, theme, prefs, actions);
+        }
+    }
+    if enter && !state.composer.trim().is_empty() {
+        send = true;
+    }
+    send
+}
+
+/// Signed-in identity, quiet enough to live in the composer footer.
+fn account_label(ui: &mut Ui, name: &str, theme: &Theme) {
+    let galley = ui.painter().layout_no_wrap(
+        name.to_owned(),
+        crate::theme::ui_font(11.5),
+        theme.text_faint,
+    );
+    let width = (galley.size().x + 24.0).min(140.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 7.0, rect.center().y),
+            Vec2::splat(11.0),
+        ),
+        Icon::User,
+        theme.text_faint,
+        1.1,
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        crate::design::ellipsize(name, width - 20.0, 6.0),
+        crate::theme::ui_font(11.5),
+        theme.text_dim,
+    );
+    let _ = resp.on_hover_text(
+        egui::RichText::new("Signed in to Kilo Code")
+            .size(11.0)
+            .color(theme.text_dim),
+    );
+}
+
+/// The way in, shown only while signed out.
+fn sign_in_chip(ui: &mut Ui, theme: &Theme) -> bool {
+    let galley = ui.painter().layout_no_wrap(
+        "Sign in".to_owned(),
+        crate::theme::ui_font(11.5),
+        theme.accent_text,
+    );
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 26.0, 24.0), Sense::click());
+    let hot = resp.hovered();
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        if hot {
+            super::style::tint(theme.surface_hi, theme.accent, 0.18)
+        } else {
+            Color32::TRANSPARENT
+        },
+        Stroke::new(1.0, if hot { theme.accent } else { theme.border }),
+        egui::StrokeKind::Inside,
+    );
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 10.0, rect.center().y),
+            Vec2::splat(11.0),
+        ),
+        Icon::SignIn,
+        theme.accent_text,
+        1.1,
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 19.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Sign in",
+        crate::theme::ui_font(11.5),
+        theme.accent_text,
+    );
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(
+        egui::RichText::new("Sign in to Kilo Code")
+            .size(11.0)
+            .color(theme.text_dim),
+    )
+    .clicked()
+}
+
+fn send_button(ui: &mut Ui, busy: bool, armed: bool, theme: &Theme) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let (fill, edge, glyph) = if busy {
+        // Stop is destructive: the same square turns red while a run is live.
+        (theme.red, theme.red, Color32::from_rgb(0x12, 0x06, 0x06))
+    } else if armed {
+        (
+            theme.accent,
+            theme.accent,
+            Color32::from_rgb(0x08, 0x0c, 0x14),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            Color32::TRANSPARENT,
+            theme.text_faint,
+        )
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        fill,
+        Stroke::new(1.0, edge),
+        egui::StrokeKind::Inside,
+    );
+    let icon = if busy { Icon::Stop } else { Icon::ArrowUp };
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
+        icon,
+        glyph,
+        1.4,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(
+        egui::RichText::new(if busy { "Stop" } else { "Send (Enter)" })
+            .size(11.0)
+            .color(theme.text_dim),
+    )
+    .clicked()
+}
+
+/// Reasoning variants offered by the selected model.
+fn variants_for(data: &AgentData, model: Option<&crate::config::ModelChoice>) -> Vec<String> {
+    let Some(model) = model else {
+        return Vec::new();
+    };
+    data.models
+        .iter()
+        .find(|m| m.provider_id == model.provider_id && m.model_id == model.model_id)
+        .map(|m| m.variants.clone())
+        .unwrap_or_default()
+}
+
+fn attach_chip(ui: &mut Ui, a: &Attachment, theme: &Theme) -> egui::Response {
+    let resp = egui::Frame::new()
+        .fill(theme.surface_hi)
+        .stroke(Stroke::new(1.0, theme.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                if let Some(image) = &a.image {
+                    let tex = a.texture.clone().unwrap_or_else(|| {
+                        ui.ctx().load_texture(
+                            format!("chip-{}", a.name),
+                            egui::ColorImage::from_rgba_unmultiplied(
+                                [image.width as usize, image.height as usize],
+                                &image.rgba,
+                            ),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                    ui.painter().image(
+                        tex.id(),
+                        rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    icons::show(ui, Icon::File, 13.0, theme.text_dim);
+                }
+                ui.label(
+                    egui::RichText::new(crate::design::ellipsize(&a.name, 150.0, 6.0))
+                        .size(11.5)
+                        .color(theme.text_dim),
+                );
+                icons::show(ui, Icon::Close, 11.0, theme.text_faint);
+            });
+        })
+        .response
+        .interact(Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn picker(
+    ctx: &egui::Context,
+    anchor: egui::Rect,
+    data: &AgentData,
+    state: &mut AgentUi,
+    theme: &Theme,
+    prefs: AgentPrefs<'_>,
+    actions: &mut Vec<AgentAction>,
+) {
+    let mut close = false;
+    let mut chosen: Option<AgentAction> = None;
+    let pos = egui::pos2(anchor.left(), anchor.top() - 6.0);
+    egui::Area::new(egui::Id::unique("composer-picker"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme.surface_hi)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 10],
+                    blur: 26,
+                    spread: 0,
+                    color: Color32::from_black_alpha(90),
+                })
+                .inner_margin(Margin::symmetric(6, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(220.0);
+                    ui.set_max_width(300.0);
+                    match state.picker {
+                        Some(Picker::Agent) => {
+                            egui::ScrollArea::vertical()
+                                .max_height(260.0)
+                                .show(ui, |ui| {
+                                    for a in &data.agents {
+                                        let label = if a.name.is_empty() {
+                                            a.mode.clone()
+                                        } else {
+                                            a.name.clone()
+                                        };
+                                        if row(ui, &super::upper_first(&label), theme).clicked() {
+                                            chosen = Some(AgentAction::SetAgent(a.name.clone()));
+                                        }
+                                    }
+                                });
+                        }
+                        Some(Picker::Reasoning) => {
+                            let active = prefs.reasoning.unwrap_or("");
+                            if row_hint(ui, "Auto", "model decides", theme).clicked() {
+                                chosen = Some(AgentAction::SetReasoning(None));
+                            }
+                            for variant in variants_for(data, prefs.model) {
+                                let label = super::upper_first(&variant);
+                                let text = if variant.eq_ignore_ascii_case(active) {
+                                    format!("✓ {label}")
+                                } else {
+                                    label
+                                };
+                                if row(ui, &text, theme).clicked() {
+                                    chosen = Some(AgentAction::SetReasoning(Some(variant)));
+                                }
+                            }
+                        }
+                        Some(Picker::Model) => {
+                            if row(ui, "Auto (server default)", theme).clicked() {
+                                chosen =
+                                    Some(AgentAction::SetModel(crate::agent::types::ModelRef {
+                                        provider_id: String::new(),
+                                        model_id: String::new(),
+                                        label: "Auto".into(),
+                                        provider_label: String::new(),
+                                        variants: Vec::new(),
+                                        vision: false,
+                                    }));
+                            }
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .max_height(240.0)
+                                .show(ui, |ui| {
+                                    let mut provider = String::new();
+                                    for m in data
+                                        .models
+                                        .iter()
+                                        .filter(|m| !prefs.free_only || m.is_free())
+                                    {
+                                        if m.provider_label != provider {
+                                            provider = m.provider_label.clone();
+                                            ui.label(
+                                                egui::RichText::new(&provider)
+                                                    .size(10.0)
+                                                    .color(theme.text_faint),
+                                            );
+                                        }
+                                        if row(ui, &m.label, theme).clicked() {
+                                            chosen = Some(AgentAction::SetModel(m.clone()));
+                                        }
+                                    }
+                                });
+                            ui.separator();
+                            if row(ui, "Add model…", theme).clicked() {
+                                chosen = Some(AgentAction::AddModel);
+                            }
+                            if row(ui, "Add provider…", theme).clicked() {
+                                chosen = Some(AgentAction::AddProvider);
+                            }
+                        }
+                        None => {}
+                    }
+                });
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.any_click()
+                    && i.pointer
+                        .interact_pos()
+                        .map(|p| !anchor.expand(4.0).contains(p))
+                        .unwrap_or(false)
+            });
+            if clicked_outside {
+                close = true;
+            }
+        });
+    if let Some(action) = chosen {
+        actions.push(action);
+        close = true;
+    }
+    if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.picker = None;
+    }
+}
+
+/// A picker row with a dim right-aligned hint.
+fn row_hint(ui: &mut Ui, label: &str, hint: &str, theme: &Theme) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), super::style::hover_fill());
+    }
+    ui.painter().text(
+        egui::pos2(rect.right() - 8.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        hint,
+        crate::theme::ui_font(10.0),
+        theme.text_faint,
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        crate::design::ellipsize(label, rect.width() - 82.0, 6.2),
+        crate::theme::ui_font(12.0),
+        if resp.hovered() {
+            theme.text
+        } else {
+            theme.text_dim
+        },
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+fn row(ui: &mut Ui, label: &str, theme: &Theme) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), super::style::hover_fill());
+    }
+    ui.painter().text(
+        egui::pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        crate::design::ellipsize(label, rect.width() - 20.0, 6.2),
+        crate::theme::ui_font(12.0),
+        if resp.hovered() {
+            theme.text
+        } else {
+            theme.text_dim
+        },
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}

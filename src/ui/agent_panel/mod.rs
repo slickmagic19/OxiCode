@@ -1,0 +1,996 @@
+//! Agent panel, rebuilt from the ground up against Barang's chat panel
+//! (`web/src/ui/chat.ts`): a full-bleed session tab strip, a Qoder-style
+//! transcript (brand-tinted prompt card, prose, folded action runs, file
+//! cards), a changes section with Keep / Reject, and the undocked composer.
+
+mod changes;
+mod composer;
+mod style;
+mod tabs;
+mod transcript;
+
+pub use changes::{derive_changes, revert, review_key, ChangeEntry};
+pub use composer::Picker;
+
+use crate::agent::types::{
+    AgentStatus, Message, PendingPermission, SessionInfo, SignInState, Todo,
+};
+use crate::icons::{self, Icon};
+use crate::theme::{self, Theme};
+use egui::{Color32, CornerRadius, Margin, Sense, Stroke, Ui};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Default)]
+pub struct ImageAttachment {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<Vec<u8>>,
+    /// PNG bytes the agent receives; empty when encoding failed.
+    pub png: std::sync::Arc<Vec<u8>>,
+}
+
+#[derive(Clone, Default)]
+pub struct Attachment {
+    pub name: String,
+    pub content: String,
+    pub image: Option<ImageAttachment>,
+    pub texture: Option<egui::TextureHandle>,
+}
+
+impl Attachment {
+    pub fn text(name: String, content: String) -> Self {
+        Self {
+            name,
+            content,
+            image: None,
+            texture: None,
+        }
+    }
+}
+
+impl Default for AgentStatus {
+    fn default() -> Self {
+        AgentStatus::Offline("Open a folder to start Kilo Code".into())
+    }
+}
+
+pub struct AgentData {
+    pub status: AgentStatus,
+    pub connected: bool,
+    pub sessions: Vec<SessionInfo>,
+    pub models: Vec<crate::agent::types::ModelRef>,
+    pub agents: Vec<crate::agent::types::AgentInfo>,
+    pub active: Option<String>,
+    pub messages: Vec<Message>,
+    pub todos: Vec<Todo>,
+    pub run: crate::agent::types::RunStatus,
+    pub permissions: Vec<PendingPermission>,
+    pub logs: Vec<String>,
+    pub error: Option<String>,
+    pub signin: SignInState,
+    pub installing: bool,
+    /// Signed-in Kilo account, when there is one.
+    pub profile: Option<crate::agent::types::Profile>,
+    pub titles: HashMap<String, String>,
+}
+
+impl Default for AgentData {
+    fn default() -> Self {
+        Self {
+            status: AgentStatus::default(),
+            connected: false,
+            sessions: Vec::new(),
+            models: Vec::new(),
+            agents: Vec::new(),
+            active: None,
+            messages: Vec::new(),
+            todos: Vec::new(),
+            run: crate::agent::types::RunStatus::Idle,
+            permissions: Vec::new(),
+            logs: Vec::new(),
+            error: None,
+            signin: SignInState::default(),
+            installing: false,
+            profile: None,
+            titles: HashMap::new(),
+        }
+    }
+}
+
+impl AgentData {
+    pub fn title_for(&self, id: &str) -> Option<&str> {
+        self.titles
+            .get(id)
+            .map(String::as_str)
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.title.as_str())
+            })
+            .filter(|t| !t.is_empty())
+    }
+
+    pub fn usage(&self) -> crate::agent::types::Usage {
+        let mut total = crate::agent::types::Usage::default();
+        for message in &self.messages {
+            let u = message.usage();
+            total.input += u.input;
+            total.output += u.output;
+            total.cost += u.cost;
+        }
+        total
+    }
+
+    pub fn active_title(&self) -> Option<&str> {
+        let id = self.active.as_deref()?;
+        self.title_for(id)
+    }
+
+    pub fn ready(&self) -> bool {
+        matches!(self.status, AgentStatus::Ready { .. })
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.run != crate::agent::types::RunStatus::Idle
+    }
+}
+
+/// Screen-space geometry of one rendered prompt card, refreshed every frame so
+/// the panel can pin the question that owns the visible part of the transcript.
+#[derive(Clone, Copy, Default)]
+pub struct MsgGeo {
+    pub idx: usize,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+#[derive(Default)]
+pub struct AgentUi {
+    pub composer: String,
+    pub attachments: Vec<Attachment>,
+    pub sent: Vec<(String, Vec<Attachment>)>,
+    pub next_att_id: u64,
+    pub lightbox: Option<Attachment>,
+    pub focus_composer: bool,
+    pub stick_bottom: bool,
+    pub chat_scroll: Option<f32>,
+    pub open_folds: HashSet<String>,
+    pub collapsed_cards: HashSet<String>,
+    pub reviewed: HashSet<String>,
+    pub changes_open: bool,
+    pub todos_open: bool,
+    pub picker: Option<Picker>,
+    pub feedback: HashMap<usize, i8>,
+    pub msg_geo: Vec<MsgGeo>,
+    pub pin_jump: Option<(usize, f32)>,
+    pub flash: Option<(usize, f64)>,
+    pub reason_edits: HashMap<String, String>,
+    pub reason_edit: Option<String>,
+    pub reason_draft: String,
+}
+
+impl AgentUi {
+    pub fn new() -> Self {
+        Self {
+            changes_open: true,
+            todos_open: true,
+            ..Default::default()
+        }
+    }
+}
+
+pub enum AgentAction {
+    EditPrompt(usize),
+    RetryLast,
+    ExportChat,
+    RenameSession(String),
+    NewSession,
+    SelectSession(String),
+    DeleteSession(String),
+    TogglePin(String),
+    AttachFile,
+    RemoveAttachment(usize),
+    AttachPaths(Vec<std::path::PathBuf>),
+    PasteClipboard,
+    Refresh,
+    Restart,
+    Send,
+    Abort,
+    Permission {
+        session: String,
+        permission: String,
+        response: &'static str,
+    },
+    SetModel(crate::agent::types::ModelRef),
+    SetReasoning(Option<String>),
+    AddModel,
+    AddProvider,
+    SetAgent(String),
+    ClearError,
+    OpenSettings,
+    Suggest(String),
+    SignIn,
+    CancelSignIn,
+    InstallKilo,
+    KeepChange {
+        path: String,
+        fp: String,
+    },
+    RejectChange {
+        path: String,
+        fp: String,
+    },
+    KeepAllChanges,
+    RejectAllChanges,
+    OpenFile(String),
+}
+
+#[derive(Clone, Copy)]
+pub struct AgentPrefs<'a> {
+    pub model: Option<&'a crate::config::ModelChoice>,
+    pub agent_name: Option<&'a str>,
+    pub full_auto: bool,
+    pub free_only: bool,
+    /// Reasoning variant in force for the selected model, if any.
+    pub reasoning: Option<&'a str>,
+    pub pinned: &'a [String],
+}
+
+pub fn show(
+    ui: &mut Ui,
+    data: &AgentData,
+    state: &mut AgentUi,
+    theme: &Theme,
+    prefs: AgentPrefs<'_>,
+) -> Vec<AgentAction> {
+    let mut actions = Vec::new();
+    let avail = ui.max_rect();
+    ui.painter().rect_filled(avail, 0, theme.panel);
+    ui.allocate_rect(avail, Sense::hover());
+
+    let mut bottom = avail.bottom();
+
+    // 1) Composer on the floor.
+    let mut composer_h = 114.0;
+    if !state.attachments.is_empty() {
+        composer_h += 38.0;
+    }
+    let composer_rect = egui::Rect::from_min_max(
+        egui::pos2(avail.left(), bottom - composer_h),
+        egui::pos2(avail.right(), bottom),
+    );
+    bottom -= composer_h;
+
+    // 2) CHANGES: this session's edits with Keep / Reject.
+    let session = data.active.clone().unwrap_or_default();
+    let session_changes = derive_changes(&data.messages);
+    if !session_changes.is_empty() {
+        let rows = session_changes.len().min(6) as f32;
+        let list_h = if state.changes_open {
+            8.0 + rows * 30.0 + 8.0
+        } else {
+            0.0
+        };
+        let h = 12.0 + 28.0 + list_h + 6.0;
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(avail.left(), bottom - h),
+            egui::pos2(avail.right(), bottom),
+        );
+        bottom -= h;
+        let mut child = child_ui(ui, rect);
+        changes::section(
+            &mut child,
+            &session_changes,
+            state,
+            &session,
+            theme,
+            &mut actions,
+        );
+    }
+
+    // 3) Todo checklist.
+    if !data.todos.is_empty() {
+        let list_h = if state.todos_open {
+            5.0 + data.todos.len().min(5) as f32 * 20.0 + 4.0
+        } else {
+            0.0
+        };
+        let h = 8.0 + 24.0 + list_h;
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(avail.left() + 14.0, bottom - h),
+            egui::pos2(avail.right() - 14.0, bottom),
+        );
+        bottom -= h;
+        let mut child = child_ui(ui, rect);
+        todos_section(&mut child, data, state, theme);
+    }
+
+    // 5) Error banner.
+    if let Some(err) = &data.error {
+        let h = 44.0;
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(avail.left() + 14.0, bottom - h),
+            egui::pos2(avail.right() - 14.0, bottom),
+        );
+        bottom -= h;
+        let mut child = child_ui(ui, rect);
+        error_box(&mut child, err, theme, &mut actions);
+    }
+
+    // 6) Permission approvals.
+    for p in &data.permissions {
+        let h = 104.0;
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(avail.left() + 14.0, bottom - h),
+            egui::pos2(avail.right() - 14.0, bottom),
+        );
+        bottom -= h;
+        let mut child = child_ui(ui, rect);
+        permission_card(&mut child, p, theme, &mut actions);
+    }
+
+    // 7) Session tabs on top.
+    let tabs_rect = egui::Rect::from_min_max(
+        avail.min,
+        egui::pos2(avail.right(), avail.top() + style::STRIP_H),
+    );
+    let mut tabs_ui = child_ui(ui, tabs_rect);
+    tabs::strip(&mut tabs_ui, data, state, theme, &mut actions);
+
+    // 8) Transcript fills the middle.
+    let list_rect = egui::Rect::from_min_max(
+        egui::pos2(avail.left(), tabs_rect.bottom()),
+        egui::pos2(avail.right(), bottom.max(tabs_rect.bottom())),
+    );
+    if list_rect.height() > 20.0 {
+        let mut list_ui = child_ui(ui, list_rect);
+        let list_h = list_rect.height();
+        state.msg_geo.clear();
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("agent-transcript")
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .max_height(list_h)
+            .stick_to_bottom(state.stick_bottom && state.chat_scroll.is_none());
+        if let Some(target) = state.chat_scroll.take() {
+            scroll = scroll.vertical_scroll_offset(target.max(0.0));
+        }
+        let signin_open = data.signin.waiting || data.signin.error.is_some();
+        let out = scroll.show(&mut list_ui, |ui| {
+            ui.add_space(16.0);
+            let view_w = ui.available_width();
+            ui.horizontal(|ui| {
+                ui.add_space(14.0);
+                let w = (view_w - 28.0).max(80.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(w);
+                        transcript::body(ui, data, state, theme, w, &mut actions);
+                        if signin_open || !data.ready() {
+                            if data.messages.is_empty() {
+                                ui.add_space(12.0);
+                            }
+                            ui_state_card(ui, data, theme, &mut actions);
+                        }
+                    },
+                );
+            });
+            ui.add_space(26.0);
+        });
+        pin_bar(ui, list_rect, data, state, theme, &out);
+    }
+
+    // 9) Composer.
+    let mut composer_ui = child_ui(ui, composer_rect);
+    if composer::composer(&mut composer_ui, data, state, theme, prefs, &mut actions) {
+        actions.push(AgentAction::Send);
+    }
+
+    if state.lightbox.is_some() {
+        lightbox(ui.ctx(), state, theme);
+    }
+    actions
+}
+
+/// The question that owns the visible part of the transcript, pinned to the top
+/// of the list once its card has scrolled away (Barang's `chat-pinbar`). A
+/// click scrolls the card back into view and flashes it.
+fn pin_bar(
+    ui: &mut Ui,
+    list_rect: egui::Rect,
+    data: &AgentData,
+    state: &mut AgentUi,
+    theme: &Theme,
+    out: &egui::scroll_area::ScrollAreaOutput<()>,
+) {
+    let Some(geo) = state
+        .msg_geo
+        .iter()
+        .rev()
+        .find(|g| g.top <= out.inner_rect.top() + 0.5)
+        .copied()
+    else {
+        return;
+    };
+    // Only once the card itself is gone from the viewport.
+    if geo.bottom > out.inner_rect.top() + 0.5 {
+        return;
+    }
+    let Some(msg) = data.messages.get(geo.idx) else {
+        return;
+    };
+    let text = prompt_summary(msg);
+    if text.is_empty() {
+        return;
+    }
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(list_rect.left() + 14.0, list_rect.top() + 6.0),
+        egui::pos2(list_rect.right() - 14.0, list_rect.top() + 38.0),
+    );
+    let resp = ui.interact(bar, ui.scope_id().with("chat-pinbar"), Sense::click());
+    let painter = ui.painter();
+    painter.rect(
+        bar,
+        CornerRadius::same(10),
+        style::bubble_fill(theme),
+        Stroke::new(
+            1.0,
+            if resp.hovered() {
+                style::tint(theme.border, theme.accent, 0.45)
+            } else {
+                style::bubble_stroke(theme)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    icons::paint(
+        painter,
+        egui::Rect::from_min_size(
+            egui::pos2(bar.left() + 10.0, bar.center().y - 5.5),
+            egui::Vec2::splat(11.0),
+        ),
+        Icon::Prompt,
+        theme.text_faint,
+        1.1,
+    );
+    painter.text(
+        egui::pos2(bar.left() + 28.0, bar.center().y),
+        egui::Align2::LEFT_CENTER,
+        crate::design::ellipsize(&text, bar.width() - 62.0, 6.4),
+        crate::theme::ui_font(12.5),
+        theme.text_dim,
+    );
+    icons::paint(
+        painter,
+        egui::Rect::from_center_size(
+            egui::pos2(bar.right() - 13.0, bar.center().y),
+            egui::Vec2::splat(11.0),
+        ),
+        Icon::ChevronUp,
+        theme.text_faint,
+        1.1,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        let target = out.state.clamped_offset().y + (geo.top - out.inner_rect.top()) - 6.0;
+        state.chat_scroll = Some(target.max(0.0));
+        state.stick_bottom = false;
+        state.flash = Some((geo.idx, ui.input(|i| i.time) + 1.1));
+    }
+}
+
+/// One line of a prompt, for the pinned bar: the synthetic attachment tags and
+/// attachment lines never belong in it.
+fn prompt_summary(msg: &Message) -> String {
+    let raw = msg.plain_text();
+    let mut out = String::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("Attached file:") {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(line);
+        if out.chars().count() > 200 {
+            break;
+        }
+    }
+    if let Some(at) = out.find("[[oxi:att:") {
+        if let Some(end) = out[at..].find("]]") {
+            out.replace_range(at..at + end + 2, "");
+        }
+    }
+    out.trim().to_string()
+}
+
+fn child_ui(ui: &mut Ui, rect: egui::Rect) -> Ui {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(rect);
+    child.set_width(rect.width());
+    child
+}
+
+fn error_box(ui: &mut Ui, err: &str, theme: &Theme, actions: &mut Vec<AgentAction>) {
+    let width = ui.available_width();
+    ui.add_space(6.0);
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(0xf7, 0x76, 0x8e, 16))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(0xf7, 0x76, 0x8e, 77),
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(width - 20.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                icons::show(ui, Icon::Warning, 13.0, theme.red);
+                ui.label(
+                    egui::RichText::new(crate::design::ellipsize(err, width - 70.0, 6.0))
+                        .size(12.0)
+                        .color(theme.red),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if style::small_button(ui, "Dismiss", theme, true).clicked() {
+                        actions.push(AgentAction::ClearError);
+                    }
+                    if action_hint(err).is_some()
+                        && style::small_button(ui, "Settings", theme, true).clicked()
+                    {
+                        actions.push(AgentAction::OpenSettings);
+                    }
+                });
+            });
+        });
+}
+
+fn action_hint(err: &str) -> Option<&'static str> {
+    let lower = err.to_lowercase();
+    let auth = [
+        "sign in", "unauthor", "billing", "credit", "api key", "apikey", "401", "token",
+    ];
+    if auth.iter().any(|k| lower.contains(k)) {
+        Some("Check the provider key in Settings → Models.")
+    } else {
+        None
+    }
+}
+
+fn permission_card(
+    ui: &mut Ui,
+    p: &PendingPermission,
+    theme: &Theme,
+    actions: &mut Vec<AgentAction>,
+) {
+    let width = ui.available_width();
+    ui.add_space(8.0);
+    egui::Frame::new()
+        .fill(theme.surface)
+        .stroke(Stroke::new(1.0, theme.border_strong))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(width - 24.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                icons::show(ui, Icon::Shield, 14.0, theme.yellow);
+                ui.label(
+                    egui::RichText::new(if p.kind.is_empty() {
+                        "permission".to_string()
+                    } else {
+                        p.kind.clone()
+                    })
+                    .size(12.5)
+                    .strong()
+                    .color(theme.yellow),
+                );
+                ui.label(
+                    egui::RichText::new("needs approval")
+                        .size(11.5)
+                        .color(theme.text_dim),
+                );
+            });
+            let target = if !p.target.is_empty() {
+                p.target.clone()
+            } else {
+                p.title.clone()
+            };
+            if !target.is_empty() {
+                ui.add_space(5.0);
+                ui.label(
+                    egui::RichText::new(crate::design::ellipsize(&target, width - 40.0, 5.9))
+                        .font(theme::mono_font(11.0))
+                        .color(theme.text_dim),
+                );
+            }
+            if let Some(detail) = p.detail.as_ref().filter(|d| !d.is_empty()) {
+                ui.label(
+                    egui::RichText::new(crate::design::ellipsize(detail, width - 40.0, 5.9))
+                        .font(theme::mono_font(11.0))
+                        .color(theme.text_faint),
+                );
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if style::small_button(ui, "Allow once", theme, true).clicked() {
+                    actions.push(AgentAction::Permission {
+                        session: p.session_id.clone(),
+                        permission: p.permission_id.clone(),
+                        response: "once",
+                    });
+                }
+                if style::small_button(ui, "Always", theme, true).clicked() {
+                    actions.push(AgentAction::Permission {
+                        session: p.session_id.clone(),
+                        permission: p.permission_id.clone(),
+                        response: "always",
+                    });
+                }
+                if style::small_button(ui, "Reject", theme, true).clicked() {
+                    actions.push(AgentAction::Permission {
+                        session: p.session_id.clone(),
+                        permission: p.permission_id.clone(),
+                        response: "reject",
+                    });
+                }
+            });
+        });
+}
+
+fn todos_section(ui: &mut Ui, data: &AgentData, state: &mut AgentUi, theme: &Theme) {
+    let width = ui.available_width();
+    ui.add_space(8.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, theme.border);
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        if style::icon_button(
+            ui,
+            if state.todos_open {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            18.0,
+            "Collapse todos",
+            theme,
+        )
+        .clicked()
+        {
+            state.todos_open = !state.todos_open;
+        }
+        style::section_label(ui, "Todos", theme);
+        style::count_badge(ui, data.todos.len(), theme);
+    });
+    if !state.todos_open {
+        return;
+    }
+    ui.add_space(5.0);
+    egui::ScrollArea::vertical()
+        .id_salt("todos-list")
+        .max_height(160.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_width(width - 4.0);
+            for t in data.todos.iter().take(40) {
+                let (row, _) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::hover());
+                let color = if t.done() {
+                    theme.green
+                } else {
+                    theme.text_faint
+                };
+                icons::paint(
+                    ui.painter(),
+                    egui::Rect::from_min_size(
+                        row.left_top() + egui::vec2(2.0, 3.5),
+                        egui::Vec2::splat(12.0),
+                    ),
+                    if t.done() { Icon::Check } else { Icon::Clock },
+                    color,
+                    1.1,
+                );
+                ui.painter().text(
+                    egui::pos2(row.left() + 20.0, row.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    crate::design::ellipsize(&t.content, row.width() - 30.0, 6.0),
+                    theme::ui_font(12.0),
+                    if t.done() {
+                        theme.text_faint
+                    } else {
+                        theme.text_dim
+                    },
+                );
+            }
+        });
+    ui.add_space(4.0);
+}
+
+fn ui_state_card(ui: &mut Ui, data: &AgentData, theme: &Theme, actions: &mut Vec<AgentAction>) {
+    let width = ui.available_width();
+    let msg = match &data.status {
+        AgentStatus::Offline(m) => m.clone(),
+        AgentStatus::Starting => "Starting the Kilo Code kernel…".into(),
+        AgentStatus::Ready { .. } => String::new(),
+    };
+    if data.signin.waiting || data.signin.error.is_some() {
+        egui::Frame::new()
+            .fill(theme.surface)
+            .stroke(Stroke::new(1.0, theme.border_strong))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(width - 24.0);
+                ui.label(
+                    egui::RichText::new("Sign in to Kilo Code")
+                        .size(12.5)
+                        .strong()
+                        .color(theme.text),
+                );
+                if let Some(err) = &data.signin.error {
+                    ui.label(egui::RichText::new(err).size(11.0).color(theme.red));
+                }
+                if let Some(code) = &data.signin.code {
+                    ui.label(
+                        egui::RichText::new(format!("Code: {code}"))
+                            .font(theme::mono_font(12.0))
+                            .color(theme.accent),
+                    );
+                }
+                if let Some(url) = &data.signin.url {
+                    ui.label(
+                        egui::RichText::new(crate::design::ellipsize(url, width - 60.0, 6.0))
+                            .size(11.0)
+                            .color(theme.text_faint),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if style::small_button(ui, "Open browser", theme, true).clicked() {
+                        if let Some(url) = &data.signin.url {
+                            let _ = std::process::Command::new("rundll32")
+                                .args(["url.dll,FileProtocolHandler", url])
+                                .spawn();
+                        }
+                    }
+                    if style::small_button(ui, "Cancel", theme, true).clicked() {
+                        actions.push(AgentAction::CancelSignIn);
+                    }
+                });
+            });
+        return;
+    }
+    if !data.ready() {
+        let starting = matches!(data.status, AgentStatus::Starting);
+        let title = if starting {
+            "Preparing your agent"
+        } else if data.is_busy() {
+            "Connecting to Kilo"
+        } else {
+            "Kilo Code is not connected"
+        };
+        egui::Frame::new()
+            .fill(theme.surface)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(width - 28.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 9.0;
+                    if starting {
+                        ui.add(egui::Spinner::new().size(13.0));
+                    } else {
+                        icons::show(ui, Icon::Warning, 14.0, theme.yellow);
+                    }
+                    ui.label(
+                        egui::RichText::new(title)
+                            .size(12.5)
+                            .strong()
+                            .color(theme.text),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&msg).size(11.5).color(theme.text_dim))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                if starting {
+                    // A quiet skeleton holds the shape of a transcript while the
+                    // kernel boots, so the panel never looks empty or broken.
+                    ui.add_space(12.0);
+                    let pulse = 0.35 + 0.25 * ((ui.input(|i| i.time) * 1.6).sin() as f32);
+                    let full = ui.available_width();
+                    for (i, frac) in [0.92f32, 0.74, 0.85, 0.55].iter().enumerate() {
+                        let h = if i % 2 == 0 { 8.0 } else { 6.0 };
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(full * frac, h), Sense::hover());
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(4),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, (14.0 * pulse) as u8),
+                        );
+                        ui.add_space(7.0);
+                    }
+                    ui.ctx().request_repaint();
+                }
+                ui.add_space(10.0);
+                if style::small_button(ui, "Restart kernel", theme, true).clicked() {
+                    actions.push(AgentAction::Restart);
+                }
+            });
+    }
+}
+
+fn lightbox(ctx: &egui::Context, state: &mut AgentUi, theme: &Theme) {
+    let Some(att) = state.lightbox.clone() else {
+        return;
+    };
+    let close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let screen = ctx.content_rect();
+    let mut clicked = false;
+    egui::Area::new(egui::Id::unique("img-lightbox"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, Color32::from_black_alpha(200));
+            if resp.clicked() {
+                clicked = true;
+            }
+            if let Some(image) = &att.image {
+                let tex = att.texture.clone().unwrap_or_else(|| {
+                    ctx.load_texture(
+                        format!("lb-{}", att.name),
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [image.width as usize, image.height as usize],
+                            &image.rgba,
+                        ),
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                let max = egui::vec2(rect.width() * 0.8, rect.height() * 0.8);
+                let scale = (max.x / image.width as f32)
+                    .min(max.y / image.height as f32)
+                    .min(1.0);
+                let size = egui::vec2(image.width as f32 * scale, image.height as f32 * scale);
+                let pos = rect.center() - size * 0.5;
+                let img_rect = egui::Rect::from_min_size(pos, size);
+                ui.painter().image(
+                    tex.id(),
+                    img_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                ui.painter().rect_stroke(
+                    img_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0, theme.border_strong),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        });
+    if close || clicked {
+        state.lightbox = None;
+    }
+}
+
+/// Kilo prefixes fresh chats with a "· 2026-12-20T05:07:20" suffix. Strip it and
+/// fall back to that timestamp when the title carries no words of its own.
+pub fn session_label(title: &str) -> String {
+    let (head, stamp) = match title.split_once('·') {
+        Some((h, t)) => (h.trim(), Some(t.trim())),
+        None => match title.split_once(" - ") {
+            Some((h, t)) if t.len() >= 16 && t.get(4..5) == Some("-") => (h.trim(), Some(t.trim())),
+            _ => (title.trim(), None),
+        },
+    };
+    let generic = head.is_empty() || head.eq_ignore_ascii_case("new session");
+    if !generic {
+        return head.to_string();
+    }
+    match stamp.and_then(friendly_stamp) {
+        Some(stamp) => stamp,
+        None => "New session".to_string(),
+    }
+}
+
+fn friendly_stamp(raw: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    if raw.len() < 16 {
+        return None;
+    }
+    let month: usize = raw.get(5..7)?.parse().ok()?;
+    let day: &str = raw.get(8..10)?;
+    let clock = raw.get(11..16)?;
+    let name = MONTHS.get(month.checked_sub(1)?)?;
+    Some(format!("{name} {}, {clock}", day.trim_start_matches('0')))
+}
+
+pub fn upper_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// True when every non-empty line of a paste is an existing file (Explorer's
+/// "Copy" arrives as one absolute path per line).
+pub fn pasted_file_paths(text: &str) -> Option<Vec<std::path::PathBuf>> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let paths: Vec<std::path::PathBuf> = lines
+        .iter()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
+    if paths.len() == lines.len() {
+        Some(paths)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasted_paths_turn_into_attachments() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("oxicode-paste-test.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let text = format!("{}\n", path.display());
+        let got = pasted_file_paths(&text).expect("existing file");
+        assert_eq!(got.len(), 1);
+        assert!(pasted_file_paths("just some words").is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn session_titles_lose_server_timestamps() {
+        assert_eq!(
+            session_label("Adding sandbase deepseek 1214 · 2026-12-19T13:35:12"),
+            "Adding sandbase deepseek 1214"
+        );
+        assert_eq!(
+            session_label("New session · 2026-12-19T13:35:12"),
+            "Dec 19, 13:35"
+        );
+        assert_eq!(
+            session_label("Greeting and light chat"),
+            "Greeting and light chat"
+        );
+        assert_eq!(session_label(""), "New session");
+    }
+
+    #[test]
+    fn tool_names_read_like_sentences() {
+        assert_eq!(upper_first("edit"), "Edit");
+        assert_eq!(upper_first(""), "");
+    }
+}

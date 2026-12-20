@@ -1,0 +1,328 @@
+use crate::agent::types::*;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::time::Duration;
+
+const NORMAL_TIMEOUT: Duration = Duration::from_secs(25);
+
+fn b64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Basic auth header for `kilo serve` when the CLI was started with a password.
+pub fn auth_from_env() -> Option<String> {
+    let password = std::env::var("KILO_SERVER_PASSWORD")
+        .or_else(|_| std::env::var("OPENCODE_SERVER_PASSWORD"))
+        .ok()?;
+    if password.is_empty() {
+        return None;
+    }
+    let user = std::env::var("KILO_SERVER_USERNAME")
+        .or_else(|_| std::env::var("OPENCODE_SERVER_USERNAME"))
+        .unwrap_or_else(|_| "kilo".to_string());
+    Some(format!(
+        "Basic {}",
+        b64(format!("{user}:{password}").as_bytes())
+    ))
+}
+
+#[derive(Clone)]
+pub struct KiloClient {
+    pub base: String,
+    auth: Option<String>,
+    agent: ureq::Agent,
+    stream_agent: ureq::Agent,
+}
+
+impl KiloClient {
+    pub fn new(base: impl Into<String>, auth: Option<String>) -> Self {
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(NORMAL_TIMEOUT))
+            .user_agent("OxiCode")
+            .build();
+        let stream_config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(None)
+            .user_agent("OxiCode")
+            .build();
+        Self {
+            base: base.into().trim_end_matches('/').to_string(),
+            auth,
+            agent: ureq::Agent::new_with_config(config),
+            stream_agent: ureq::Agent::new_with_config(stream_config),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base, path)
+    }
+
+    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let url = self.url(path);
+        let resp = if method == "GET" {
+            let mut req = self.agent.get(&url);
+            if let Some(auth) = &self.auth {
+                req = req.header("authorization", auth);
+            }
+            req.call()
+        } else if method == "DELETE" {
+            let mut req = self.agent.delete(&url);
+            if let Some(auth) = &self.auth {
+                req = req.header("authorization", auth);
+            }
+            req.call()
+        } else {
+            let mut req = if method == "POST" {
+                self.agent.post(&url)
+            } else if method == "PATCH" {
+                self.agent.patch(&url)
+            } else {
+                return Err(format!("unsupported method {method}"));
+            };
+            if let Some(auth) = &self.auth {
+                req = req.header("authorization", auth);
+            }
+            match body {
+                Some(v) => req
+                    .header("content-type", "application/json")
+                    .send(v.to_string()),
+                None => req.send_empty(),
+            }
+        };
+        let mut resp = resp.map_err(|e| format!("{method} {path} failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| format!("{method} {path}: reading body failed: {e}"))?;
+        if !(200..300).contains(&status) {
+            let snippet: String = text.chars().take(300).collect();
+            return Err(format!("{method} {path} → HTTP {status} {snippet}"));
+        }
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| format!("{method} {path}: bad JSON: {e}"))
+    }
+
+    pub fn health(&self) -> Result<String, String> {
+        let value = self.request("GET", "/global/health", None)?;
+        Ok(value
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string())
+    }
+
+    pub fn sessions(&self) -> Result<Vec<SessionInfo>, String> {
+        let value = self.request("GET", "/session", None)?;
+        let arr = value
+            .as_array()
+            .cloned()
+            .or_else(|| value.get("value").and_then(|v| v.as_array()).cloned())
+            .unwrap_or_default();
+        let mut sessions: Vec<SessionInfo> = arr
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .filter(|s: &SessionInfo| !s.id.is_empty())
+            .collect();
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.time.updated));
+        Ok(sessions)
+    }
+
+    pub fn agents(&self) -> Result<Vec<AgentInfo>, String> {
+        let value = self.request("GET", "/agent", None)?;
+        let arr = value
+            .as_array()
+            .cloned()
+            .or_else(|| value.get("value").and_then(|v| v.as_array()).cloned())
+            .unwrap_or_default();
+        let mut agents: Vec<AgentInfo> = arr
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .filter(|a: &AgentInfo| {
+                !a.name.is_empty()
+                    && a.mode != "subagent"
+                    && !matches!(a.name.as_str(), "compaction" | "title" | "summary")
+            })
+            .collect();
+        agents.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(agents)
+    }
+
+    /// The signed-in account, when Kilo reports one.
+    pub fn profile(&self) -> Result<Option<crate::agent::types::Profile>, String> {
+        let value = self.request("GET", "/kilo/profile", None)?;
+        let profile = value.get("profile").cloned().unwrap_or(Value::Null);
+        let field = |key: &str| {
+            profile
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let (name, email) = (field("name"), field("email"));
+        if name.is_empty() && email.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(crate::agent::types::Profile { name, email }))
+        }
+    }
+
+    /// The name set in Kilo's own config, used when the account profile is not
+    /// reachable (API-key setups have no profile to read).
+    pub fn username(&self) -> Option<String> {
+        let value = self.request("GET", "/config", None).ok()?;
+        let name = value
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        (!name.is_empty()).then_some(name)
+    }
+
+    pub fn sign_out(&self) -> Result<(), String> {
+        self.request("DELETE", "/provider/kilo/oauth", None)
+            .map(|_| ())
+    }
+
+    pub fn models(&self) -> Result<Vec<ModelRef>, String> {
+        let value = self.request("GET", "/config/providers", None)?;
+        Ok(parse_models(&value))
+    }
+
+    pub fn create_session(&self, title: Option<&str>) -> Result<SessionInfo, String> {
+        let body = match title {
+            Some(t) if !t.is_empty() => json!({ "title": t }),
+            _ => json!({}),
+        };
+        let value = self.request("POST", "/session", Some(&body))?;
+        serde_json::from_value(value).map_err(|e| format!("bad session payload: {e}"))
+    }
+
+    pub fn delete_session(&self, id: &str) -> Result<(), String> {
+        self.request("DELETE", &format!("/session/{id}"), None)
+            .map(|_| ())
+    }
+
+    pub fn messages(&self, id: &str) -> Result<Vec<Message>, String> {
+        let value = self.request("GET", &format!("/session/{id}/message?limit=300"), None)?;
+        let arr = value
+            .as_array()
+            .cloned()
+            .or_else(|| value.get("value").and_then(|v| v.as_array()).cloned())
+            .unwrap_or_default();
+        Ok(arr
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect())
+    }
+
+    pub fn todos(&self, id: &str) -> Result<Vec<Todo>, String> {
+        let value = self.request("GET", &format!("/session/{id}/todo"), None)?;
+        let arr = value
+            .as_array()
+            .cloned()
+            .or_else(|| value.get("value").and_then(|v| v.as_array()).cloned())
+            .unwrap_or_default();
+        Ok(arr
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect())
+    }
+
+    pub fn statuses(&self) -> Result<HashMap<String, RunStatus>, String> {
+        let value = self.request("GET", "/session/status", None)?;
+        let mut out = HashMap::new();
+        if let Some(obj) = value.as_object() {
+            for (sid, info) in obj {
+                let kind = info.get("type").and_then(|v| v.as_str()).unwrap_or("idle");
+                out.insert(
+                    sid.clone(),
+                    match kind {
+                        "busy" => RunStatus::Busy,
+                        "retry" => RunStatus::Retry,
+                        _ => RunStatus::Idle,
+                    },
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn prompt_async(&self, id: &str, payload: &Value) -> Result<(), String> {
+        self.request(
+            "POST",
+            &format!("/session/{id}/prompt_async"),
+            Some(payload),
+        )
+        .map(|_| ())
+    }
+
+    pub fn abort(&self, id: &str) -> Result<(), String> {
+        self.request("POST", &format!("/session/{id}/abort"), Some(&json!({})))
+            .map(|_| ())
+    }
+
+    pub fn reply_permission(&self, sid: &str, pid: &str, response: &str) -> Result<(), String> {
+        self.request(
+            "POST",
+            &format!("/session/{sid}/permissions/{pid}"),
+            Some(&json!({ "response": response })),
+        )
+        .map(|_| ())
+    }
+
+    /// Blocking long-lived `/event` stream. Callers read chunks in a thread.
+    pub fn open_events(&self) -> Result<ureq::Body, String> {
+        let mut req = self.stream_agent.get(&self.url("/event"));
+        if let Some(auth) = &self.auth {
+            req = req.header("authorization", auth);
+        }
+        let resp = req.call().map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(format!("event stream HTTP {status}"));
+        }
+        Ok(resp.into_body())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_known_vectors() {
+        assert_eq!(b64(b""), "");
+        assert_eq!(b64(b"f"), "Zg==");
+        assert_eq!(b64(b"fo"), "Zm8=");
+        assert_eq!(b64(b"foo"), "Zm9v");
+        assert_eq!(b64(b"kilo:secret"), "a2lsbzpzZWNyZXQ=");
+    }
+}

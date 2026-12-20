@@ -1,0 +1,24 @@
+pub mod agent;
+pub mod app;
+pub mod brand;
+pub mod clipboard;
+pub mod config;
+pub mod design;
+pub mod editor;
+pub mod fs_ops;
+pub mod git;
+pub mod highlight;
+pub mod icons;
+pub mod image_util;
+pub mod lang;
+pub mod model_config;
+pub mod notify;
+pub mod recovery;
+pub mod terminal;
+pub mod theme;
+pub mod ui;
+pub mod update;
+pub mod util;
+
+pub const APP_NAME: &str = "OxiCode";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>OxiCode</title>
+  <!-- Tile -->
+  <rect x="0" y="0" width="512" height="512" rx="120.3" fill="#0B0B10"/>
+  <rect x="1.5" y="1.5" width="509" height="509" rx="118.8"
+        fill="none" stroke="#262630" stroke-width="3"/>
+  <!-- Ring -->
+  <circle cx="256.0" cy="256.0" r="153.6" fill="none" stroke="#EEF2F7" stroke-width="69.1"/>
+  <!-- Brand segment on the right shoulder -->
+  <path d="M 394.05 188.67 A 153.6 153.6 0 0 1 394.05 323.33"
+        fill="none" stroke="#007AFF" stroke-width="69.1" stroke-linecap="butt"/>
+</svg>
