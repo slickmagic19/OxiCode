@@ -280,8 +280,9 @@ pub fn open_url(url: &str) {
     }
 }
 
-fn escape(text: &str) -> String {
-    text.replace('\'', "''")
+/// Where the running build lives, for the UI.
+pub fn exe_path() -> Option<PathBuf> {
+    std::env::current_exe().ok()
 }
 
 /// Launch the swap script for `staged` and return once it is running.
@@ -292,64 +293,83 @@ pub fn spawn_install(staged: &Path) -> Result<(), String> {
 
 /// Hand the swap to a helper that waits for `pid`, then replaces `exe`.
 pub fn spawn_install_for(exe: &Path, staged: &Path, pid: u32) -> Result<(), String> {
-    let exe = exe.to_path_buf();
     let path = std::env::temp_dir().join(format!("oxicode-update-{pid}.ps1"));
     let ack = std::env::temp_dir().join(format!("oxicode-update-{pid}.ack"));
     let _ = std::fs::remove_file(&ack);
-    let script = install_script(&exe, staged, pid, &ack);
+    let script = install_script(exe, staged, pid, &ack);
     std::fs::write(&path, script).map_err(|e| format!("Could not write the updater: {e}"))?;
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // The helper must outlive this process, so it leaves whatever job the
-        // editor was started in; plain spawning is the fallback when the job
-        // forbids breakaway.
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        let launch = |flags: u32| -> std::io::Result<std::process::Child> {
-            std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                ])
-                .arg(&path)
-                .creation_flags(flags)
-                .spawn()
-        };
-        let spawned = match launch(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB) {
-            Ok(_) => Ok(()),
-            Err(_) => launch(CREATE_NO_WINDOW)
-                .map(|_| ())
-                .map_err(|e| format!("Could not start the updater: {e}")),
-        };
-        spawned?;
+        // Launch through WMI so the helper is owned by the service host rather
+        // than by the editor: a launcher's job object cannot kill it when the
+        // editor exits, which is exactly what has to survive for the swap.
+        let command = format!(
+            "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\"",
+            path.display()
+        );
+        let cim = format!(
+            "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='{}'}} | Out-Null",
+            command.replace('\'', "''")
+        );
+        let launched = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &cim,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if launched && wait_for_ack(&ack, 80) {
+            return Ok(());
+        }
+
+        // Fall back to a plain child process when WMI is unavailable.
+        let _ = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        if wait_for_ack(&ack, 60) {
+            return Ok(());
+        }
     }
     #[cfg(not(windows))]
     {
         let _ = (path, ack);
         return Err("Automatic updates install on Windows only".into());
     }
-
-    // Only close the editor once the helper is confirmed alive, so a failed
-    // hand-off leaves the app running instead of quitting into nothing.
-    for _ in 0..80 {
-        if ack.exists() {
-            let _ = std::fs::remove_file(&ack);
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
     Err("The update could not start; download the release manually".into())
 }
 
-/// Where the running build lives, for the UI.
-pub fn exe_path() -> Option<PathBuf> {
-    std::env::current_exe().ok()
+fn escape(text: &str) -> String {
+    text.replace('\'', "''")
+}
+
+/// Wait for the helper to write its acknowledgement file.
+fn wait_for_ack(ack: &Path, tries: usize) -> bool {
+    for _ in 0..tries {
+        if ack.exists() {
+            let _ = std::fs::remove_file(ack);
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
