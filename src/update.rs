@@ -169,6 +169,11 @@ pub fn check() -> Result<Option<Release>, String> {
     check_from(&feed_url())
 }
 
+/// Download a release asset without progress reporting.
+pub fn fetch_asset(url: &str) -> Result<Vec<u8>, String> {
+    read_asset(url, |_| {})
+}
+
 fn read_asset(url: &str, mut progress: impl FnMut(f32)) -> Result<Vec<u8>, String> {
     let mut response = agent()
         .get(url)
