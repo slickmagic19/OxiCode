@@ -140,6 +140,7 @@ pub struct SearchHit {
     pub rel: String,
     pub line: usize,
     pub col: usize,
+    pub len: usize,
     pub text: String,
 }
 
@@ -189,22 +190,28 @@ pub fn search_files(
             continue;
         };
         for (idx, raw) in text.lines().enumerate() {
-            let start = if let Some(re) = &re {
+            let found = if let Some(re) = &re {
                 re.find_iter(raw)
                     .find(|m| is_word_boundary(raw, m.start(), m.end(), whole_word))
-                    .map(|m| raw[..m.start()].chars().count())
+                    .map(|m| {
+                        (
+                            raw[..m.start()].chars().count(),
+                            raw[m.start()..m.end()].chars().count(),
+                        )
+                    })
             } else {
                 find_in_line_opt(raw, query, case_sensitive, whole_word)
                     .into_iter()
                     .next()
-                    .map(|(start, _)| start)
+                    .map(|(start, end)| (start, end.saturating_sub(start)))
             };
-            if let Some(col) = start {
+            if let Some((col, len)) = found {
                 hits.push(SearchHit {
                     path: path.clone(),
                     rel: rel.clone(),
                     line: idx + 1,
                     col,
+                    len,
                     text: raw.trim_end().chars().take(400).collect(),
                 });
                 if hits.len() >= max_hits {

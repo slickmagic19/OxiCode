@@ -10,15 +10,36 @@ const PAD_TOP: f32 = 8.0;
 
 pub struct OpenFile {
     pub buffer: Buffer,
+    /// Set for image tabs, which skip text rendering entirely.
+    pub image: Option<crate::ui::image_view::ImageDoc>,
+    /// Preview tabs are replaced by the next single-clicked file, until the
+    /// person edits them or opens them deliberately.
+    pub preview: bool,
     spans: Vec<Vec<Span>>,
     spans_rev: u64,
     pub view: ViewState,
     pub disk_mtime: Option<std::time::SystemTime>,
 }
 
+/// Slot a new tab in: it takes over the preview slot when one is open, and
+/// appends otherwise — the rule VS Code uses for both click kinds.
+pub fn place_tab(open: &mut Vec<OpenFile>, active: &mut Option<usize>, tab: OpenFile) {
+    if let Some(idx) = open.iter().position(|f| f.preview) {
+        open[idx] = tab;
+        *active = Some(idx);
+        return;
+    }
+    open.push(tab);
+    *active = Some(open.len() - 1);
+}
+
 pub struct ViewState {
     pub scroll_y: f32,
     pub scroll_x: f32,
+    /// Set when code wants the caret scrolled into view without focus.
+    pub reveal: bool,
+    /// Set when a jump should centre the target instead of nudging it in.
+    pub center: bool,
     pub find_open: bool,
     pub find_query: String,
     pub find_case: bool,
@@ -43,6 +64,8 @@ impl Default for ViewState {
         Self {
             scroll_y: 0.0,
             scroll_x: 0.0,
+            reveal: false,
+            center: false,
             find_open: false,
             find_query: String::new(),
             find_case: false,
@@ -65,6 +88,13 @@ impl Default for ViewState {
 }
 
 impl OpenFile {
+    /// A tab that shows an image instead of text.
+    pub fn from_image(path: std::path::PathBuf) -> Self {
+        let mut file = Self::new(Buffer::from_text(Some(path.clone()), ""));
+        file.image = Some(crate::ui::image_view::ImageDoc::load(path));
+        file
+    }
+
     pub fn new(buffer: Buffer) -> Self {
         let disk_mtime = buffer
             .path
@@ -73,6 +103,8 @@ impl OpenFile {
             .and_then(|m| m.modified().ok());
         Self {
             buffer,
+            image: None,
+            preview: false,
             spans: Vec::new(),
             spans_rev: 0,
             view: ViewState::default(),
@@ -481,7 +513,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         // from the caret does not snap back.
         let caret_moved = view.seen_cursor != Some(buffer.cursor);
         view.seen_cursor = Some(buffer.cursor);
-        if focused && caret_moved && !on_scrollbar && !user_scrolled {
+        if (focused || view.reveal) && caret_moved && !on_scrollbar && !user_scrolled {
             let cursor_y = match &wrap {
                 Some(w) => w.tops[buffer.cursor.line.min(w.tops.len().saturating_sub(1))],
                 None => buffer.cursor.line as f32 * line_h,
@@ -490,7 +522,11 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 Some(w) => w.heights[buffer.cursor.line.min(w.heights.len().saturating_sub(1))],
                 None => line_h,
             };
-            if cursor_y - view.scroll_y < 0.0 {
+            if view.center {
+                // Jumps from search, go-to-line and the palette land the target
+                // in the middle of the view, the way VS Code reveals them.
+                view.scroll_y = (cursor_y + cursor_span * 0.5 - view_h * 0.5).max(0.0);
+            } else if cursor_y - view.scroll_y < 0.0 {
                 view.scroll_y = cursor_y;
             } else if cursor_y + cursor_span - view.scroll_y > view_h - 4.0 {
                 view.scroll_y = cursor_y + cursor_span - view_h + 4.0;
@@ -499,7 +535,9 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 let chars = buffer.line_chars(buffer.cursor.line);
                 let map = char_map(&chars, 4);
                 let cursor_x = map[buffer.cursor.col.min(chars.len())] as f32 * char_w;
-                if cursor_x - view.scroll_x < 0.0 {
+                if view.center {
+                    view.scroll_x = (cursor_x - view_w * 0.5).max(0.0);
+                } else if cursor_x - view.scroll_x < 0.0 {
                     view.scroll_x = cursor_x;
                 } else if cursor_x + char_w * 2.0 - view.scroll_x > view_w - 8.0 {
                     view.scroll_x = cursor_x + char_w * 2.0 - view_w + 8.0;
@@ -508,6 +546,8 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 view.scroll_x = 0.0;
             }
         }
+        view.reveal = false;
+        view.center = false;
         view.scroll_y = view.scroll_y.clamp(0.0, max_scroll_y);
         view.scroll_x = view.scroll_x.max(0.0);
 
@@ -1610,6 +1650,54 @@ fn char_map(chars: &[char], tab: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tab(name: &str, preview: bool) -> OpenFile {
+        let mut file = OpenFile::new(Buffer::from_text(Some(std::path::PathBuf::from(name)), ""));
+        file.preview = preview;
+        file
+    }
+
+    fn names(open: &[OpenFile]) -> Vec<String> {
+        open.iter()
+            .map(|f| {
+                f.buffer
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_preview_tab_is_replaced_in_place() {
+        let mut open = vec![tab("a.rs", false), tab("b.rs", true)];
+        let mut active = Some(1);
+        place_tab(&mut open, &mut active, tab("c.rs", true));
+        assert_eq!(names(&open), ["a.rs", "c.rs"]);
+        assert_eq!(active, Some(1));
+        assert!(!open[0].preview);
+        assert!(open[1].preview);
+    }
+
+    #[test]
+    fn a_permanent_open_also_takes_the_preview_slot() {
+        let mut open = vec![tab("a.rs", false), tab("b.rs", true)];
+        let mut active = Some(0);
+        place_tab(&mut open, &mut active, tab("c.rs", false));
+        assert_eq!(names(&open), ["a.rs", "c.rs"]);
+        assert_eq!(active, Some(1));
+        assert!(!open[1].preview);
+    }
+
+    #[test]
+    fn without_a_preview_tabs_append() {
+        let mut open = vec![tab("a.rs", false)];
+        let mut active = Some(0);
+        place_tab(&mut open, &mut active, tab("b.rs", true));
+        assert_eq!(names(&open), ["a.rs", "b.rs"]);
+        assert_eq!(active, Some(1));
+    }
 
     #[test]
     fn tabs_expand_to_stops() {

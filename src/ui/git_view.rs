@@ -1,15 +1,38 @@
-use egui::{vec2, CornerRadius, RichText, Sense, Stroke, Ui};
+//! Source Control view, laid out like VS Code's: a commit box with a full-width
+//! commit button, then collapsible "Changes" and "Staged Changes" lists whose
+//! rows carry the file's type icon and a status letter.
 
+use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Ui};
+
+use crate::design;
 use crate::git::{GitEntry, GitStatus};
-use crate::theme::space;
-use crate::theme::Theme;
+use crate::icons::{self, Icon};
+use crate::theme::{self, space, Theme};
+use crate::ui::explorer::file_color;
+use crate::ui::sidebar;
 
-#[derive(Default)]
+const ROW_H: f32 = 22.0;
+
 pub struct GitUi {
     pub status: GitStatus,
     pub message: String,
     pub focus_message: bool,
     pub last_refresh: Option<std::time::Instant>,
+    pub changes_open: bool,
+    pub staged_open: bool,
+}
+
+impl Default for GitUi {
+    fn default() -> Self {
+        Self {
+            status: GitStatus::default(),
+            message: String::new(),
+            focus_message: false,
+            last_refresh: None,
+            changes_open: true,
+            staged_open: true,
+        }
+    }
 }
 
 pub struct GitOutcome {
@@ -20,247 +43,295 @@ pub struct GitOutcome {
     pub open: Option<String>,
     pub discard: Option<String>,
     pub diff: Option<String>,
+    pub stage: Option<String>,
+    pub unstage: Option<String>,
+}
+
+impl GitOutcome {
+    fn new() -> Self {
+        Self {
+            refresh: false,
+            stage_all: false,
+            unstage_all: false,
+            commit: false,
+            open: None,
+            discard: None,
+            diff: None,
+            stage: None,
+            unstage: None,
+        }
+    }
 }
 
 pub fn show(ui: &mut Ui, state: &mut GitUi, theme: &Theme) -> GitOutcome {
-    let mut out = GitOutcome {
-        refresh: false,
-        stage_all: false,
-        unstage_all: false,
-        commit: false,
-        open: None,
-        discard: None,
-        diff: None,
-    };
-    let pad = space::L;
-    ui.add_space(space::M);
-    ui.horizontal(|ui| {
-        ui.add_space(pad);
-        let branch = if state.status.branch.is_empty() {
-            "—"
-        } else {
-            &state.status.branch
-        };
-        ui.label(RichText::new(branch).size(11.0).color(theme.text_dim));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(pad);
-            if crate::ui::icon_button(
-                ui,
-                crate::icons::Icon::Refresh,
-                24.0,
-                "Refresh status",
-                theme,
-            )
-            .clicked()
-            {
-                out.refresh = true;
-            }
-        });
-    });
-    ui.add_space(space::S);
-
-    if let Some(err) = &state.status.error {
-        if state.status.repo {
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(pad);
-                ui.label(RichText::new(err).size(11.0).color(theme.yellow));
-            });
-        } else {
-            empty_state(
-                ui,
-                "No repository",
-                "This folder is not a git repository. Open a folder that contains a .git directory to see changes here.",
-                theme,
-            );
-        }
-        return out;
-    }
+    let mut out = GitOutcome::new();
 
     if !state.status.repo {
-        empty_state(
-            ui,
-            "No repository",
-            "This folder is not a git repository. Open a folder that contains a .git directory to see changes here.",
-            theme,
-        );
+        let body = match &state.status.error {
+            Some(err) => err.clone(),
+            None => "This folder is not a git repository. Open a folder that contains a .git directory to see changes here.".to_string(),
+        };
+        sidebar::empty(ui, &body, theme);
         return out;
     }
-
-    ui.horizontal(|ui| {
-        ui.add_space(pad);
-        if crate::ui::ghost_button(ui, "Stage All", theme).clicked() {
-            out.stage_all = true;
-        }
-        if crate::ui::ghost_button(ui, "Unstage All", theme).clicked() {
-            out.unstage_all = true;
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(pad);
-            ui.label(
-                RichText::new(format!("{} changed", state.status.entries.len()))
-                    .size(10.0)
-                    .color(theme.text_faint),
-            );
+    if let Some(err) = state.status.error.clone() {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(sidebar::PAD);
+            ui.label(RichText::new(err).size(11.0).color(theme.yellow));
         });
-    });
-    ui.add_space(space::XS);
-    ui.horizontal(|ui| {
-        ui.add_space(pad - 1.0);
-        crate::ui::hline(ui, theme);
-    });
-    ui.add_space(space::XS);
-
-    if state.status.entries.is_empty() {
-        empty_state(
-            ui,
-            "Clean tree",
-            "No changes since the last commit. Edited files will show up here.",
-            theme,
-        );
-    } else {
-        let height = (ui.available_height() - 118.0).max(80.0);
-        crate::ui::vscroll(ui, "git-changes")
-            .max_height(height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                for entry in &state.status.entries {
-                    match entry_row(ui, entry, theme, pad) {
-                        Some(EntryAction::Open) => out.open = Some(entry.path.clone()),
-                        Some(EntryAction::Discard) => out.discard = Some(entry.path.clone()),
-                        Some(EntryAction::Diff) => out.diff = Some(entry.path.clone()),
-                        None => {}
-                    }
-                }
-            });
     }
 
+    commit_box(ui, state, theme, &mut out);
+    ui.add_space(space::S);
+
+    let staged: Vec<&GitEntry> = state.status.entries.iter().filter(|e| e.staged()).collect();
+    let changed: Vec<&GitEntry> = state
+        .status
+        .entries
+        .iter()
+        .filter(|e| e.work != ' ')
+        .collect();
+    let total = state.status.entries.len();
+
+    crate::ui::vscroll(ui, "git-changes")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            if changed.is_empty() && staged.is_empty() {
+                sidebar::empty(ui, "No changes since the last commit", theme);
+                return;
+            }
+
+            if !changed.is_empty() {
+                let toggle = sidebar::section_title_with_count(
+                    ui,
+                    "Changes",
+                    changed.len(),
+                    state.changes_open,
+                    Some((Icon::Plus, "Stage all changes")),
+                    theme,
+                );
+                if toggle.clicked {
+                    state.changes_open = !state.changes_open;
+                }
+                if toggle.secondary {
+                    out.stage_all = true;
+                }
+                if state.changes_open {
+                    for entry in &changed {
+                        entry_row(ui, entry, false, theme, &mut out);
+                    }
+                }
+                if !staged.is_empty() {
+                    ui.add_space(space::S);
+                }
+            }
+
+            if !staged.is_empty() {
+                let toggle = sidebar::section_title_with_count(
+                    ui,
+                    "Staged Changes",
+                    staged.len(),
+                    state.staged_open,
+                    Some((Icon::Minus, "Unstage all changes")),
+                    theme,
+                );
+                if toggle.clicked {
+                    state.staged_open = !state.staged_open;
+                }
+                if toggle.secondary {
+                    out.unstage_all = true;
+                }
+                if state.staged_open {
+                    for entry in &staged {
+                        entry_row(ui, entry, true, theme, &mut out);
+                    }
+                }
+            }
+
+            if total == 0 {
+                sidebar::empty(ui, "No changes since the last commit", theme);
+            }
+        });
+    out
+}
+
+/// The commit message field with its full-width commit button.
+fn commit_box(ui: &mut Ui, state: &mut GitUi, theme: &Theme, out: &mut GitOutcome) {
     ui.add_space(space::S);
     ui.horizontal(|ui| {
-        ui.add_space(pad);
+        ui.add_space(sidebar::PAD);
+        let width = (ui.available_width() - sidebar::PAD).max(80.0);
         let edit = ui.add(
-            egui::TextEdit::singleline(&mut state.message)
+            egui::TextEdit::multiline(&mut state.message)
                 .id_salt("git-commit-message")
                 .hint_text(
                     RichText::new("Commit message")
                         .size(11.5)
                         .color(theme.text_faint),
                 )
-                .desired_width(ui.available_width() - pad - 74.0)
-                .margin(vec2(space::S, 5.0)),
+                .desired_width(width)
+                .desired_rows(2)
+                .margin(vec2(space::S, 4.0)),
         );
         if state.focus_message {
             edit.request_focus();
             state.focus_message = false;
         }
-        if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            out.commit = true;
-        }
-        let enabled = !state.message.trim().is_empty();
-        let button = egui::Button::new(RichText::new("Commit").size(11.0).color(if enabled {
-            egui::Color32::WHITE
-        } else {
-            theme.text_faint
-        }))
-        .fill(if enabled { theme.accent } else { theme.surface })
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(space::RADIUS_S))
-        .min_size(vec2(62.0, 26.0));
-        if ui.add_enabled(enabled, button).clicked() {
+        if edit.has_focus()
+            && ui.input(|i| {
+                i.key_pressed(egui::Key::Enter) && (i.modifiers.command || i.modifiers.ctrl)
+            })
+        {
             out.commit = true;
         }
     });
-    ui.add_space(space::S);
-    out
-}
+    ui.add_space(6.0);
 
-enum EntryAction {
-    Open,
-    Discard,
-    Diff,
-}
-
-fn empty_state(ui: &mut Ui, title: &str, body: &str, theme: &Theme) {
-    let width = ui.available_width();
-    ui.add_space(space::M);
-    egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(
-            (space::L + 4.0) as i8,
-            space::M as i8,
-        ))
-        .show(ui, |ui| {
-            ui.set_width(width - (space::L + 4.0) * 2.0);
-            ui.vertical_centered(|ui| {
-                let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), Sense::hover());
-                crate::icons::paint(
-                    ui.painter(),
-                    rect.shrink(4.0),
-                    crate::icons::Icon::Layers,
-                    theme.text_disabled,
-                    1.2,
-                );
-                ui.add_space(space::S);
-                ui.label(
-                    RichText::new(title)
-                        .size(12.0)
-                        .color(theme.text_dim)
-                        .strong(),
-                );
-                ui.add_space(space::XS);
-                ui.label(
-                    RichText::new(body)
-                        .size(11.0)
-                        .color(theme.text_faint)
-                        .line_height(Some(1.5)),
-                );
-            });
-        });
-}
-
-fn entry_row(ui: &mut Ui, entry: &GitEntry, theme: &Theme, pad: f32) -> Option<EntryAction> {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-    let hovered = resp.hovered();
-    if hovered {
-        ui.painter().rect_filled(
-            rect.shrink2(vec2(6.0, 1.0)),
-            CornerRadius::same(space::RADIUS_S),
-            egui::Color32::from_white_alpha(6),
-        );
+    let mut commit = false;
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        let width = (ui.available_width() - sidebar::PAD).max(80.0);
+        commit = primary_button(ui, "Commit", width, theme);
+    });
+    if commit {
+        out.commit = true;
     }
-    let color = if entry.staged() {
-        theme.green
-    } else {
-        theme.yellow
-    };
-    let dot = egui::pos2(rect.left() + pad + 2.0, rect.center().y);
-    ui.painter().circle_filled(dot, 3.0, color);
+}
+
+/// Filled accent button used for the commit action.
+fn primary_button(ui: &mut Ui, label: &str, width: f32, theme: &Theme) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
+    let hot = resp.hovered();
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius::same(space::RADIUS_S),
+        if hot {
+            theme.accent.gamma_multiply(1.1)
+        } else {
+            theme.accent
+        },
+    );
     ui.painter().text(
-        egui::pos2(rect.left() + pad + 12.0, rect.center().y),
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        theme::ui_medium(11.5),
+        theme::on_accent(theme.accent),
+    );
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+/// One changed file: type icon, name, and status letter.
+fn entry_row(ui: &mut Ui, entry: &GitEntry, staged: bool, theme: &Theme, out: &mut GitOutcome) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, theme.wash(6));
+    }
+    let x = rect.left() + sidebar::PAD + 6.0;
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(13.0, 13.0)),
+        Icon::File,
+        file_color(std::path::Path::new(&entry.path), theme),
+        1.1,
+    );
+    let name = entry.path.rsplit('/').next().unwrap_or(entry.path.as_str());
+    let dir = entry
+        .path
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or_default();
+    let text_x = x + 18.0;
+    let name_w = 6.2 * name.chars().count() as f32;
+    let avail = (rect.right() - text_x - 26.0).max(24.0);
+    ui.painter().text(
+        pos2(text_x, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        crate::design::ellipsize(&entry.path, rect.width() - pad * 2.0 - 12.0, 6.2),
-        crate::theme::ui_font(11.5),
+        design::ellipsize(name, avail, 6.2),
+        theme::ui_font(12.0),
         theme.text_dim,
     );
+    if !dir.is_empty() {
+        let dir_x = text_x + name_w + 6.0;
+        let room = (rect.right() - dir_x - 26.0).max(0.0);
+        if room > 14.0 {
+            ui.painter().text(
+                pos2(dir_x, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                design::ellipsize(dir, room, 6.0),
+                theme::ui_font(11.0),
+                theme.text_disabled,
+            );
+        }
+    }
+
+    let (letter, color) = status_badge(entry, staged, theme);
     ui.painter().text(
-        egui::pos2(rect.right() - pad, rect.center().y),
+        pos2(rect.right() - sidebar::PAD, rect.center().y),
         egui::Align2::RIGHT_CENTER,
-        entry.label(),
-        crate::theme::ui_font(9.5),
+        letter,
+        theme::mono_font(10.0),
         color,
     );
-    let mut action = None;
+
+    let resp = resp.on_hover_text(&entry.path);
     if resp.clicked() {
-        action = Some(EntryAction::Open);
+        out.open = Some(entry.path.clone());
     }
     resp.context_menu(|ui| {
-        if ui.button("View Diff").clicked() {
-            action = Some(EntryAction::Diff);
+        ui.set_min_width(180.0);
+        sidebar::style_menu(ui, theme);
+        if ui.button("Open File").clicked() {
+            out.open = Some(entry.path.clone());
             ui.close();
         }
+        if ui.button("Open Changes").clicked() {
+            out.diff = Some(entry.path.clone());
+            ui.close();
+        }
+        ui.separator();
+        if staged {
+            if ui.button("Unstage").clicked() {
+                out.unstage = Some(entry.path.clone());
+                ui.close();
+            }
+        } else if ui.button("Stage").clicked() {
+            out.stage = Some(entry.path.clone());
+            ui.close();
+        }
+        ui.separator();
         if ui.button("Discard Changes…").clicked() {
-            action = Some(EntryAction::Discard);
+            out.discard = Some(entry.path.clone());
             ui.close();
         }
     });
-    action
+}
+
+fn status_badge(entry: &GitEntry, staged: bool, theme: &Theme) -> (String, Color32) {
+    let code = if staged { entry.index } else { entry.work };
+    let (letter, color) = match code {
+        'A' => ("A", theme.green),
+        'D' => ("D", theme.red),
+        'R' => ("R", theme.syn_type),
+        'M' => ("M", theme.yellow),
+        '?' => ("U", theme.green),
+        '!' => ("!", theme.red),
+        'C' => ("C", theme.syn_type),
+        'U' => ("!", theme.red),
+        other => (
+            "M",
+            if other == ' ' {
+                theme.text_faint
+            } else {
+                theme.yellow
+            },
+        ),
+    };
+    (letter.to_string(), color)
 }

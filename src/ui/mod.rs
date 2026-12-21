@@ -3,9 +3,11 @@ pub mod agent_panel;
 pub mod editor_view;
 pub mod explorer;
 pub mod git_view;
+pub mod image_view;
 pub mod markdown;
 pub mod palette;
 pub mod settings_view;
+pub mod sidebar;
 pub mod terminal_view;
 pub mod welcome;
 

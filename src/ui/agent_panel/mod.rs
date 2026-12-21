@@ -267,7 +267,7 @@ pub fn show(
         let list_h = if state.changes_open {
             8.0 + rows * 30.0 + 8.0
         } else {
-            0.0
+            10.0
         };
         let h = 12.0 + 28.0 + list_h + 6.0;
         let rect = egui::Rect::from_min_max(
@@ -407,11 +407,9 @@ fn jump_to_latest(
         return;
     }
     let size = 30.0;
-    let rect = egui::Rect::from_min_size(
-        egui::pos2(
-            list_rect.right() - size - 16.0,
-            list_rect.bottom() - size - 12.0,
-        ),
+    // Centred over the transcript, the way VS Code floats its jump-to-latest.
+    let rect = egui::Rect::from_center_size(
+        egui::pos2(list_rect.center().x, list_rect.bottom() - size * 0.5 - 12.0),
         egui::Vec2::splat(size),
     );
     let resp = ui.interact(
@@ -457,7 +455,9 @@ fn jump_to_latest(
     }
     if resp.clicked() {
         state.stick_bottom = true;
-        state.chat_scroll = Some(f32::MAX / 4.0);
+        // Aim at the measured end of the content: a huge sentinel made egui
+        // drop the request, so the button did nothing.
+        state.chat_scroll = Some(max_offset);
     }
     resp.on_hover_text(
         egui::RichText::new("Jump to latest")

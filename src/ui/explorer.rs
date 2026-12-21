@@ -1,22 +1,60 @@
-use crate::fs_ops::{self, Entry, SearchHit};
-use crate::icons::{self, Icon};
-use crate::theme::{space, Theme};
-use crate::util::middle_ellipsis;
-use egui::{Color32, CornerRadius, Response, RichText, Sense, Stroke, Ui, Vec2};
+//! Explorer and search, laid out the way Visual Studio Code does it: an
+//! open-editors list above the folder tree, 22 px rows with chevrons and type
+//! icons, indent guides, and a search view that groups hits under their file.
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Default)]
+use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke, Ui};
+
+use crate::design;
+use crate::fs_ops::{self, Entry, SearchHit};
+use crate::icons::{self, Icon};
+use crate::theme::{self, space, Theme};
+use crate::ui::sidebar;
+
+/// Height of one tree row.
+const ROW_H: f32 = 22.0;
+/// Indent added per level of nesting.
+const INDENT: f32 = 10.0;
+/// Rough advance of one character at the sidebar's label size.
+const CHAR_W: f32 = 6.0;
+
 pub struct TreeState {
     pub open: HashSet<PathBuf>,
     children: HashMap<PathBuf, Vec<Entry>>,
     pub refresh_token: u64,
+    pub open_editors_open: bool,
+    pub root_open: bool,
+    /// Last row the person clicked; new entries are created beside it.
+    pub selected: Option<PathBuf>,
+    /// Position, path and time of the last row click, for click-pair detection
+    /// that survives the tree moving under the pointer.
+    last_click: Option<(egui::Pos2, PathBuf, std::time::Instant)>,
+}
+
+impl Default for TreeState {
+    fn default() -> Self {
+        Self {
+            open: HashSet::new(),
+            children: HashMap::new(),
+            refresh_token: 0,
+            open_editors_open: true,
+            root_open: true,
+            selected: None,
+            last_click: None,
+        }
+    }
 }
 
 impl TreeState {
     pub fn invalidate(&mut self) {
         self.children.clear();
         self.refresh_token += 1;
+    }
+
+    pub fn collapse_all(&mut self) {
+        self.open.clear();
     }
 
     fn children_of(&mut self, path: &Path) -> &Vec<Entry> {
@@ -30,12 +68,74 @@ impl TreeState {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FsAction {
+    /// Single click: show the file in the preview tab.
     OpenFile(PathBuf),
-    NewEntry { parent: PathBuf, is_dir: bool },
+    /// Double click: open the file as a normal, pinned tab.
+    OpenFilePermanent(PathBuf),
+    NewEntry {
+        parent: PathBuf,
+        is_dir: bool,
+    },
     Rename(PathBuf),
     Delete(PathBuf),
     Reveal(PathBuf),
     Refresh,
+    CollapseAll,
+    CloseEditor(PathBuf),
+    CloseOthers(PathBuf),
+    CopyPath(PathBuf),
+}
+
+/// One open editor, as the tree needs to see it.
+pub struct EditorRef<'a> {
+    pub path: &'a Path,
+    pub name: &'a str,
+    pub dirty: bool,
+}
+
+/// An entry being named inline in the tree.
+pub struct NewEntry {
+    pub parent: PathBuf,
+    pub is_dir: bool,
+    pub name: String,
+    pub focus: bool,
+    pub error: Option<String>,
+    /// Whether the field ever held the keyboard, so losing it later means the
+    /// person clicked away rather than the field still waiting to focus.
+    pub had_focus: bool,
+}
+
+impl NewEntry {
+    pub fn new(parent: PathBuf, is_dir: bool) -> Self {
+        Self {
+            parent,
+            is_dir,
+            name: String::new(),
+            focus: true,
+            error: None,
+            had_focus: false,
+        }
+    }
+}
+
+/// What the naming row asked for this frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CreateAction {
+    Submit,
+    Cancel,
+}
+
+/// Look and feel shared by every tree row.
+#[derive(Clone, Copy)]
+struct Look<'a> {
+    theme: &'a Theme,
+    active: Option<&'a Path>,
+}
+
+#[derive(Default)]
+pub struct TreeOutcome {
+    pub action: Option<FsAction>,
+    pub create: Option<CreateAction>,
 }
 
 pub fn show_tree(
@@ -44,63 +144,113 @@ pub fn show_tree(
     tree: &mut TreeState,
     theme: &Theme,
     active: Option<&Path>,
-) -> Option<FsAction> {
-    let mut action = None;
+    editors: &[EditorRef<'_>],
+    new: &mut Option<NewEntry>,
+) -> TreeOutcome {
+    let mut out = TreeOutcome::default();
+
+    // Open editors, like VS Code's "OPEN EDITORS" block. The header is always
+    // there so the tree below never jumps when the first tab opens.
+    if sidebar::section_title(ui, "Open Editors", tree.open_editors_open, false, theme) {
+        tree.open_editors_open = !tree.open_editors_open;
+    }
+    if tree.open_editors_open {
+        for editor in editors {
+            let mut row = EditorRow {
+                name: editor.name,
+                dirty: editor.dirty,
+                selected: active == Some(editor.path),
+                theme,
+            };
+            if let Some(a) = row.show(ui, editor.path) {
+                out.action = Some(a);
+            }
+        }
+    }
+
+    let title = root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| root.display().to_string());
+    if sidebar::section_title(ui, &title, tree.root_open, true, theme) {
+        tree.root_open = !tree.root_open;
+    }
+
+    if out.action.is_some() {
+        return out;
+    }
+
+    if !tree.root_open {
+        return out;
+    }
+    let look = Look { theme, active };
+
     crate::ui::vscroll(ui, "explorer-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if let Some(entry) = new.as_mut() {
+                if entry.parent == root {
+                    if let Some(a) = create_row(ui, entry, 0, theme) {
+                        out.create = Some(a);
+                    }
+                }
+            }
             let entries = tree.children_of(root).clone();
             let has_both = entries.iter().any(|e| e.is_dir) && entries.iter().any(|e| !e.is_dir);
-            let depth = 0usize;
             let mut prev_dir = true;
             for entry in entries {
                 if !entry.is_dir && prev_dir && has_both {
-                    ui.add_space(space::S);
+                    ui.add_space(6.0);
                 }
                 prev_dir = entry.is_dir;
-                if let Some(a) = show_entry(ui, &entry, depth, tree, theme, active) {
-                    action = Some(a);
+                if let Some(a) = show_entry(ui, &entry, 0, tree, look) {
+                    out.action = Some(a);
                 }
-                if action.is_some() {
-                    break;
+                if out.action.is_some() {
+                    return;
                 }
                 if entry.is_dir && tree.open.contains(&entry.path) {
-                    walk(ui, &entry.path, depth + 1, tree, theme, active, &mut action);
+                    walk(ui, &entry.path, 1, tree, look, new, &mut out);
                 }
-                if action.is_some() {
-                    break;
+                if out.action.is_some() {
+                    return;
                 }
             }
-            if action.is_none() {
-                let rest = ui.available_rect_before_wrap();
-                if rest.height() > 8.0 {
-                    let resp = ui.interact(rest, ui.scope_id().with("explorer-bg"), Sense::click());
-                    resp.context_menu(|ui| {
-                        if ui.button("New File").clicked() {
-                            action = Some(FsAction::NewEntry {
-                                parent: root.to_path_buf(),
-                                is_dir: false,
-                            });
-                            ui.close();
-                        }
-                        if ui.button("New Folder").clicked() {
-                            action = Some(FsAction::NewEntry {
-                                parent: root.to_path_buf(),
-                                is_dir: true,
-                            });
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Refresh").clicked() {
-                            action = Some(FsAction::Refresh);
-                            ui.close();
-                        }
-                    });
-                }
+            // Context menu for the empty area below the tree.
+            let rest = ui.available_rect_before_wrap();
+            if rest.height() > 8.0 {
+                let resp = ui.interact(rest, ui.scope_id().with("explorer-bg"), Sense::click());
+                resp.context_menu(|ui| {
+                    sidebar::style_menu(ui, theme);
+                    if ui.button("New File").clicked() {
+                        out.action = Some(FsAction::NewEntry {
+                            parent: root.to_path_buf(),
+                            is_dir: false,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("New Folder").clicked() {
+                        out.action = Some(FsAction::NewEntry {
+                            parent: root.to_path_buf(),
+                            is_dir: true,
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Collapse Folders in Explorer").clicked() {
+                        out.action = Some(FsAction::CollapseAll);
+                        ui.close();
+                    }
+                    if ui.button("Refresh").clicked() {
+                        out.action = Some(FsAction::Refresh);
+                        ui.close();
+                    }
+                });
             }
         });
-    action
+    out
 }
 
 fn walk(
@@ -108,27 +258,156 @@ fn walk(
     dir: &Path,
     depth: usize,
     tree: &mut TreeState,
-    theme: &Theme,
-    active: Option<&Path>,
-    action: &mut Option<FsAction>,
+    look: Look<'_>,
+    new: &mut Option<NewEntry>,
+    out: &mut TreeOutcome,
 ) {
-    if depth > 24 || action.is_some() {
+    let theme = look.theme;
+    if depth > 24 || out.action.is_some() {
         return;
     }
     let entries = tree.children_of(dir).clone();
+    let naming_here = new.as_ref().is_some_and(|e| e.parent == dir);
+    if entries.is_empty() && !naming_here {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+        ui.painter().text(
+            pos2(
+                rect.left() + sidebar::PAD + depth as f32 * INDENT + 18.0,
+                rect.center().y,
+            ),
+            egui::Align2::LEFT_CENTER,
+            "Empty",
+            theme::ui_font(11.5),
+            theme.text_disabled,
+        );
+        return;
+    }
+    if naming_here {
+        if let Some(entry) = new.as_mut() {
+            if let Some(a) = create_row(ui, entry, depth, theme) {
+                out.create = Some(a);
+            }
+        }
+    }
     for entry in entries {
-        if action.is_some() {
+        if out.action.is_some() {
             return;
         }
         let is_open = entry.is_dir && tree.open.contains(&entry.path);
-        if let Some(a) = show_entry(ui, &entry, depth, tree, theme, active) {
-            *action = Some(a);
+        if let Some(a) = show_entry(ui, &entry, depth, tree, look) {
+            out.action = Some(a);
             return;
         }
         if is_open {
-            walk(ui, &entry.path, depth + 1, tree, theme, active, action);
+            walk(ui, &entry.path, depth + 1, tree, look, new, out);
         }
     }
+}
+
+/// The inline naming row VS Code shows inside the target folder.
+fn create_row(
+    ui: &mut Ui,
+    entry: &mut NewEntry,
+    depth: usize,
+    theme: &Theme,
+) -> Option<CreateAction> {
+    let mut action = None;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+    draw_guides(ui, rect, depth, theme);
+    let left = rect.left() + sidebar::PAD + depth as f32 * INDENT;
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(pos2(left + 18.0, rect.center().y), vec2(14.0, 14.0)),
+        if entry.is_dir {
+            Icon::Folder
+        } else {
+            Icon::File
+        },
+        theme.text_dim,
+        1.1,
+    );
+
+    // Let the text field draw its own box so the frame always hugs the text,
+    // then overlay the focus ring.
+    let field_rect = egui::Rect::from_min_max(
+        pos2(left + 28.0, rect.top()),
+        pos2(rect.right() - 8.0, rect.bottom()),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(field_rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let typing_from = entry.name.clone();
+    let edit = child.add(
+        egui::TextEdit::singleline(&mut entry.name)
+            .id_salt("explorer-new-entry")
+            .desired_width(field_rect.width())
+            .hint_text(
+                RichText::new(if entry.is_dir {
+                    "Folder name"
+                } else {
+                    "File name"
+                })
+                .size(12.0)
+                .color(theme.text_faint),
+            )
+            .text_color(theme.text)
+            .margin(vec2(2.0, 0.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.surface)
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(CornerRadius::same(3))
+                    .inner_margin(egui::Margin::symmetric(6, 2)),
+            ),
+    );
+    if entry.focus {
+        edit.request_focus();
+        ui.scroll_to_rect(rect.expand2(vec2(0.0, 6.0)), Some(egui::Align::Center));
+        entry.focus = false;
+    } else if entry.name != typing_from {
+        entry.error = None;
+    }
+    let focused = edit.has_focus() || edit.lost_focus();
+    if focused {
+        ui.painter().rect_stroke(
+            edit.rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0, theme.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    if edit.has_focus() {
+        entry.had_focus = true;
+    }
+    let (escaped, entered) = ui.input(|i| {
+        (
+            i.key_pressed(egui::Key::Escape),
+            i.key_pressed(egui::Key::Enter),
+        )
+    });
+    if escaped {
+        action = Some(CreateAction::Cancel);
+    } else if entered && focused && !entry.name.trim().is_empty() {
+        action = Some(CreateAction::Submit);
+    } else if entry.had_focus && !edit.has_focus() && !entered {
+        // Clicking anywhere else folds the naming row away, as in VS Code.
+        action = Some(CreateAction::Cancel);
+    }
+
+    if let Some(err) = entry.error.clone() {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
+        ui.painter().text(
+            pos2(left + 28.0, row.center().y),
+            egui::Align2::LEFT_CENTER,
+            design::ellipsize(&err, (row.width() - 40.0).max(40.0), 5.6),
+            theme::ui_font(10.5),
+            theme.red,
+        );
+    }
+    action
 }
 
 fn show_entry(
@@ -136,94 +415,73 @@ fn show_entry(
     entry: &Entry,
     depth: usize,
     tree: &mut TreeState,
-    theme: &Theme,
-    active: Option<&Path>,
+    look: Look<'_>,
 ) -> Option<FsAction> {
-    let height = 26.0;
+    let theme = look.theme;
+    let active = look.active;
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
     let is_active = active.map(|p| p == entry.path).unwrap_or(false);
     let is_open = entry.is_dir && tree.open.contains(&entry.path);
+    sidebar::row_background(ui, rect, is_active, resp.hovered(), theme);
+    draw_guides(ui, rect, depth, theme);
 
-    if is_active {
-        let row = rect.shrink2(Vec2::new(6.0, 1.0));
-        ui.painter().rect_filled(
-            row,
-            CornerRadius::same(crate::theme::space::RADIUS_S),
-            theme.surface_hi,
-        );
-        ui.painter().rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(row.left(), row.top() + 5.0),
-                egui::pos2(row.left() + 2.0, row.bottom() - 5.0),
-            ),
-            CornerRadius::same(1),
-            theme.accent,
-        );
-    } else if resp.hovered() {
-        ui.painter().rect_filled(
-            rect.shrink2(Vec2::new(6.0, 1.0)),
-            CornerRadius::same(crate::theme::space::RADIUS_S),
-            Color32::from_white_alpha(6),
-        );
-    }
-
-    let indent = 12.0 + depth as f32 * 15.0;
-    let mut x = rect.left() + indent;
+    let left = rect.left() + sidebar::PAD + depth as f32 * INDENT;
     if entry.is_dir {
         icons::paint(
             ui.painter(),
-            egui::Rect::from_min_size(egui::pos2(x, rect.center().y - 7.0), Vec2::splat(14.0)),
+            egui::Rect::from_center_size(pos2(left + 6.0, rect.center().y), vec2(12.0, 12.0)),
             if is_open {
                 Icon::ChevronDown
             } else {
                 Icon::ChevronRight
             },
-            theme.text_faint,
+            if resp.hovered() {
+                theme.text_dim
+            } else {
+                theme.text_faint
+            },
             1.0,
         );
     }
-    x += 17.0;
-    let icon = if entry.is_dir {
-        if is_open {
-            Icon::FolderOpen
-        } else {
-            Icon::Folder
-        }
+    let icon_x = left + 18.0;
+    let (icon, color) = if entry.is_dir {
+        (
+            if is_open {
+                Icon::FolderOpen
+            } else {
+                Icon::Folder
+            },
+            theme.text_dim,
+        )
     } else {
-        Icon::File
-    };
-    let icon_color = if entry.is_dir {
-        theme.text_dim
-    } else {
-        file_color(&entry.path, theme)
+        (Icon::File, file_color(&entry.path, theme))
     };
     icons::paint(
         ui.painter(),
-        egui::Rect::from_min_size(egui::pos2(x, rect.center().y - 7.0), Vec2::splat(14.0)),
+        egui::Rect::from_center_size(pos2(icon_x, rect.center().y), vec2(14.0, 14.0)),
         icon,
-        icon_color,
-        1.2,
+        color,
+        1.1,
     );
-    x += 20.0;
-    let text_color = if is_active {
-        theme.text
-    } else {
-        theme.text_dim
-    };
-    let available = rect.right() - x - 10.0;
-    let name = middle_ellipsis(&entry.name, ((available / 6.5) as usize).max(6));
+    let text_x = icon_x + 12.0;
+    let available = (rect.right() - text_x - 8.0).max(24.0);
     ui.painter().text(
-        egui::pos2(x, rect.center().y),
+        pos2(text_x, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        name,
-        crate::theme::ui_font(12.5),
-        text_color,
+        design::ellipsize(&entry.name, available, 6.2),
+        theme::ui_font(12.5),
+        if is_active {
+            theme.text
+        } else {
+            theme.text_dim
+        },
     );
 
     let resp = resp.on_hover_text(&entry.name);
     let mut out = None;
     if resp.clicked() {
+        tree.selected = Some(entry.path.clone());
         if entry.is_dir {
             if is_open {
                 tree.open.remove(&entry.path);
@@ -231,29 +489,49 @@ fn show_entry(
                 tree.open.insert(entry.path.clone());
             }
         } else {
-            out = Some(FsAction::OpenFile(entry.path.clone()));
+            // A second click in the same spot promotes the file that was first
+            // clicked, even if the tree has since shifted under the pointer.
+            let at = ui
+                .input(|i| i.pointer.interact_pos())
+                .unwrap_or_else(|| rect.center());
+            let paired = tree
+                .last_click
+                .as_ref()
+                .filter(|(pos, _, when)| {
+                    when.elapsed() < std::time::Duration::from_millis(450) && pos.distance(at) < 6.0
+                })
+                .map(|(_, path, _)| path.clone());
+            tree.last_click = Some((at, entry.path.clone(), std::time::Instant::now()));
+            out = Some(match paired {
+                Some(path) => {
+                    tree.last_click = None;
+                    FsAction::OpenFilePermanent(path)
+                }
+                None => FsAction::OpenFile(entry.path.clone()),
+            });
         }
     }
 
+    let parent = if entry.is_dir {
+        entry.path.clone()
+    } else {
+        entry
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| entry.path.clone())
+    };
     resp.context_menu(|ui| {
-        ui.set_min_width(184.0);
-        let parent = if entry.is_dir {
-            entry.path.clone()
-        } else {
-            entry
-                .path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| entry.path.clone())
-        };
-        if ui.button("New File").clicked() {
+        ui.set_min_width(196.0);
+        sidebar::style_menu(ui, theme);
+        if ui.button("New File…").clicked() {
             out = Some(FsAction::NewEntry {
                 parent: parent.clone(),
                 is_dir: false,
             });
             ui.close();
         }
-        if ui.button("New Folder").clicked() {
+        if ui.button("New Folder…").clicked() {
             out = Some(FsAction::NewEntry {
                 parent,
                 is_dir: true,
@@ -261,7 +539,7 @@ fn show_entry(
             ui.close();
         }
         ui.separator();
-        if ui.button("Rename").clicked() {
+        if ui.button("Rename…").clicked() {
             out = Some(FsAction::Rename(entry.path.clone()));
             ui.close();
         }
@@ -271,7 +549,7 @@ fn show_entry(
         }
         ui.separator();
         if ui.button("Copy Path").clicked() {
-            ui.ctx().copy_text(entry.path.display().to_string());
+            out = Some(FsAction::CopyPath(entry.path.clone()));
             ui.close();
         }
         if ui.button("Reveal in File Explorer").clicked() {
@@ -279,12 +557,146 @@ fn show_entry(
             ui.close();
         }
         ui.separator();
+        if ui.button("Collapse Folders in Explorer").clicked() {
+            out = Some(FsAction::CollapseAll);
+            ui.close();
+        }
         if ui.button("Refresh").clicked() {
             out = Some(FsAction::Refresh);
             ui.close();
         }
     });
     out
+}
+
+/// Faint verticals marking each level of nesting, as the editor does.
+fn draw_guides(ui: &Ui, rect: egui::Rect, depth: usize, theme: &Theme) {
+    let stroke = Stroke::new(1.0, theme.border_soft.gamma_multiply(0.7));
+    for level in 0..depth {
+        let x = rect.left() + sidebar::PAD + level as f32 * INDENT + 6.0;
+        ui.painter()
+            .line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], stroke);
+    }
+}
+
+/// A row in the open-editors list.
+struct EditorRow<'a> {
+    name: &'a str,
+    dirty: bool,
+    selected: bool,
+    theme: &'a Theme,
+}
+
+impl EditorRow<'_> {
+    fn show(&mut self, ui: &mut Ui, path: &Path) -> Option<FsAction> {
+        let theme = self.theme;
+        let (rect, resp) =
+            ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+        sidebar::row_background(ui, rect, self.selected, resp.hovered(), theme);
+        let x = rect.left() + sidebar::PAD + 18.0;
+        icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(pos2(x, rect.center().y), vec2(14.0, 14.0)),
+            Icon::File,
+            file_color(path, theme),
+            1.1,
+        );
+        let text_x = x + 12.0;
+        let close_w = if resp.hovered() || self.dirty {
+            20.0
+        } else {
+            0.0
+        };
+        let available = (rect.right() - text_x - 8.0 - close_w).max(24.0);
+        ui.painter().text(
+            pos2(text_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            design::ellipsize(self.name, available, 6.2),
+            theme::ui_font(12.5),
+            if self.selected {
+                theme.text
+            } else {
+                theme.text_dim
+            },
+        );
+        let close_zone =
+            egui::Rect::from_min_max(pos2(rect.right() - 24.0, rect.top()), rect.right_bottom());
+        let mut out = None;
+        if resp.hovered() || self.dirty {
+            let hovering = ui
+                .ctx()
+                .pointer_hover_pos()
+                .is_some_and(|p| close_zone.contains(p));
+            if self.dirty {
+                ui.painter()
+                    .circle_filled(close_zone.center(), 3.0, theme.text_dim);
+                if hovering {
+                    ui.painter().rect_filled(
+                        close_zone.shrink2(vec2(4.0, 3.0)),
+                        CornerRadius::same(4),
+                        theme.wash(14),
+                    );
+                    icons::paint(
+                        ui.painter(),
+                        close_zone.shrink(7.0),
+                        Icon::Close,
+                        theme.text,
+                        1.0,
+                    );
+                }
+            } else {
+                if hovering {
+                    ui.painter().rect_filled(
+                        close_zone.shrink2(vec2(4.0, 3.0)),
+                        CornerRadius::same(4),
+                        theme.wash(14),
+                    );
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                icons::paint(
+                    ui.painter(),
+                    close_zone.shrink(7.0),
+                    Icon::Close,
+                    if hovering {
+                        theme.text
+                    } else {
+                        theme.text_faint
+                    },
+                    1.0,
+                );
+            }
+        }
+        let on_close = resp
+            .interact_pointer_pos()
+            .is_some_and(|p| p.x > rect.right() - 24.0);
+        if resp.clicked() && on_close {
+            return Some(FsAction::CloseEditor(path.to_path_buf()));
+        }
+        if resp.clicked() {
+            out = Some(FsAction::OpenFile(path.to_path_buf()));
+        }
+        resp.context_menu(|ui| {
+            sidebar::style_menu(ui, theme);
+            if ui.button("Close").clicked() {
+                out = Some(FsAction::CloseEditor(path.to_path_buf()));
+                ui.close();
+            }
+            if ui.button("Close Others").clicked() {
+                out = Some(FsAction::CloseOthers(path.to_path_buf()));
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Copy Path").clicked() {
+                out = Some(FsAction::CopyPath(path.to_path_buf()));
+                ui.close();
+            }
+            if ui.button("Reveal in File Explorer").clicked() {
+                out = Some(FsAction::Reveal(path.to_path_buf()));
+                ui.close();
+            }
+        });
+        out
+    }
 }
 
 pub fn file_color(path: &Path, theme: &Theme) -> Color32 {
@@ -318,11 +730,21 @@ pub struct SearchState {
     pub running: bool,
     pub focus: bool,
     pub searched: bool,
+    /// Files whose hit list is collapsed in the results.
+    pub collapsed: HashSet<String>,
 }
 
 pub struct SearchOutcome {
     pub run: bool,
-    pub open: Option<(PathBuf, usize, usize)>,
+    pub open: Option<OpenHit>,
+}
+
+/// A result the person clicked: file, 1-based line and column, and match width.
+pub struct OpenHit {
+    pub path: PathBuf,
+    pub line: usize,
+    pub col: usize,
+    pub len: usize,
 }
 
 pub fn show_search(
@@ -335,143 +757,22 @@ pub fn show_search(
         run: false,
         open: None,
     };
-    let pad = space::L;
-    let rect = ui.available_rect_before_wrap();
-    let inner = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + pad, rect.top()),
-        egui::pos2(rect.right() - pad, rect.bottom()),
-    );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(egui::Layout::top_down(egui::Align::Min)),
-    );
-    let ui = &mut child;
-    ui.set_width(inner.width());
-    ui.add_space(space::XS);
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let gap = space::S;
-        let toggle_w = 30.0;
-        let edit_w = (ui.available_width() - toggle_w * 3.0 - gap * 3.0 - 6.0).max(70.0);
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut state.query)
-                .id_salt("workspace-search")
-                .desired_width(edit_w)
-                .hint_text(
-                    RichText::new("Search files")
-                        .size(12.0)
-                        .color(theme.text_faint),
-                )
-                .text_color(theme.text)
-                .margin(Vec2::new(space::S, 6.0)),
-        );
-        if state.focus {
-            edit.request_focus();
-            state.focus = false;
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            out.run = true;
-            edit.request_focus();
-        }
-        ui.add_space(gap);
-        let case = ui.add(
-            egui::Button::new(RichText::new("Aa").size(11.0).color(if state.case {
-                theme.accent
-            } else {
-                theme.text_faint
-            }))
-            .fill(if state.case {
-                theme.accent_soft
-            } else {
-                theme.surface
-            })
-            .stroke(Stroke::new(
-                1.0,
-                if state.case {
-                    theme.accent_line
-                } else {
-                    theme.border
-                },
-            ))
-            .corner_radius(CornerRadius::same(space::RADIUS_S))
-            .min_size(Vec2::new(toggle_w, 28.0)),
-        );
-        if case.on_hover_text("Match case").clicked() {
-            state.case = !state.case;
-            out.run = true;
-            edit.request_focus();
-        }
-        ui.add_space(gap);
-        let whole = ui.add(
-            egui::Button::new(RichText::new("W").size(11.0).color(if state.whole_word {
-                theme.accent
-            } else {
-                theme.text_faint
-            }))
-            .fill(if state.whole_word {
-                theme.accent_soft
-            } else {
-                theme.surface
-            })
-            .stroke(Stroke::new(
-                1.0,
-                if state.whole_word {
-                    theme.accent_line
-                } else {
-                    theme.border
-                },
-            ))
-            .corner_radius(CornerRadius::same(space::RADIUS_S))
-            .min_size(Vec2::new(toggle_w, 28.0)),
-        );
-        if whole.on_hover_text("Whole word").clicked() {
-            state.whole_word = !state.whole_word;
-            out.run = true;
-            edit.request_focus();
-        }
-        ui.add_space(gap);
-        let regex = ui.add(
-            egui::Button::new(RichText::new(".*").size(11.0).color(if state.regex {
-                theme.accent
-            } else {
-                theme.text_faint
-            }))
-            .fill(if state.regex {
-                theme.accent_soft
-            } else {
-                theme.surface
-            })
-            .stroke(Stroke::new(
-                1.0,
-                if state.regex {
-                    theme.accent_line
-                } else {
-                    theme.border
-                },
-            ))
-            .corner_radius(CornerRadius::same(space::RADIUS_S))
-            .min_size(Vec2::new(toggle_w, 28.0)),
-        );
-        if regex.on_hover_text("Regular expression").clicked() {
-            state.regex = !state.regex;
-            state.regex_error = None;
-            out.run = true;
-            edit.request_focus();
-        }
-    });
-    ui.add_space(space::S);
+    let edit = search_field(ui, state, root.is_some(), theme);
+    if edit.run {
+        out.run = true;
+    }
 
     if let Some(err) = &state.regex_error {
-        ui.add(
-            egui::Label::new(RichText::new(err).size(10.5).color(theme.red))
-                .wrap_mode(egui::TextWrapMode::Wrap),
-        );
-        ui.add_space(space::XS);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(sidebar::PAD);
+            ui.label(RichText::new(err).size(10.5).color(theme.red));
+        });
     }
+
     if state.running {
         ui.horizontal(|ui| {
+            ui.add_space(sidebar::PAD);
             ui.add(egui::Spinner::new().size(12.0));
             ui.label(
                 RichText::new("Searching…")
@@ -482,23 +783,19 @@ pub fn show_search(
         return out;
     }
     if !state.searched {
-        ui.label(
-            RichText::new(if root.is_some() {
-                "Type a query and press Enter"
+        sidebar::empty(
+            ui,
+            if root.is_some() {
+                "Search across the workspace"
             } else {
                 "Open a folder to search"
-            })
-            .size(11.5)
-            .color(theme.text_faint),
+            },
+            theme,
         );
         return out;
     }
     if state.results.is_empty() {
-        ui.label(
-            RichText::new(format!("No results for “{}”", state.query))
-                .size(11.5)
-                .color(theme.text_faint),
-        );
+        sidebar::empty(ui, &format!("No results for “{}”", state.query), theme);
         return out;
     }
 
@@ -508,96 +805,54 @@ pub fn show_search(
         .map(|h| h.rel.as_str())
         .collect::<HashSet<_>>()
         .len();
-    ui.label(
-        RichText::new(format!(
-            "{} results · {file_count} files",
-            state.results.len()
-        ))
-        .size(10.5)
-        .color(theme.text_faint),
-    );
-    ui.add_space(space::XS);
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        ui.label(
+            RichText::new(format!(
+                "{} {} in {file_count} {}",
+                state.results.len(),
+                if state.results.len() == 1 {
+                    "result"
+                } else {
+                    "results"
+                },
+                if file_count == 1 { "file" } else { "files" }
+            ))
+            .size(10.5)
+            .color(theme.text_faint),
+        );
+    });
+    ui.add_space(2.0);
 
     crate::ui::vscroll(ui, "search-results")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let row_w = ui.available_width();
             let mut i = 0usize;
             while i < state.results.len() {
-                let group_start = i;
-                while i < state.results.len()
-                    && state.results[i].rel == state.results[group_start].rel
-                {
+                let start = i;
+                while i < state.results.len() && state.results[i].rel == state.results[start].rel {
                     i += 1;
                 }
-                let group = &state.results[group_start..i];
-                ui.add_space(space::M);
-
-                let rel = group[0].rel.as_str();
-                let (name, dir) = match rel.rsplit_once('/') {
-                    Some((dir, name)) => (name, dir),
-                    None => (rel, ""),
-                };
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                    icons::paint(
-                        ui.painter(),
-                        icon_rect,
-                        Icon::File,
-                        file_color(&group[0].path, theme),
-                        1.1,
-                    );
-                    ui.label(
-                        RichText::new(name)
-                            .font(crate::theme::ui_medium(11.5))
-                            .color(theme.text),
-                    );
-                    if !dir.is_empty() {
-                        ui.add(
-                            egui::Label::new(RichText::new(dir).size(10.5).color(theme.text_faint))
-                                .truncate(),
-                        );
+                let group = &state.results[start..i];
+                let rel = group[0].rel.clone();
+                let collapsed = state.collapsed.contains(&rel);
+                if file_group(ui, &rel, group, collapsed, theme) {
+                    if collapsed {
+                        state.collapsed.remove(&rel);
+                    } else {
+                        state.collapsed.insert(rel.clone());
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(group.len().to_string())
-                                .size(10.0)
-                                .color(theme.text_faint),
-                        );
-                    });
-                });
-                ui.add_space(2.0);
-
-                for hit in group {
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(row_w, 22.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(
-                            rect,
-                            CornerRadius::same(space::RADIUS_S),
-                            Color32::from_white_alpha(7),
-                        );
-                    }
-                    ui.painter().text(
-                        egui::pos2(rect.left() + 30.0, rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        hit.line.to_string(),
-                        crate::theme::mono_font(10.5),
-                        theme.text_disabled,
-                    );
-                    let snippet = hit.text.trim();
-                    let avail = (row_w - 44.0).max(40.0);
-                    let snippet = crate::design::ellipsize(snippet, avail, 6.1);
-                    ui.painter().text(
-                        egui::pos2(rect.left() + 40.0, rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        snippet,
-                        crate::theme::ui_font(11.5),
-                        theme.text_dim,
-                    );
-                    if resp.clicked() {
-                        out.open = Some((hit.path.clone(), hit.line, hit.col + 1));
+                }
+                if !collapsed {
+                    for hit in group {
+                        if hit_row(ui, hit, theme) {
+                            out.open = Some(OpenHit {
+                                path: hit.path.clone(),
+                                line: hit.line,
+                                col: hit.col + 1,
+                                len: hit.len.max(1),
+                            });
+                        }
                     }
                 }
             }
@@ -605,26 +860,311 @@ pub fn show_search(
     out
 }
 
-/// A left icon for the activity rail.
-pub fn rail_button(ui: &mut Ui, icon: Icon, active: bool, tip: &str, theme: &Theme) -> Response {
-    let size = 36.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    if active {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), Color32::from_white_alpha(10));
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(
-                egui::pos2(rect.left() - 1.0, rect.center().y - 9.0),
-                Vec2::new(2.0, 18.0),
-            ),
-            CornerRadius::same(1),
-            theme.accent,
+struct FieldOutcome {
+    run: bool,
+}
+
+/// Search input with its match toggles inside the field, the way VS Code
+/// stacks them on the right edge.
+fn search_field(
+    ui: &mut Ui,
+    state: &mut SearchState,
+    has_root: bool,
+    theme: &Theme,
+) -> FieldOutcome {
+    let mut out = FieldOutcome { run: false };
+    const FIELD_H: f32 = 26.0;
+    const TOGGLE_W: f32 = 20.0;
+
+    ui.add_space(space::S);
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        let width = (ui.available_width() - sidebar::PAD).max(80.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(space::RADIUS_S),
+            theme.surface,
+            Stroke::new(1.0, theme.border),
+            egui::StrokeKind::Inside,
         );
-    } else if resp.hovered() {
+        icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                pos2(rect.left() + 10.0, rect.center().y),
+                vec2(12.0, 12.0),
+            ),
+            Icon::Search,
+            theme.text_faint,
+            1.0,
+        );
+
+        let toggles_w = TOGGLE_W * 3.0 + 4.0;
+        let text_rect = egui::Rect::from_min_max(
+            pos2(rect.left() + 20.0, rect.top()),
+            pos2(rect.right() - toggles_w, rect.bottom()),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let edit = child.add(
+            egui::TextEdit::singleline(&mut state.query)
+                .id_salt("workspace-search")
+                .desired_width(text_rect.width())
+                .frame(egui::Frame::NONE)
+                .hint_text(
+                    RichText::new(if has_root { "Search" } else { "Open a folder" })
+                        .size(12.0)
+                        .color(theme.text_faint),
+                )
+                .text_color(theme.text)
+                .margin(vec2(0.0, 2.0)),
+        );
+        if state.focus {
+            edit.request_focus();
+            state.focus = false;
+        }
+        let entered = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if entered && (edit.has_focus() || edit.lost_focus()) {
+            out.run = true;
+            edit.request_focus();
+        }
+
+        // Aa / ab / .* live inside the field's right edge.
+        let mut x = rect.right() - toggles_w + 2.0;
+        for (label, tip, active) in [
+            ("Aa", "Match case", state.case),
+            ("ab", "Match whole word", state.whole_word),
+            (".*", "Use regular expression", state.regex),
+        ] {
+            let cell = egui::Rect::from_min_max(
+                pos2(x, rect.top() + 3.0),
+                pos2(x + TOGGLE_W - 1.0, rect.bottom() - 3.0),
+            );
+            let resp = ui.interact(
+                cell,
+                ui.scope_id().with(("search-toggle", label)),
+                Sense::click(),
+            );
+            let hovered = resp.hovered();
+            if active || hovered {
+                ui.painter().rect_filled(
+                    cell,
+                    CornerRadius::same(3),
+                    if active {
+                        theme::tint_alpha(theme.accent, 0.18, theme.surface)
+                    } else {
+                        theme.wash(10)
+                    },
+                );
+            }
+            ui.painter().text(
+                cell.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                theme::mono_font(10.0),
+                if active {
+                    theme.accent_text
+                } else {
+                    theme.text_faint
+                },
+            );
+            if hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                resp.clone().on_hover_text(tip);
+            }
+            if resp.clicked() {
+                match label {
+                    "Aa" => state.case = !state.case,
+                    "ab" => state.whole_word = !state.whole_word,
+                    _ => {
+                        state.regex = !state.regex;
+                        state.regex_error = None;
+                    }
+                }
+                out.run = true;
+            }
+            x += TOGGLE_W;
+        }
+    });
+    ui.add_space(6.0);
+    out
+}
+
+fn file_group(ui: &mut Ui, rel: &str, hits: &[SearchHit], collapsed: bool, theme: &Theme) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+    if resp.hovered() {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), Color32::from_white_alpha(6));
+            .rect_filled(rect, CornerRadius::ZERO, theme.wash(6));
     }
-    let color = if active { theme.text } else { theme.text_faint };
-    icons::paint(ui.painter(), rect.shrink(10.0), icon, color, 1.3);
-    resp.on_hover_text(RichText::new(tip).size(11.5).color(theme.text_dim))
+    let x = rect.left() + sidebar::PAD;
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(pos2(x + 5.0, rect.center().y), vec2(11.0, 11.0)),
+        if collapsed {
+            Icon::ChevronRight
+        } else {
+            Icon::ChevronDown
+        },
+        theme.text_faint,
+        1.0,
+    );
+    let path = Path::new(rel);
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(pos2(x + 20.0, rect.center().y), vec2(13.0, 13.0)),
+        Icon::File,
+        file_color(path, theme),
+        1.1,
+    );
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| rel.to_string());
+    let dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let text_x = x + 32.0;
+    let name_w = 6.4 * name.chars().count() as f32;
+    ui.painter().text(
+        pos2(text_x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &name,
+        theme::ui_font(12.0),
+        theme.text,
+    );
+    if !dir.is_empty() {
+        let dir_x = text_x + name_w + 6.0;
+        let avail = (rect.right() - dir_x - 26.0).max(0.0);
+        if avail > 12.0 {
+            ui.painter().text(
+                pos2(dir_x, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                design::ellipsize(dir, avail, 6.0),
+                theme::ui_font(11.0),
+                theme.text_disabled,
+            );
+        }
+    }
+    // Count badge, VS Code style.
+    let badge =
+        egui::Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), vec2(20.0, 14.0));
+    ui.painter().rect_filled(
+        badge,
+        CornerRadius::same(7),
+        theme::tint_alpha(theme.accent, 0.14, theme.surface),
+    );
+    ui.painter().text(
+        badge.center(),
+        egui::Align2::CENTER_CENTER,
+        hits.len().to_string(),
+        theme::ui_font(10.0),
+        theme.text_dim,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn hit_row(ui: &mut Ui, hit: &SearchHit, theme: &Theme) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, theme.wash(6));
+    }
+    ui.painter().text(
+        pos2(rect.left() + sidebar::PAD + 12.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        hit.line.to_string(),
+        theme::mono_font(10.0),
+        theme.text_disabled,
+    );
+
+    let text_x = rect.left() + sidebar::PAD + 20.0;
+    let avail = (rect.right() - text_x - 8.0).max(24.0);
+    let font = theme::ui_font(11.5);
+    let painter = ui.painter().clone();
+    let width_of = |text: &str| {
+        painter
+            .layout_no_wrap(text.to_string(), font.clone(), theme.text_dim)
+            .size()
+            .x
+    };
+    let snippet: Vec<char> = hit.text.trim_end().chars().collect();
+    if !snippet.is_empty() {
+        let col = hit.col.min(snippet.len() - 1);
+        let match_len = hit.len.max(1).min(snippet.len() - col);
+        // Walk back from the match until the visible window fills the row.
+        let mut from = col;
+        while from > 0 {
+            let candidate: String = snippet[from - 1..]
+                .iter()
+                .take(col - from + 1 + match_len + 40)
+                .collect();
+            if width_of(&candidate) > avail - CHAR_W * 2.0 {
+                break;
+            }
+            from -= 1;
+        }
+        let taken: Vec<char> = snippet.iter().skip(from).copied().collect();
+        let mut display: Vec<char> = Vec::with_capacity(taken.len() + 2);
+        if from > 0 {
+            display.push('…');
+        }
+        display.extend(taken.iter());
+        let mut trimmed = false;
+        while display.len() > 4 && width_of(&display.iter().collect::<String>()) > avail {
+            display.pop();
+            trimmed = true;
+        }
+        if (trimmed || from + taken.len() < snippet.len())
+            && display.last().is_some_and(|c| *c != '…')
+        {
+            display.pop();
+            display.push('…');
+        }
+        let full: String = display.iter().collect();
+        ui.painter().text(
+            pos2(text_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &full,
+            font.clone(),
+            theme.text_dim,
+        );
+
+        let mstart = (col - from) + usize::from(from > 0);
+        let mend = (mstart + match_len).min(display.len());
+        if mstart < mend && mstart < display.len() {
+            let prefix: String = display[..mstart].iter().collect();
+            let matched: String = display[mstart..mend].iter().collect();
+            let paint = ui.painter();
+            let prefix_w = paint
+                .layout_no_wrap(prefix, font.clone(), theme.text_dim)
+                .size()
+                .x;
+            let match_w = paint
+                .layout_no_wrap(matched.clone(), font.clone(), theme.text)
+                .size()
+                .x;
+            let x = text_x + prefix_w;
+            paint.rect_filled(
+                egui::Rect::from_min_size(pos2(x, rect.top() + 4.0), vec2(match_w, ROW_H - 8.0)),
+                CornerRadius::same(2),
+                theme::tint_alpha(theme.accent, 0.24, theme.surface),
+            );
+            paint.text(
+                pos2(x, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                matched,
+                font,
+                theme.text,
+            );
+        }
+    }
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
 }

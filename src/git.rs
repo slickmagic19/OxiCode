@@ -63,6 +63,17 @@ pub fn unstage_all(root: &Path) -> Result<(), String> {
     run(root, &["reset", "-q", "HEAD"]).map(|_| ())
 }
 
+pub fn stage_path(root: &Path, path: &str) -> Result<(), String> {
+    run(root, &["add", "--", path]).map(|_| ())
+}
+
+pub fn unstage_path(root: &Path, path: &str) -> Result<(), String> {
+    if run(root, &["reset", "-q", "HEAD", "--", path]).is_ok() {
+        return Ok(());
+    }
+    run(root, &["rm", "--cached", "-q", "--", path]).map(|_| ())
+}
+
 pub fn commit(root: &Path, message: &str) -> Result<(), String> {
     if message.trim().is_empty() {
         return Err("Write a commit message first.".into());

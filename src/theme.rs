@@ -656,6 +656,34 @@ pub fn apply_style(ctx: &egui::Context, mono_size: f32, ui_scale: f32) {
     ctx.set_pixels_per_point(ui_scale);
 }
 
+/// Blend `color` into `base` at `t` and keep it opaque, for selection fills.
+impl Theme {
+    /// True for the dark palette, judged from the background luminance.
+    pub fn is_dark(&self) -> bool {
+        u32::from(self.bg.r()) + u32::from(self.bg.g()) + u32::from(self.bg.b()) < 384
+    }
+
+    /// Translucent overlay that reads on either palette: a white wash darkens
+    /// nothing, so light mode leans on black instead.
+    pub fn wash(&self, alpha: u8) -> Color32 {
+        if self.is_dark() {
+            Color32::from_white_alpha(alpha)
+        } else {
+            Color32::from_black_alpha(alpha)
+        }
+    }
+}
+
+pub fn tint_alpha(color: Color32, t: f32, base: Color32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| (b as f32 + (a as f32 - b as f32) * t).round() as u8;
+    Color32::from_rgb(
+        mix(color.r(), base.r()),
+        mix(color.g(), base.g()),
+        mix(color.b(), base.b()),
+    )
+}
+
 /// Text colour that stays legible on top of `fill` (accents vary in lightness).
 pub fn on_accent(fill: Color32) -> Color32 {
     if luminance(fill) > 0.45 {

@@ -7,7 +7,9 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, space};
 use crate::ui::agent_panel::{self, AgentAction, AgentData, AgentUi};
 use crate::ui::editor_view::{self, EditorStyle, OpenFile};
-use crate::ui::explorer::{self, FsAction, SearchState, TreeState};
+use crate::ui::explorer::{
+    self, CreateAction, EditorRef, FsAction, NewEntry, SearchState, TreeState,
+};
 use crate::ui::palette::{self, PaletteAction, PaletteMode, PaletteState};
 use crate::ui::{settings_view, welcome};
 use egui::{
@@ -86,24 +88,12 @@ enum JobResult {
     Search(Vec<SearchHit>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SidebarView {
-    Files,
-    Search,
-    Git,
-}
+use crate::ui::sidebar::{self, View as SidebarView};
 
 struct Toast {
     text: String,
     error: bool,
     at: Instant,
-}
-
-struct NewEntry {
-    is_dir: bool,
-    name: String,
-    parent: PathBuf,
-    focus: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,7 +148,7 @@ impl OxiApp {
             open: Vec::new(),
             active: None,
             tree: TreeState::default(),
-            sidebar_view: SidebarView::Files,
+            sidebar_view: SidebarView::default(),
             search: SearchState::default(),
             git: crate::ui::git_view::GitUi::default(),
             creating: None,
@@ -535,15 +525,39 @@ _Exported from OxiCode_
     }
 
     fn open_file(&mut self, path: PathBuf, line: Option<usize>, col: Option<usize>) {
+        self.open_file_mode(path, line, col, false);
+    }
+
+    /// Single-click open: reuse the one preview tab, as VS Code does.
+    fn open_preview(&mut self, path: PathBuf, line: Option<usize>, col: Option<usize>) {
+        self.open_file_mode(path, line, col, true);
+    }
+
+    fn open_file_mode(
+        &mut self,
+        path: PathBuf,
+        line: Option<usize>,
+        col: Option<usize>,
+        preview: bool,
+    ) {
         if let Some(idx) = self
             .open
             .iter()
             .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
         {
             self.active = Some(idx);
+            if !preview {
+                self.open[idx].preview = false;
+            }
             if let Some(line) = line {
                 self.goto(idx, line, col.unwrap_or(1));
             }
+            return;
+        }
+        if crate::ui::image_view::is_image(&path) {
+            let mut tab = OpenFile::from_image(path);
+            tab.preview = preview;
+            self.place_tab(tab);
             return;
         }
         match fs_ops::read_text(&path) {
@@ -557,16 +571,22 @@ _Exported from OxiCode_
                     }
                 }
                 let buffer = Buffer::from_text(Some(path.clone()), &text);
-                self.open.push(OpenFile::new(buffer));
-                let idx = self.open.len() - 1;
-                self.active = Some(idx);
-                self.remember_open_files();
-                if let Some(line) = line {
-                    self.goto(idx, line, col.unwrap_or(1));
+                let mut tab = OpenFile::new(buffer);
+                tab.preview = preview;
+                self.place_tab(tab);
+                if let Some(idx) = self.active {
+                    if let Some(line) = line {
+                        self.goto(idx, line, col.unwrap_or(1));
+                    }
                 }
             }
             Err(e) => self.toast(e, true),
         }
+    }
+
+    fn place_tab(&mut self, tab: OpenFile) {
+        editor_view::place_tab(&mut self.open, &mut self.active, tab);
+        self.remember_open_files();
     }
 
     fn goto(&mut self, idx: usize, line: usize, col: usize) {
@@ -574,8 +594,25 @@ _Exported from OxiCode_
             let line = line.saturating_sub(1).min(file.buffer.line_count() - 1);
             let col = col.saturating_sub(1);
             file.buffer.set_cursor(Pos::new(line, col), false);
-            file.view.scroll_y = (line.saturating_sub(4)) as f32 * (self.settings.mono_size * 1.65);
-            file.view.scroll_x = 0.0;
+            file.view.reveal = true;
+            file.view.center = true;
+        }
+    }
+
+    /// Jump to a hit and select the matched text, the way a search result does.
+    fn goto_span(&mut self, idx: usize, line: usize, col: usize, len: usize) {
+        self.goto(idx, line, col);
+        if let Some(file) = self.open.get_mut(idx) {
+            let line_no = line
+                .saturating_sub(1)
+                .min(file.buffer.line_count().saturating_sub(1));
+            let width = file.buffer.len_of_line(line_no);
+            let start = col.saturating_sub(1).min(width);
+            let end = (start + len.max(1)).min(width);
+            file.buffer.set_cursor(Pos::new(line_no, start), false);
+            file.buffer.set_cursor(Pos::new(line_no, end), true);
+            file.view.reveal = true;
+            file.view.center = true;
         }
     }
 
@@ -609,6 +646,9 @@ _Exported from OxiCode_
         let Some(file) = self.open.get_mut(idx) else {
             return false;
         };
+        if file.image.is_some() {
+            return false;
+        }
         let Some(path) = file.buffer.path.clone() else {
             return false;
         };
@@ -1316,6 +1356,14 @@ _Exported from OxiCode_
             self.sidebar_view = SidebarView::Search;
             self.search.focus = true;
         }
+        if cmd && shift && pressed(egui::Key::E) {
+            self.sidebar_open = true;
+            self.set_sidebar_view(SidebarView::Files);
+        }
+        if cmd && shift && pressed(egui::Key::G) {
+            self.sidebar_open = true;
+            self.set_sidebar_view(SidebarView::Git);
+        }
         if cmd && shift && pressed(egui::Key::T) {
             self.reopen_closed();
         }
@@ -1667,168 +1715,74 @@ _Exported from OxiCode_
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
-        ui.add_space(space::S);
-        // Files / search segments.
-        let seg_w = ui.available_width() - space::L * 2.0;
-        ui.horizontal(|ui| {
-            ui.add_space(space::L);
-            egui::Frame::new()
-                .fill(theme::active().surface)
-                .stroke(Stroke::new(1.0, theme::active().border_soft))
-                .corner_radius(egui::CornerRadius::same(space::RADIUS_M))
-                .inner_margin(Margin::same(3))
-                .show(ui, |ui| {
-                    ui.set_width(seg_w - 6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        let third = (seg_w - 14.0) / 3.0;
-                        if segment(
-                            ui,
-                            "Explorer",
-                            self.sidebar_view == SidebarView::Files,
-                            third,
-                        ) {
-                            self.sidebar_view = SidebarView::Files;
-                        }
-                        if segment(
-                            ui,
-                            "Search",
-                            self.sidebar_view == SidebarView::Search,
-                            third,
-                        ) {
-                            if self.sidebar_view != SidebarView::Search {
-                                self.search.focus = true;
-                            }
-                            self.sidebar_view = SidebarView::Search;
-                        }
-                        if segment(ui, "Git", self.sidebar_view == SidebarView::Git, third) {
-                            self.sidebar_view = SidebarView::Git;
-                            self.refresh_git();
-                        }
-                    });
-                });
-        });
-        ui.add_space(space::S);
-        ui.horizontal(|ui| {
-            ui.add_space(space::S);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(space::S);
-                if crate::ui::icon_button(ui, Icon::Plus, 28.0, "New file", theme::active())
+        let theme = theme::active();
+        let full = ui.available_rect_before_wrap();
+
+        let rail_rect =
+            egui::Rect::from_min_max(full.min, pos2(full.left() + sidebar::RAIL_W, full.bottom()));
+        let mut rail_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rail_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        if let Some(view) = sidebar::rail(&mut rail_ui, self.sidebar_view, theme) {
+            self.set_sidebar_view(view);
+        }
+        if sidebar::take_open_folder(ui.ctx()) {
+            self.choose_folder();
+        }
+
+        let body =
+            egui::Rect::from_min_max(pos2(rail_rect.right(), full.top()), full.right_bottom());
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(body)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        let ui = &mut body_ui;
+        ui.set_width(body.width());
+
+        let header = sidebar::header(ui, self.sidebar_view.title(), theme);
+        let mut actions = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(header)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        actions.add_space(8.0);
+        match self.sidebar_view {
+            SidebarView::Files => {
+                if sidebar::action(&mut actions, Icon::Collapse, "Collapse folders", theme)
                     .clicked()
                 {
-                    self.creating = Some(NewEntry {
-                        is_dir: false,
-                        name: String::new(),
-                        parent: self.workspace.clone().unwrap_or_default(),
-                        focus: true,
-                    });
-                    self.sidebar_view = SidebarView::Files;
+                    self.tree.collapse_all();
                 }
-                if crate::ui::icon_button(
-                    ui,
-                    Icon::Refresh,
-                    28.0,
-                    "Refresh explorer",
-                    theme::active(),
-                )
-                .clicked()
+                if sidebar::action(&mut actions, Icon::Refresh, "Refresh explorer", theme).clicked()
                 {
                     self.tree.invalidate();
                     self.index.clear();
                     self.index_pending = false;
                     self.ensure_index();
                 }
-                if crate::ui::icon_button(
-                    ui,
-                    Icon::Folder,
-                    28.0,
-                    "Open folder (Ctrl+O)",
-                    theme::active(),
-                )
-                .clicked()
-                {
-                    self.choose_folder();
+                if sidebar::action(&mut actions, Icon::FolderPlus, "New folder", theme).clicked() {
+                    self.start_creation(true);
                 }
-            });
-        });
-        ui.add_space(space::S);
-
-        ui.horizontal(|ui| {
-            ui.add_space(space::L - 1.0);
-            crate::ui::hline(ui, theme::active());
-        });
-        ui.add_space(space::XS);
-
-        if self.creating.is_some() {
-            let mut submit_name: Option<String> = None;
-            let mut cancel = false;
-            {
-                let entry = self.creating.as_mut().expect("checked above");
-                let label = if entry.is_dir {
-                    "Folder name"
-                } else {
-                    "File name"
-                };
-                let hint = match self.workspace.as_deref() {
-                    Some(root) => {
-                        let rel = crate::util::display_path(&entry.parent, Some(root));
-                        if rel.is_empty() {
-                            label.to_string()
-                        } else {
-                            format!("{label} in {rel}")
-                        }
-                    }
-                    None => label.to_string(),
-                };
-                ui.horizontal(|ui| {
-                    ui.add_space(space::L);
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut entry.name)
-                            .desired_width(ui.available_width() - space::L - 4.0)
-                            .hint_text(
-                                RichText::new(hint)
-                                    .size(11.5)
-                                    .color(theme::active().text_faint),
-                            )
-                            .margin(vec2(space::S, 5.0)),
-                    );
-                    if entry.focus {
-                        edit.request_focus();
-                        entry.focus = false;
-                    }
-                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let submit = enter && (edit.has_focus() || edit.lost_focus());
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        cancel = true;
-                    } else if submit && !entry.name.trim().is_empty() {
-                        submit_name = Some(entry.name.trim().to_string());
-                    }
-                });
-            }
-            if cancel {
-                self.creating = None;
-            } else if let Some(name) = submit_name {
-                let entry = self.creating.take().expect("checked above");
-                if let Some(root) = self.workspace.clone() {
-                    if !entry.parent.starts_with(&root) {
-                        self.toast("That folder is outside the workspace", true);
-                    } else {
-                        match fs_ops::create_entry(&entry.parent, &name, entry.is_dir) {
-                            Ok(path) => {
-                                self.tree.open.insert(entry.parent.clone());
-                                self.tree.invalidate();
-                                if !entry.is_dir {
-                                    self.open_file(path, None, None);
-                                }
-                                self.reindex_workspace();
-                            }
-                            Err(e) => self.toast(e, true),
-                        }
-                    }
+                if sidebar::action(&mut actions, Icon::FilePlus, "New file", theme).clicked() {
+                    self.start_creation(false);
                 }
             }
-            ui.add_space(space::XS);
+            SidebarView::Search => {
+                if sidebar::action(&mut actions, Icon::Refresh, "Search again", theme).clicked() {
+                    self.search.focus = true;
+                    self.run_search();
+                }
+            }
+            SidebarView::Git => {
+                if sidebar::action(&mut actions, Icon::Refresh, "Refresh status", theme).clicked() {
+                    self.refresh_git();
+                }
+            }
         }
+        ui.add_space(4.0);
 
         if self.workspace.is_none() {
             ui.add_space(space::XL);
@@ -1861,15 +1815,49 @@ _Exported from OxiCode_
                     .active
                     .and_then(|i| self.open.get(i))
                     .and_then(|f| f.buffer.path.clone());
+                let names: Vec<String> = self
+                    .open
+                    .iter()
+                    .map(|f| {
+                        f.buffer
+                            .path
+                            .as_deref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Untitled".into())
+                    })
+                    .collect();
+                let editors: Vec<EditorRef<'_>> = self
+                    .open
+                    .iter()
+                    .zip(&names)
+                    .filter_map(|(f, name)| {
+                        f.buffer.path.as_deref().map(|path| EditorRef {
+                            path,
+                            name,
+                            dirty: f.buffer.dirty,
+                        })
+                    })
+                    .collect();
                 if let Some(root) = self.workspace.clone() {
-                    if let Some(action) = explorer::show_tree(
+                    let mut creating = self.creating.take();
+                    let outcome = explorer::show_tree(
                         ui,
                         &root,
                         &mut self.tree,
                         theme::active(),
                         active.as_deref(),
-                    ) {
-                        self.handle_fs_action(action);
+                        &editors,
+                        &mut creating,
+                    );
+                    self.creating = creating;
+                    if let Some(action) = outcome.action {
+                        self.handle_fs_action(ui.ctx(), action);
+                    }
+                    match outcome.create {
+                        Some(CreateAction::Cancel) => self.creating = None,
+                        Some(CreateAction::Submit) => self.submit_creation(),
+                        None => {}
                     }
                 }
             }
@@ -1880,8 +1868,11 @@ _Exported from OxiCode_
                 if outcome.run {
                     self.run_search();
                 }
-                if let Some((path, line, col)) = outcome.open {
-                    self.open_file(path, Some(line), Some(col));
+                if let Some(hit) = outcome.open {
+                    self.open_preview(hit.path, Some(hit.line), Some(hit.col));
+                    if let Some(idx) = self.active {
+                        self.goto_span(idx, hit.line, hit.col, hit.len);
+                    }
                 }
             }
             SidebarView::Git => {
@@ -1911,9 +1902,15 @@ _Exported from OxiCode_
                         Err(err) => self.toast(err, true),
                     }
                 }
+                if let Some(rel) = outcome.stage {
+                    self.git_action(|root| crate::git::stage_path(root, &rel));
+                }
+                if let Some(rel) = outcome.unstage {
+                    self.git_action(|root| crate::git::unstage_path(root, &rel));
+                }
                 if let Some(rel) = outcome.open {
                     if let Some(root) = self.workspace.clone() {
-                        self.open_file(root.join(rel), None, None);
+                        self.open_preview(root.join(rel), None, None);
                     }
                 }
                 if let Some(rel) = outcome.discard {
@@ -1932,6 +1929,91 @@ _Exported from OxiCode_
         ui.add_space(space::S);
     }
 
+    fn set_sidebar_view(&mut self, view: SidebarView) {
+        if self.sidebar_view == view {
+            return;
+        }
+        self.sidebar_view = view;
+        match view {
+            SidebarView::Search => self.search.focus = true,
+            SidebarView::Git => self.refresh_git(),
+            SidebarView::Files => {}
+        }
+    }
+
+    /// Folder a new entry should land in: the selected folder, the selected
+    /// file's folder, or the workspace root.
+    fn creation_parent(&self) -> PathBuf {
+        match self.tree.selected.as_deref() {
+            Some(path) if path.is_dir() => path.to_path_buf(),
+            Some(path) => path
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| path.to_path_buf()),
+            None => self.workspace.clone().unwrap_or_default(),
+        }
+    }
+
+    fn start_creation(&mut self, is_dir: bool) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let parent = self.creation_parent();
+        let parent = if parent.starts_with(&root) {
+            parent
+        } else {
+            root
+        };
+        self.tree.open.insert(parent.clone());
+        self.tree.invalidate();
+        self.sidebar_open = true;
+        self.sidebar_view = SidebarView::Files;
+        self.creating = Some(NewEntry::new(parent, is_dir));
+    }
+
+    /// Commit the inline naming row, keeping it open with a message when the
+    /// name is rejected.
+    fn submit_creation(&mut self) {
+        let Some(entry) = self.creating.take() else {
+            return;
+        };
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let name = entry.name.trim().to_string();
+        let reject = |app: &mut Self, mut entry: NewEntry, message: String| {
+            entry.error = Some(message);
+            entry.focus = true;
+            app.creating = Some(entry);
+        };
+        if name.is_empty() {
+            reject(self, entry, "A name is required".into());
+            return;
+        }
+        if name.contains(['/', '\\']) {
+            reject(self, entry, "Use a name without slashes".into());
+            return;
+        }
+        if !entry.parent.starts_with(&root) {
+            reject(self, entry, "That folder is outside the workspace".into());
+            return;
+        }
+        match fs_ops::create_entry(&entry.parent, &name, entry.is_dir) {
+            Ok(path) => {
+                self.tree.open.insert(entry.parent.clone());
+                self.tree.invalidate();
+                self.tree.selected = Some(path.clone());
+                if entry.is_dir {
+                    self.tree.open.insert(path);
+                } else {
+                    self.open_file(path, None, None);
+                }
+                self.reindex_workspace();
+            }
+            Err(err) => reject(self, entry, err),
+        }
+    }
+
     fn tab_strip(&mut self, ui: &mut Ui) {
         crate::ui::hscroll(ui, "tabs")
             .auto_shrink([false, true])
@@ -1940,6 +2022,7 @@ _Exported from OxiCode_
                     ui.spacing_mut().item_spacing.x = 0.0;
                     let mut close: Option<usize> = None;
                     let mut close_others: Option<usize> = None;
+                    let mut pin: Option<usize> = None;
                     for (idx, file) in self.open.iter().enumerate() {
                         let active = self.active == Some(idx);
                         let name = file
@@ -2042,21 +2125,39 @@ _Exported from OxiCode_
                             icon_color,
                             1.1,
                         );
+                        if resp.double_clicked() {
+                            pin = Some(idx);
+                        }
                         let label = design::ellipsize(&name, width - 56.0, 6.8);
-                        ui.painter().text(
-                            rect.min + vec2(space::M + 19.0, space::TAB * 0.5),
-                            egui::Align2::LEFT_CENTER,
-                            label,
-                            if active {
-                                theme::ui_medium(12.5)
-                            } else {
-                                theme::ui_font(12.5)
+                        let font = if active {
+                            theme::ui_medium(12.5)
+                        } else {
+                            theme::ui_font(12.5)
+                        };
+                        let color = if active {
+                            theme::active().text
+                        } else {
+                            theme::active().text_dim
+                        };
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(
+                            &label,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: font,
+                                color,
+                                italics: file.preview,
+                                ..Default::default()
                             },
-                            if active {
-                                theme::active().text
-                            } else {
-                                theme::active().text_dim
-                            },
+                        );
+                        let galley = ui.painter().layout_job(job);
+                        ui.painter().galley(
+                            pos2(
+                                rect.left() + space::M + 19.0,
+                                rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            color,
                         );
                         let close_rect = egui::Rect::from_center_size(
                             pos2(rect.right() - 16.0, rect.center().y),
@@ -2110,8 +2211,17 @@ _Exported from OxiCode_
                             self.active = Some(idx);
                         }
                     }
+                    if let Some(idx) = pin {
+                        if let Some(file) = self.open.get_mut(idx) {
+                            file.preview = false;
+                        }
+                    }
                     if let Some(idx) = close {
                         self.request_close(idx);
+                    }
+                    // A pinned tab loses the italic preview styling at once.
+                    if pin.is_some() {
+                        ui.ctx().request_repaint();
                     }
                     if let Some(keep) = close_others {
                         let mut i = self.open.len();
@@ -2169,7 +2279,14 @@ _Exported from OxiCode_
                 show_indents: true,
                 wrap: self.settings.word_wrap,
             };
+            if let Some(image) = self.open[idx].image.as_mut() {
+                crate::ui::image_view::show(ui, image, theme::active());
+                return;
+            }
             let out = editor_view::show(ui, &mut self.open[idx], theme::active(), &style);
+            if self.open[idx].buffer.dirty {
+                self.open[idx].preview = false;
+            }
             if out.save {
                 self.save_tab(idx);
             }
@@ -2202,18 +2319,16 @@ _Exported from OxiCode_
         }
     }
 
-    fn handle_fs_action(&mut self, action: FsAction) {
+    fn handle_fs_action(&mut self, ctx: &egui::Context, action: FsAction) {
         match action {
-            FsAction::OpenFile(path) => self.open_file(path, None, None),
+            FsAction::OpenFile(path) => self.open_preview(path, None, None),
+            FsAction::OpenFilePermanent(path) => self.open_file(path, None, None),
             FsAction::NewEntry { parent, is_dir } => {
                 self.tree.open.insert(parent.clone());
+                self.tree.selected = Some(parent.clone());
+                self.sidebar_open = true;
                 self.sidebar_view = SidebarView::Files;
-                self.creating = Some(NewEntry {
-                    is_dir,
-                    name: String::new(),
-                    parent,
-                    focus: true,
-                });
+                self.creating = Some(NewEntry::new(parent, is_dir));
             }
             FsAction::Rename(path) => {
                 let name = path
@@ -2252,6 +2367,36 @@ _Exported from OxiCode_
                 self.index.clear();
                 self.reindex_workspace();
             }
+            FsAction::CollapseAll => self.tree.collapse_all(),
+            FsAction::CloseEditor(path) => self.close_path(&path),
+            FsAction::CloseOthers(path) => {
+                let keep = self
+                    .open
+                    .iter()
+                    .position(|f| f.buffer.path.as_deref() == Some(path.as_path()));
+                if let Some(keep) = keep {
+                    for idx in (0..self.open.len()).rev() {
+                        if idx != keep {
+                            self.close_tab(idx);
+                        }
+                    }
+                    self.active = Some(0);
+                }
+            }
+            FsAction::CopyPath(path) => {
+                ctx.copy_text(path.display().to_string());
+                self.toast("Path copied", false);
+            }
+        }
+    }
+
+    fn close_path(&mut self, path: &std::path::Path) {
+        if let Some(idx) = self
+            .open
+            .iter()
+            .position(|f| f.buffer.path.as_deref() == Some(path))
+        {
+            self.close_tab(idx);
         }
     }
 
@@ -2282,6 +2427,7 @@ _Exported from OxiCode_
                     }
                     shown_path = true;
 
+                    let image_dims = file.image.as_ref().map(|i| i.dimensions());
                     let sel = file.buffer.selection().map(|(s, e)| {
                         let mut count = 0usize;
                         for line in s.line..=e.line {
@@ -2302,9 +2448,13 @@ _Exported from OxiCode_
                         self.usage_badge(ui);
                         ui.add_space(space::M);
                         ui.label(
-                            RichText::new(file.buffer.position_label())
-                                .size(11.0)
-                                .color(theme::active().text_faint),
+                            RichText::new(
+                                image_dims
+                                    .clone()
+                                    .unwrap_or_else(|| file.buffer.position_label()),
+                            )
+                            .size(11.0)
+                            .color(theme::active().text_faint),
                         );
                         if let Some(n) = sel.filter(|n| *n > 0) {
                             ui.label(
@@ -2321,15 +2471,21 @@ _Exported from OxiCode_
                             )
                             .on_hover_text("Current Git branch");
                         }
+                        if image_dims.is_none() {
+                            ui.label(
+                                RichText::new("UTF-8")
+                                    .size(11.0)
+                                    .color(theme::active().text_faint),
+                            );
+                        }
                         ui.label(
-                            RichText::new("UTF-8")
-                                .size(11.0)
-                                .color(theme::active().text_faint),
-                        );
-                        ui.label(
-                            RichText::new(file.buffer.lang.label())
-                                .size(11.0)
-                                .color(theme::active().text_faint),
+                            RichText::new(if image_dims.is_some() {
+                                "Image"
+                            } else {
+                                file.buffer.lang.label()
+                            })
+                            .size(11.0)
+                            .color(theme::active().text_faint),
                         );
                     });
                 }
@@ -2987,12 +3143,7 @@ _Exported from OxiCode_
                 .unwrap_or(1);
             if line > 0 {
                 if let Some(idx) = self.active {
-                    let buffer = &mut self.open[idx].buffer;
-                    let line = line.min(buffer.line_count()).saturating_sub(1);
-                    let col = col.saturating_sub(1).min(buffer.len_of_line(line));
-                    buffer.set_cursor(crate::editor::Pos::new(line, col), false);
-                    let row = self.settings.mono_size * 1.45;
-                    self.open[idx].view.scroll_y = (line.saturating_sub(2)) as f32 * row;
+                    self.goto(idx, line, col);
                 }
             }
             close = true;
@@ -3995,39 +4146,6 @@ fn chrome_icon(ui: &mut Ui, rect: egui::Rect, icon: Icon, tip: &str) -> egui::Re
             .size(11.0)
             .color(theme::active().text_dim),
     )
-}
-
-fn segment(ui: &mut Ui, label: &str, active: bool, width: f32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
-    if active {
-        ui.painter().rect_filled(
-            rect,
-            egui::CornerRadius::same(6),
-            theme::active().surface_hi,
-        );
-    } else if resp.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            egui::CornerRadius::same(6),
-            Color32::from_white_alpha(5),
-        );
-    }
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        if active {
-            theme::ui_medium(11.5)
-        } else {
-            theme::ui_font(11.5)
-        },
-        if active {
-            theme::active().text
-        } else {
-            theme::active().text_faint
-        },
-    );
-    resp.clicked()
 }
 
 #[cfg(test)]

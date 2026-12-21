@@ -308,6 +308,8 @@ pub fn section(
         });
     });
     if !state.changes_open {
+        // Keep the block from crowding the composer when it is folded away.
+        ui.add_space(10.0);
         return;
     }
     ui.add_space(6.0);
