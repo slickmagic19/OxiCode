@@ -4,7 +4,7 @@
 
 use super::style::{action_row, bubble_fill, bubble_stroke, ext_badge, hover_fill, MSG_GAP};
 use super::{AgentAction, AgentData, AgentUi, Attachment};
-use crate::agent::types::{Message, Part};
+use crate::agent::types::{Message, Part, RunStatus};
 use crate::icons::{self, Icon};
 use crate::theme::Theme;
 use egui::{Color32, CornerRadius, Margin, Sense, Stroke, Ui};
@@ -252,6 +252,10 @@ pub fn body(
     width: f32,
     actions: &mut Vec<AgentAction>,
 ) {
+    if data.messages.is_empty() && data.ready() {
+        empty_state(ui, state, theme, width);
+        return;
+    }
     let plans = plan_runs(&data.messages);
     let total = data.messages.len();
     let last_user = data
@@ -282,6 +286,179 @@ pub fn body(
             break;
         }
     }
+    if data.run != RunStatus::Idle {
+        working_row(ui, data, theme, width);
+    }
+}
+
+/// What the agent is doing right now, in the fewest words that fit.
+fn activity(data: &AgentData) -> String {
+    if let Some(msg) = data.messages.last() {
+        for part in msg.parts.iter().rev() {
+            if status_running(part) {
+                let tool = tool_name(part);
+                let label = tool_label(&tool);
+                let detail = step_detail(part);
+                let base = if !label.is_empty() {
+                    label
+                } else {
+                    crate::ui::agent_panel::upper_first(&tool)
+                };
+                return if detail.is_empty() {
+                    base
+                } else {
+                    format!("{base} · {detail}")
+                };
+            }
+        }
+    }
+    match data.run {
+        RunStatus::Retry => "Retrying the last request".to_string(),
+        _ => "Thinking".to_string(),
+    }
+}
+
+/// The live line under the transcript: a turning arc, the current step, and an
+/// ellipsis that keeps ticking, so a long tool call never looks stuck.
+fn working_row(ui: &mut Ui, data: &AgentData, theme: &Theme, width: f32) {
+    let label = activity(data);
+    ui.add_space(12.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 22.0), Sense::hover());
+    let now = ui.input(|i| i.time) as f32;
+    let center = egui::pos2(rect.left() + 7.0, rect.center().y);
+
+    // Arc spinner: a quarter turn of accent sweeping the ring.
+    let radius = 5.5;
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(1.0, theme.border_strong));
+    let steps = 10;
+    let phase = (now * 2.4) % std::f32::consts::TAU;
+    let mut last: Option<egui::Pos2> = None;
+    for i in 0..=steps {
+        let angle = phase + (i as f32 / steps as f32) * std::f32::consts::FRAC_PI_2;
+        let point = center + egui::vec2(angle.cos(), angle.sin()) * radius;
+        if let Some(prev) = last {
+            ui.painter()
+                .line_segment([prev, point], Stroke::new(1.6, theme.accent));
+        }
+        last = Some(point);
+    }
+
+    let dots = ((now * 2.2) as usize % 4) + 1;
+    let text = format!("{label}{}", ".".repeat(dots.min(3)));
+    let pulse = 0.78 + 0.22 * ((now * 2.0).sin() * 0.5 + 0.5);
+    ui.painter().text(
+        egui::pos2(center.x + 14.0, center.y),
+        egui::Align2::LEFT_CENTER,
+        crate::design::ellipsize(&text, width - 26.0, 5.9),
+        crate::theme::ui_font(11.5),
+        theme.text_dim.gamma_multiply(pulse),
+    );
+    ui.ctx().request_repaint();
+}
+
+/// A new conversation: the mark, one line of orientation, and a few things to
+/// ask, each of which fills the composer rather than sending blind.
+fn empty_state(ui: &mut Ui, state: &mut AgentUi, theme: &Theme, width: f32) {
+    let top = 28.0;
+    ui.add_space(top);
+    ui.vertical_centered(|ui| {
+        let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(46.0), Sense::hover());
+        let tile = egui::Rect::from_center_size(mark.center(), egui::Vec2::splat(38.0));
+        ui.painter()
+            .rect_filled(tile, CornerRadius::same(11), theme.surface_hi);
+        ui.painter().rect_stroke(
+            tile,
+            CornerRadius::same(11),
+            Stroke::new(1.0, theme.border_strong),
+            egui::StrokeKind::Inside,
+        );
+        let ring = egui::Rect::from_center_size(mark.center(), egui::Vec2::splat(20.0));
+        ui.painter().circle_stroke(
+            ring.center(),
+            ring.width() * 0.5,
+            Stroke::new(1.2, theme.accent),
+        );
+        ui.painter().circle_filled(
+            ring.center() + egui::vec2(ring.width() * 0.5, 0.0),
+            2.6,
+            theme.accent,
+        );
+        ui.painter()
+            .circle_filled(ring.center(), 2.4, theme.accent.gamma_multiply(0.6));
+
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new("Ask Kilo about this workspace")
+                .font(crate::theme::ui_medium(13.0))
+                .color(theme.text),
+        );
+        ui.add_space(3.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new("It reads files, runs commands and edits code locally.")
+                    .size(11.0)
+                    .color(theme.text_faint),
+            )
+            .wrap_mode(egui::TextWrapMode::Wrap),
+        );
+    });
+
+    ui.add_space(18.0);
+    let inner = (width - 12.0).max(120.0);
+    let suggestions = [
+        "Explain this codebase",
+        "Find and fix a bug",
+        "Write tests for the open file",
+        "Add a feature",
+    ];
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.vertical(|ui| {
+            ui.set_width(inner);
+            for text in suggestions {
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(inner, 30.0), Sense::click());
+                let hot = resp.hovered();
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(crate::theme::space::RADIUS_S),
+                    if hot { theme.surface_hi } else { theme.surface },
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(crate::theme::space::RADIUS_S),
+                    Stroke::new(
+                        1.0,
+                        if hot {
+                            theme.border_strong
+                        } else {
+                            theme.border
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    egui::pos2(rect.left() + 11.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    text,
+                    crate::theme::ui_font(11.5),
+                    if hot { theme.text } else { theme.text_dim },
+                );
+                ui.painter().text(
+                    egui::pos2(rect.right() - 10.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    "↵",
+                    crate::theme::ui_font(11.0),
+                    theme.text_disabled,
+                );
+                if resp.clicked() {
+                    state.composer = text.to_string();
+                    state.focus_composer = true;
+                }
+                ui.add_space(6.0);
+            }
+        });
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -297,36 +474,41 @@ fn user_turn(
 ) -> egui::Rect {
     let (text, attached) = split_attachments(msg, state);
     let key = message_key(msg, idx);
+    // A prompt card breathes on all four sides: the text never touches the
+    // stroke, and the top and bottom margins match so one line sits optically
+    // centred instead of riding high in the box.
+    const PAD_X: i8 = 14;
+    const PAD_Y: i8 = 12;
+    let text_w = width - (PAD_X as f32) * 2.0;
     let card = egui::Frame::new()
         .fill(bubble_fill(theme))
         .stroke(Stroke::new(1.0, bubble_stroke(theme)))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin {
-            left: 12,
-            right: 12,
-            top: 10,
-            bottom: 10,
+            left: PAD_X,
+            right: PAD_X,
+            top: PAD_Y,
+            bottom: PAD_Y,
         })
         .show(ui, |ui| {
-            // The frame's own 12 px side margins count toward the column, so
-            // the card ends on the same 14 px grid as everything else.
-            ui.set_width((width - 24.0).max(40.0));
+            ui.set_width(text_w.max(40.0));
             if !attached.is_empty() {
                 for a in &attached {
-                    attachment_view(ui, a, state, theme, width - 24.0);
+                    attachment_view(ui, a, state, theme, text_w);
                     ui.add_space(6.0);
                 }
             }
             if !text.trim().is_empty() {
-                crate::ui::markdown::render(ui, &text, theme, 13.0, width - 24.0);
+                crate::ui::markdown::render(ui, &text, theme, 13.0, text_w);
             }
         })
         .response
         .rect;
     flash_card(ui, card, idx, state, theme);
 
-    // Under-turn strip: copy, then retry for the newest prompt.
-    ui.add_space(2.0);
+    // Under-turn strip: copy, then retry for the newest prompt. It hangs a
+    // comfortable distance under the card so the icons read as secondary.
+    ui.add_space(6.0);
     let mut icons: Vec<(Icon, &str)> = vec![(Icon::Copy, "Copy prompt")];
     if is_last_user {
         icons.push((Icon::Undo, "Retry this prompt"));
@@ -453,6 +635,7 @@ fn assistant_turn(
     if !last_of_run {
         return;
     }
+    ui.add_space(4.0);
     let mut icons: Vec<(Icon, &str)> = vec![(Icon::Copy, "Copy response")];
     let feedback = state.feedback.get(&idx).copied().unwrap_or(0);
     icons.push((Icon::ThumbUp, "Good response"));
@@ -642,8 +825,7 @@ fn fold_header(
     ui: &mut Ui,
     open: bool,
     label: &str,
-    icon: Icon,
-    icon_color: Color32,
+    label_color: Color32,
     theme: &Theme,
     width: f32,
 ) -> egui::Response {
@@ -667,22 +849,15 @@ fn fold_header(
         theme.text_faint,
         1.0,
     );
-    icons::paint(
-        ui.painter(),
-        egui::Rect::from_min_size(
-            rect.left_top() + egui::vec2(20.0, 6.5),
-            egui::Vec2::splat(13.0),
-        ),
-        icon,
-        icon_color,
-        1.1,
-    );
+    // A step row carries no icon of its own: the chevron and the words are
+    // enough, and a column of glyphs only made the list read as decoration.
+    let text_left = rect.left() + 18.0;
     ui.painter().text(
-        egui::pos2(rect.left() + 40.0, rect.center().y),
+        egui::pos2(text_left, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        crate::design::ellipsize(label, width - 52.0, 6.4),
+        crate::design::ellipsize(label, rect.right() - text_left - 12.0, 6.4),
         crate::theme::ui_font(12.5),
-        theme.text_dim,
+        label_color,
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -784,17 +959,7 @@ fn reasoning_row(
 ) {
     let key = format!("reason:{idx}:{}", part.text().len());
     let open = state.open_folds.contains(&key);
-    if fold_header(
-        ui,
-        open,
-        "Reasoning",
-        Icon::Sparkle,
-        theme.text_faint,
-        theme,
-        width,
-    )
-    .clicked()
-    {
+    if fold_header(ui, open, "Reasoning", theme.text_dim, theme, width).clicked() {
         if open {
             state.open_folds.remove(&key);
             if state.reason_edit.as_deref() == Some(key.as_str()) {
@@ -920,14 +1085,16 @@ fn step_row(ui: &mut Ui, part: &Part, idx: usize, state: &mut AgentUi, theme: &T
     };
     let key = format!("step:{idx}:{}", part.call_id.clone().unwrap_or_default());
     let open = state.open_folds.contains(&key);
-    let (icon, color) = if status_failed(part) {
-        (Icon::Warning, theme.red)
+    // Failure is the one state worth colouring for; everything else stays in
+    // the same dim grey so the list reads as one column.
+    let color = if status_failed(part) {
+        theme.red
     } else if status_running(part) {
-        (Icon::Refresh, theme.yellow)
+        theme.text
     } else {
-        (bucket_icon(bucket(part)), theme.text_faint)
+        theme.text_dim
     };
-    if fold_header(ui, open, &text, icon, color, theme, width).clicked() {
+    if fold_header(ui, open, &text, color, theme, width).clicked() {
         if open {
             state.open_folds.remove(&key);
         } else {
@@ -1222,4 +1389,21 @@ fn files_card(ui: &mut Ui, parts: &[&Part], state: &mut AgentUi, theme: &Theme, 
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::types::RunStatus;
+
+    #[test]
+    fn activity_names_the_run_state() {
+        let mut data = AgentData {
+            run: RunStatus::Retry,
+            ..Default::default()
+        };
+        assert_eq!(activity(&data), "Retrying the last request");
+        data.run = RunStatus::Busy;
+        assert_eq!(activity(&data), "Thinking");
+    }
 }

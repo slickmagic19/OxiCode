@@ -33,6 +33,333 @@ pub fn place_tab(open: &mut Vec<OpenFile>, active: &mut Option<usize>, tab: Open
     *active = Some(open.len() - 1);
 }
 
+/// Collapsed regions, keyed by the line that opens them.
+///
+/// Ranges come from indentation, which every language understands, and are
+/// recomputed whenever the buffer changes; the row map turns a line into its
+/// painted row so hidden lines cost no vertical space.
+#[derive(Default, Clone)]
+pub struct FoldState {
+    rev: u64,
+    ranges: Vec<(usize, usize)>,
+    folded: std::collections::HashSet<usize>,
+    /// Painted row for each line; hidden lines share the row above them.
+    rows: Vec<usize>,
+    /// Line that opens each painted row.
+    row_lines: Vec<usize>,
+    hidden_flags: Vec<bool>,
+    /// Bumped on every change, so cached layouts can notice folds moving.
+    pub stamp: u64,
+    /// Set when someone folds or unfolds, so the app can save the layout.
+    dirty: bool,
+}
+
+fn indent_of(line: &str) -> usize {
+    line.chars().take_while(|c| *c == ' ' || *c == '\t').count()
+}
+
+/// Rainbow colours for nested brackets, cycled the way VS Code's setting does.
+fn bracket_color(depth: u16) -> Color32 {
+    const HUES: [Color32; 3] = [
+        Color32::from_rgb(0xff, 0xd7, 0x00),
+        Color32::from_rgb(0xda, 0x70, 0xd6),
+        Color32::from_rgb(0x51, 0xb6, 0xff),
+    ];
+    HUES[depth as usize % HUES.len()]
+}
+
+/// Bracket positions on one line with the depth each sits at, plus the depth
+/// the line leaves behind. Strings and `//` comments are skipped so a bracket
+/// inside a literal does not colour its neighbours.
+fn scan_brackets(chars: &[char], from: u16) -> (Vec<(usize, u16)>, u16) {
+    let mut marks = Vec::new();
+    let mut depth = from;
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' => quote = Some('"'),
+            '\'' => {
+                // Only a char literal when it closes right away, so lifetimes
+                // like `'a` are left alone.
+                let closes = (i + 2 < chars.len() && chars[i + 2] == '\'')
+                    || (i + 3 < chars.len() && chars[i + 3] == '\'');
+                if closes {
+                    i += 4;
+                    continue;
+                }
+            }
+            '/' if chars.get(i + 1) == Some(&'/') => break,
+            '(' | '[' | '{' => {
+                marks.push((i, depth.min(2)));
+                depth = depth.saturating_add(1).min(300);
+            }
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                marks.push((i, depth.min(2)));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (marks, depth)
+}
+
+/// Nesting depth at the first character of every line.
+fn line_depths(buffer: &Buffer) -> Vec<u16> {
+    let mut out = Vec::with_capacity(buffer.line_count());
+    let mut depth = 0u16;
+    for line in 0..buffer.line_count() {
+        out.push(depth);
+        let text = buffer.line(line);
+        let trimmed = text.trim_start();
+        let hash_comment = trimmed.starts_with('#') && !trimmed.starts_with("#[");
+        if hash_comment {
+            continue;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        depth = scan_brackets(&chars, depth).1;
+    }
+    out
+}
+
+impl FoldState {
+    pub fn ensure(&mut self, buffer: &Buffer) {
+        if self.rev == buffer.rev {
+            return;
+        }
+        self.rev = buffer.rev;
+        self.ranges = fold_ranges(buffer);
+        let ranges = self.ranges.clone();
+        self.folded
+            .retain(|start| ranges.iter().any(|(s, _)| s == start));
+        self.rebuild_rows(buffer.line_count());
+    }
+
+    fn rebuild_rows(&mut self, line_count: usize) {
+        self.stamp = self.stamp.wrapping_add(1);
+        self.rows.clear();
+        self.row_lines.clear();
+        self.hidden_flags.clear();
+        self.rows.reserve(line_count);
+        self.hidden_flags.reserve(line_count);
+        let mut row = 0usize;
+        let mut hidden_until = 0usize;
+        for line in 0..line_count {
+            let hidden = line > 0 && line <= hidden_until;
+            self.hidden_flags.push(hidden);
+            if hidden {
+                self.rows.push(row.saturating_sub(1));
+                continue;
+            }
+            if self.folded.contains(&line) {
+                if let Some((_, end)) = self.ranges.iter().find(|(s, _)| *s == line) {
+                    hidden_until = *end;
+                }
+            }
+            self.rows.push(row);
+            self.row_lines.push(line);
+            row += 1;
+        }
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.row_lines.len().max(1)
+    }
+
+    pub fn row_of(&self, line: usize) -> usize {
+        self.rows.get(line).copied().unwrap_or(0)
+    }
+
+    pub fn line_at_row(&self, row: usize) -> usize {
+        self.row_lines
+            .get(row)
+            .copied()
+            .unwrap_or_else(|| self.row_lines.last().copied().unwrap_or(0))
+    }
+
+    pub fn hidden(&self, line: usize) -> bool {
+        self.hidden_flags.get(line).copied().unwrap_or(false)
+    }
+
+    /// Range opened on this line, if the line can be folded.
+    pub fn fold_at(&self, line: usize) -> Option<(usize, usize)> {
+        self.ranges.iter().copied().find(|(s, _)| *s == line)
+    }
+
+    pub fn is_folded(&self, line: usize) -> bool {
+        self.folded.contains(&line)
+    }
+
+    pub fn folded_lines(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self.folded.iter().copied().collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Apply folded openers saved from an earlier session.
+    pub fn restore(&mut self, lines: &[usize]) {
+        let ranges = &self.ranges;
+        self.folded = lines
+            .iter()
+            .copied()
+            .filter(|line| ranges.iter().any(|(s, _)| s == line))
+            .collect();
+        let count = self.rows.len();
+        self.rebuild_rows(count);
+    }
+
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// Openers of the blocks enclosing `line`, outermost first.
+    pub fn ancestors(&self, line: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .ranges
+            .iter()
+            .filter(|(s, e)| *s < line && line <= *e)
+            .map(|(s, _)| *s)
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    pub fn toggle(&mut self, line: usize) {
+        if self.folded.contains(&line) {
+            self.folded.remove(&line);
+        } else if self.fold_at(line).is_some() {
+            self.folded.insert(line);
+        }
+        let count = self.rows.len();
+        self.rebuild_rows(count);
+        self.dirty = true;
+    }
+
+    /// Fold the block the caret sits in, or the one starting on this line.
+    pub fn fold_here(&mut self, line: usize) {
+        let target = self
+            .ranges
+            .iter()
+            .copied()
+            .filter(|(s, e)| *s <= line && line <= *e && *e > *s)
+            .max_by_key(|(s, _)| *s)
+            .map(|(s, _)| s)
+            .or_else(|| self.fold_at(line).map(|(s, _)| s));
+        if let Some(start) = target {
+            self.folded.insert(start);
+            let count = self.rows.len();
+            self.rebuild_rows(count);
+            self.dirty = true;
+        }
+    }
+
+    /// Unfold the innermost block hiding this line, if any.
+    pub fn unfold_here(&mut self, line: usize) {
+        let hit = self
+            .folded
+            .iter()
+            .copied()
+            .filter(|start| {
+                self.ranges
+                    .iter()
+                    .any(|(s, e)| s == start && *s <= line && line <= *e)
+            })
+            .max();
+        if let Some(start) = hit {
+            self.folded.remove(&start);
+            let count = self.rows.len();
+            self.rebuild_rows(count);
+            self.dirty = true;
+        }
+    }
+
+    /// Collapse every block shallower than `depth`, the VS Code fold levels.
+    pub fn fold_level(&mut self, depth: usize) {
+        let openers: Vec<(usize, usize)> = self
+            .ranges
+            .iter()
+            .copied()
+            .map(|(start, _)| (start, self.ancestors(start).len()))
+            .collect();
+        self.folded = openers
+            .into_iter()
+            .filter(|(_, nesting)| *nesting < depth)
+            .map(|(start, _)| start)
+            .collect();
+        let count = self.rows.len();
+        self.rebuild_rows(count);
+        self.dirty = true;
+    }
+
+    pub fn fold_all(&mut self) {
+        self.folded = self.ranges.iter().map(|(s, _)| *s).collect();
+        let count = self.rows.len();
+        self.rebuild_rows(count);
+        self.dirty = true;
+    }
+
+    pub fn unfold_all(&mut self) {
+        self.folded.clear();
+        let count = self.rows.len();
+        self.rebuild_rows(count);
+        self.dirty = true;
+    }
+}
+
+/// Indentation-based fold ranges: a line opens a fold when the next non-blank
+/// line is indented further, and the fold runs to the last line of that block.
+fn fold_ranges(buffer: &Buffer) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let n = buffer.line_count();
+    if n < 2 {
+        return out;
+    }
+    let mut indent = Vec::with_capacity(n);
+    for i in 0..n {
+        indent.push(indent_of(buffer.line(i)));
+    }
+    for start in 0..n - 1 {
+        if buffer.line(start).trim().is_empty() {
+            continue;
+        }
+        let mut next = start + 1;
+        while next < n && buffer.line(next).trim().is_empty() {
+            next += 1;
+        }
+        if next >= n || indent[next] <= indent[start] {
+            continue;
+        }
+        let mut end = next;
+        let mut probe = next;
+        while probe < n {
+            if !buffer.line(probe).trim().is_empty() && indent[probe] <= indent[start] {
+                break;
+            }
+            if !buffer.line(probe).trim().is_empty() {
+                end = probe;
+            }
+            probe += 1;
+        }
+        if end > start {
+            out.push((start, end));
+        }
+    }
+    out
+}
+
 pub struct ViewState {
     pub scroll_y: f32,
     pub scroll_x: f32,
@@ -50,13 +377,18 @@ pub struct ViewState {
     find_case_cache: bool,
     last_click: Option<(f64, Pos)>,
     last_input: f64,
-    seen_cursor: Option<Pos>,
+    pub seen_cursor: Option<Pos>,
     pub find_focus: bool,
     pub replace_open: bool,
     pub replace_text: String,
     pub replace_focus: bool,
     max_col_cache: (u64, usize),
     pub wrap_layout: Option<WrapLayout>,
+    /// Collapsed regions for this file.
+    pub folds: FoldState,
+    /// Bracket nesting depth at the start of each line, cached per revision.
+    depth_rev: u64,
+    line_depth: Vec<u16>,
 }
 
 impl Default for ViewState {
@@ -83,7 +415,30 @@ impl Default for ViewState {
             replace_focus: false,
             max_col_cache: (u64::MAX, 0),
             wrap_layout: None,
+            folds: FoldState::default(),
+            depth_rev: u64::MAX,
+            line_depth: Vec::new(),
         }
+    }
+}
+
+impl ViewState {
+    /// Refresh the cached bracket depths when the buffer changed.
+    fn ensure_depths(&mut self, buffer: &Buffer) {
+        if self.depth_rev == buffer.rev && self.line_depth.len() == buffer.line_count() {
+            return;
+        }
+        self.depth_rev = buffer.rev;
+        self.line_depth = line_depths(buffer);
+    }
+
+    /// Indent width to draw guides at: the person's setting, else the file's.
+    fn indent_step(&self, style: &EditorStyle, buffer: &Buffer) -> usize {
+        style.indent.unwrap_or(buffer.tab_width).clamp(1, 12)
+    }
+
+    fn depth_at(&self, line: usize) -> u16 {
+        self.line_depth.get(line).copied().unwrap_or(0)
     }
 }
 
@@ -112,12 +467,21 @@ impl OpenFile {
         }
     }
 
+    /// Files past this size paint as plain text: highlighting them costs more
+    /// than the colours are worth while someone scrolls a log.
+    const MAX_HIGHLIGHT_BYTES: usize = 1_500_000;
+
     pub fn ensure_spans(&mut self) {
         if self.spans_rev == self.buffer.rev && self.spans.len() == self.buffer.lines.len() {
             return;
         }
-        let highlighter = Highlighter::new(self.buffer.lang);
-        self.spans = highlighter.highlight(&self.buffer.lines);
+        let bytes: usize = self.buffer.lines.iter().map(|l| l.len() + 1).sum();
+        if bytes > Self::MAX_HIGHLIGHT_BYTES {
+            self.spans = vec![Vec::new(); self.buffer.lines.len()];
+        } else {
+            let highlighter = Highlighter::new(self.buffer.lang);
+            self.spans = highlighter.highlight(&self.buffer.lines);
+        }
         self.spans_rev = self.buffer.rev;
     }
 }
@@ -128,11 +492,18 @@ pub struct EditorStyle {
     pub show_indents: bool,
     /// Soft wrap long lines to the viewport (`Alt+Z`).
     pub wrap: bool,
+    /// Colour brackets by nesting depth.
+    pub rainbow: bool,
+    /// Pinned header rows; zero turns sticky scroll off.
+    pub sticky: usize,
+    /// Indent width the person picked; `None` detects it from the file.
+    pub indent: Option<usize>,
 }
 
 /// Soft-wrap geometry for the whole buffer: where each line starts and how
 /// tall it is once wrapped, cached against the buffer revision and width.
 pub struct WrapLayout {
+    folds: u64,
     rev: u64,
     width: f32,
     size: f32,
@@ -171,11 +542,17 @@ fn build_wrap(
     width: f32,
     size: f32,
     row_h: f32,
+    folds: &FoldState,
 ) -> WrapLayout {
     let mut tops = Vec::with_capacity(buffer.line_count());
     let mut heights = Vec::with_capacity(buffer.line_count());
     let mut y = 0.0f32;
     for line in 0..buffer.line_count() {
+        if folds.hidden(line) {
+            tops.push(y);
+            heights.push(0.0);
+            continue;
+        }
         let chars = buffer.line_chars(line);
         let text = expand_tabs(&chars, 4);
         let mut job = egui::text::LayoutJob::default();
@@ -198,6 +575,7 @@ fn build_wrap(
     }
     WrapLayout {
         rev: buffer.rev,
+        folds: folds.stamp,
         width,
         size,
         tops,
@@ -313,10 +691,13 @@ pub enum EditorCommand {
     Revert,
     CopyPath,
     ToggleTerminal,
+    /// Ctrl+click on a name: jump to where it is defined.
+    GotoDefinition,
 }
 
 pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle) -> EditorOutput {
     file.ensure_spans();
+    file.view.folds.ensure(&file.buffer);
     let mut out = EditorOutput {
         save: false,
         zoom: 0.0,
@@ -352,6 +733,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         let stale = match &wrap {
             Some(w) => {
                 w.rev != file.buffer.rev
+                    || w.folds != file.view.folds.stamp
                     || (w.width - wrap_w).abs() > 0.5
                     || w.size != style.font_size
             }
@@ -365,6 +747,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 wrap_w,
                 style.font_size,
                 row_h,
+                &file.view.folds,
             ));
         }
     } else {
@@ -379,9 +762,14 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
 
     let line_h = row_h;
     let line_count = file.buffer.line_count();
+    let rows = if wrap.is_some() {
+        line_count
+    } else {
+        file.view.folds.total_rows()
+    };
     let content_h = match &wrap {
         Some(w) => w.total + PAD_TOP * 2.0 + 24.0,
-        None => line_count as f32 * line_h + PAD_TOP * 2.0 + 24.0,
+        None => rows as f32 * line_h + PAD_TOP * 2.0 + 24.0,
     };
     let max_scroll_y = (content_h - view_h).max(0.0);
     if file.view.max_col_cache.0 != file.buffer.rev {
@@ -454,7 +842,70 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             }
         } else if resp.clicked() {
             if let Some(p) = pointer {
-                if p.x > rect.right() - 16.0 && content_h > view_h {
+                // The gutter's chevron column folds and unfolds instead of
+                // moving the caret.
+                let on_fold = p.x >= rect.left()
+                    && p.x < rect.left() + 18.0
+                    && p.y >= text_rect.top()
+                    && p.y < text_rect.bottom();
+                let mut folded = false;
+                let goto_def = ui.input(|i| i.modifiers.command);
+                let add_caret = ui.input(|i| i.modifiers.alt);
+                if goto_def && p.x > text_rect.left() {
+                    let pos = hit_test(
+                        ui,
+                        p,
+                        text_rect,
+                        view,
+                        buffer,
+                        spans,
+                        theme,
+                        &font,
+                        row_h,
+                        char_w,
+                        wrap.as_ref(),
+                        wrap_w,
+                    );
+                    buffer.set_cursor(pos, false);
+                    buffer.select_word();
+                    view.last_input = now;
+                    out.command = Some(EditorCommand::GotoDefinition);
+                } else if add_caret && p.x > text_rect.left() {
+                    let pos = hit_test(
+                        ui,
+                        p,
+                        text_rect,
+                        view,
+                        buffer,
+                        spans,
+                        theme,
+                        &font,
+                        row_h,
+                        char_w,
+                        wrap.as_ref(),
+                        wrap_w,
+                    );
+                    buffer.add_caret(pos, false);
+                    view.last_input = now;
+                } else if on_fold {
+                    let line = match wrap.as_ref() {
+                        Some(w) => w.line_at(p.y - text_rect.top() + view.scroll_y),
+                        None => {
+                            let row = ((p.y - text_rect.top() + view.scroll_y) / line_h)
+                                .floor()
+                                .max(0.0) as usize;
+                            view.folds.line_at_row(row)
+                        }
+                    };
+                    if view.folds.fold_at(line).is_some() {
+                        view.folds.toggle(line);
+                        view.last_input = now;
+                        folded = true;
+                    }
+                }
+                if folded {
+                    // The chevron handled this click.
+                } else if p.x > rect.right() - 16.0 && content_h > view_h {
                     let frac = ((p.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
                     view.scroll_y = frac * max_scroll_y;
                 } else if p.y > rect.bottom() - 16.0 && max_scroll_x > 0.0 {
@@ -658,8 +1109,27 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             }
         });
 
+        view.folds.ensure(buffer);
+
         if focused {
             handle_keys(ui, buffer, view, &mut out, view_h, row_h);
+        }
+
+        // A folded block that holds the caret or a find match opens itself, the
+        // way VS Code reveals what you are working on.
+        if wrap.is_none() {
+            let caret_line = buffer.cursor.line;
+            if view.folds.hidden(caret_line) {
+                view.folds.unfold_here(caret_line);
+            }
+            if view.find_open {
+                let found = view.find_matches.get(view.find_index).map(|(s, _)| s.line);
+                if let Some(line) = found {
+                    if view.folds.hidden(line) {
+                        view.folds.unfold_here(line);
+                    }
+                }
+            }
         }
 
         // Keep the caret in view only when it actually moved, so scrolling away
@@ -669,7 +1139,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         if (focused || view.reveal) && caret_moved && !on_scrollbar && !user_scrolled {
             let cursor_y = match &wrap {
                 Some(w) => w.tops[buffer.cursor.line.min(w.tops.len().saturating_sub(1))],
-                None => buffer.cursor.line as f32 * line_h,
+                None => view.folds.row_of(buffer.cursor.line) as f32 * line_h,
             };
             let cursor_span = match &wrap {
                 Some(w) => w.heights[buffer.cursor.line.min(w.heights.len().saturating_sub(1))],
@@ -705,6 +1175,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         view.scroll_x = view.scroll_x.max(0.0);
 
         find_matches(buffer, view);
+        view.ensure_depths(buffer);
 
         paint_editor(
             ui,
@@ -836,13 +1307,16 @@ fn paint_editor(
     let line_h = row_h;
     let text_painter = painter.with_clip_rect(text_rect);
 
+    let folds = &view.folds;
+    let total_rows = folds.total_rows();
     let first = ((view.scroll_y - PAD_TOP) / line_h).floor().max(0.0) as usize;
-    let last = (((view.scroll_y + text_rect.height()) / line_h).ceil() as usize + 1)
-        .min(buffer.line_count());
+    let last =
+        (((view.scroll_y + text_rect.height()) / line_h).ceil() as usize + 1).min(total_rows);
+    let row_y = |row: usize| text_rect.top() + row as f32 * line_h - view.scroll_y;
 
     // Active line tint.
     if focused {
-        let cy = text_rect.top() + buffer.cursor.line as f32 * line_h - view.scroll_y;
+        let cy = row_y(folds.row_of(buffer.cursor.line));
         if cy + line_h > text_rect.top() && cy < text_rect.bottom() {
             painter.rect_filled(
                 Rect::from_min_max(pos2(text_rect.left(), cy), pos2(rect.right(), cy + line_h)),
@@ -858,7 +1332,7 @@ fn paint_editor(
             let chars = buffer.line_chars(p.line);
             let map = char_map(&chars, 4);
             let x = text_rect.left() + map[p.col.min(chars.len())] as f32 * char_w - view.scroll_x;
-            let cy = text_rect.top() + p.line as f32 * line_h - view.scroll_y;
+            let cy = row_y(folds.row_of(p.line));
             if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
                 continue;
             }
@@ -876,7 +1350,7 @@ fn paint_editor(
     let selection = buffer.selection();
     if let Some((start, end)) = selection {
         for line in start.line..=end.line.min(buffer.line_count().saturating_sub(1)) {
-            if line < first.saturating_sub(1) || line > last + 1 {
+            if folds.hidden(line) {
                 continue;
             }
             let chars = buffer.line_chars(line);
@@ -894,7 +1368,7 @@ fn paint_editor(
                 x1 += char_w;
             }
             let x1 = x1.max(x0 + 2.0);
-            let cy = text_rect.top() + line as f32 * line_h - view.scroll_y;
+            let cy = row_y(folds.row_of(line));
             painter.rect_filled(
                 Rect::from_min_max(pos2(x0, cy), pos2(x1, cy + line_h)),
                 2.0,
@@ -906,7 +1380,7 @@ fn paint_editor(
     // Search highlights.
     if view.find_open && !view.find_query.is_empty() {
         for (idx, (start, end)) in view.find_matches.iter().enumerate() {
-            if start.line < first || start.line > last {
+            if folds.hidden(start.line) {
                 continue;
             }
             let chars = buffer.line_chars(start.line);
@@ -915,7 +1389,7 @@ fn paint_editor(
                 text_rect.left() + map[start.col.min(chars.len())] as f32 * char_w - view.scroll_x;
             let x1 =
                 text_rect.left() + map[end.col.min(chars.len())] as f32 * char_w - view.scroll_x;
-            let cy = text_rect.top() + start.line as f32 * line_h - view.scroll_y;
+            let cy = row_y(folds.row_of(start.line));
             let is_current = idx == view.find_index;
             painter.rect_filled(
                 Rect::from_min_max(pos2(x0, cy), pos2(x1.max(x0 + char_w), cy + line_h)),
@@ -929,105 +1403,129 @@ fn paint_editor(
         }
     }
 
-    // Indent guides.
+    // Extra carets and their selections.
+    for (start, end) in buffer.extras.iter().copied() {
+        if start != end {
+            for line in start.line..=end.line.min(buffer.line_count().saturating_sub(1)) {
+                if folds.hidden(line) {
+                    continue;
+                }
+                let chars = buffer.line_chars(line);
+                let map = char_map(&chars, 4);
+                let from = if line == start.line { start.col } else { 0 };
+                let to = if line == end.line {
+                    end.col
+                } else {
+                    chars.len()
+                };
+                let x0 =
+                    text_rect.left() + map[from.min(chars.len())] as f32 * char_w - view.scroll_x;
+                let mut x1 =
+                    text_rect.left() + map[to.min(chars.len())] as f32 * char_w - view.scroll_x;
+                if line == end.line && to < chars.len() {
+                    x1 += char_w;
+                }
+                let cy = row_y(folds.row_of(line));
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(x0, cy), pos2(x1.max(x0 + 2.0), cy + line_h)),
+                    2.0,
+                    theme.selection,
+                );
+            }
+        }
+        if focused && ((now - view.last_input) % 1.15) < 0.68 {
+            let chars = buffer.line_chars(end.line);
+            let map = char_map(&chars, 4);
+            let x =
+                text_rect.left() + map[end.col.min(chars.len())] as f32 * char_w - view.scroll_x;
+            let cy = row_y(folds.row_of(end.line));
+            text_painter.rect_filled(
+                Rect::from_min_size(
+                    pos2(x, cy + 1.0),
+                    vec2((char_w * 0.14).max(1.6), line_h - 2.0),
+                ),
+                1.0,
+                theme.accent,
+            );
+        }
+    }
+
+    // Indent guides, on the painted row of each line so folds keep them aligned.
     if style.show_indents {
         let guide = theme.border_soft;
-        #[allow(clippy::needless_range_loop)]
-        for line in first..last {
+        let step = view.indent_step(style, buffer);
+        for row in first..last {
+            let line = folds.line_at_row(row);
             let chars = buffer.line_chars(line);
             let lead = chars
                 .iter()
                 .take_while(|c| **c == ' ' || **c == '\t')
                 .count();
             let map = char_map(&chars, 4);
-            let width = map[lead];
-            let cy = text_rect.top() + line as f32 * line_h - view.scroll_y;
-            let mut col = 4;
-            while col < width {
-                let x = text_rect.left() + col as f32 * char_w - view.scroll_x;
+            let width = map.get(lead).copied().unwrap_or(0);
+            let cy = row_y(row);
+            let mut col = 0;
+            while col + step <= width {
+                let x = text_rect.left() + col as f32 * char_w - view.scroll_x + 0.5;
                 painter.line_segment(
                     [pos2(x, cy + 2.0), pos2(x, cy + line_h - 2.0)],
                     Stroke::new(1.0, guide),
                 );
-                col += 4;
+                col += step;
             }
         }
     }
 
     // Text.
-    for line in first..last {
-        let cy = text_rect.top() + line as f32 * line_h - view.scroll_y;
+    for row in first..last {
+        let line = folds.line_at_row(row);
+        let cy = row_y(row);
         if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
             continue;
         }
-        let chars = buffer.line_chars(line);
-        if chars.is_empty() {
-            continue;
-        }
-        let map = char_map(&chars, 4);
-        let expanded = expand_tabs(&chars, 4);
-        let mut job = egui::text::LayoutJob::default();
-        job.wrap.max_width = f32::INFINITY;
-        job.first_row_min_height = line_h;
-        let line_spans = spans.get(line).map(|s| s.as_slice()).unwrap_or(&[]);
-        let mut cursor = 0usize;
-        for span in line_spans {
-            if span.start >= chars.len() || span.end <= span.start {
-                continue;
-            }
-            let start = span.start.max(cursor).min(chars.len());
-            let end = span.end.min(chars.len());
-            if end <= start {
-                continue;
-            }
-            let s = map[start];
-            let e = if end >= chars.len() {
-                expanded.len()
-            } else {
-                map[end]
-            };
-            if s > cursor {
-                let plain: String = expanded.chars().skip(cursor).take(s - cursor).collect();
-                job.append(
-                    &plain,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: font.clone(),
-                        color: theme.text,
-                        ..Default::default()
-                    },
-                );
-            }
-            let text: String = expanded.chars().skip(s).take(e.saturating_sub(s)).collect();
-            job.append(
-                &text,
-                0.0,
-                egui::TextFormat {
-                    font_id: font.clone(),
-                    color: theme::syntax_color(theme, span.tok),
-                    ..Default::default()
-                },
-            );
-            cursor = e;
-        }
-        if cursor < expanded.len() {
-            let rest: String = expanded.chars().skip(cursor).collect();
-            job.append(
-                &rest,
-                0.0,
-                egui::TextFormat {
-                    font_id: font.clone(),
-                    color: theme.text,
-                    ..Default::default()
-                },
-            );
-        }
-        let galley = ui.painter().layout_job(job);
+        let galley = ui
+            .painter()
+            .layout_job(line_job(buffer, spans, line, theme, font, line_h));
         text_painter.galley(
             pos2(text_rect.left() - view.scroll_x, cy),
             galley,
             theme.text,
         );
+    }
+
+    // Rainbow brackets, drawn over the token colour of each bracket glyph.
+    for row in first..last {
+        if !style.rainbow {
+            break;
+        }
+        let line = folds.line_at_row(row);
+        let chars = buffer.line_chars(line);
+        if chars.len() > 2000 {
+            continue;
+        }
+        let cy = row_y(row);
+        if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
+            continue;
+        }
+        let (marks, _) = scan_brackets(&chars, view.depth_at(line));
+        if marks.is_empty() {
+            continue;
+        }
+        let map = char_map(&chars, 4);
+        for (col, depth) in marks {
+            let x = text_rect.left() + map.get(col).copied().unwrap_or(0) as f32 * char_w
+                - view.scroll_x;
+            if x < text_rect.left() - char_w || x > text_rect.right() {
+                continue;
+            }
+            let color = bracket_color(depth);
+            let galley = text_painter.layout_no_wrap(chars[col].to_string(), font.clone(), color);
+            text_painter.galley(
+                pos2(x, cy + (line_h - galley.size().y) * 0.5),
+                galley,
+                color,
+            );
+        }
     }
 
     // Gutter.
@@ -1041,8 +1539,9 @@ fn paint_editor(
         Stroke::new(1.0, theme.border_soft),
     );
     if style.line_numbers {
-        for line in first..last {
-            let cy = text_rect.top() + line as f32 * line_h - view.scroll_y;
+        for row in first..last {
+            let line = folds.line_at_row(row);
+            let cy = row_y(row);
             let is_current = line == buffer.cursor.line;
             let color = if is_current {
                 theme.text_dim
@@ -1059,6 +1558,99 @@ fn paint_editor(
         }
     }
 
+    // Fold chevrons in the gutter and a badge on collapsed lines.
+    if wrap.is_none() {
+        for row in first..last {
+            let line = folds.line_at_row(row);
+            if folds.fold_at(line).is_none() {
+                continue;
+            }
+            let cy = row_y(row);
+            if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
+                continue;
+            }
+            let box_rect = Rect::from_min_size(
+                pos2(rect.left() + 2.0, cy + (line_h - 14.0) * 0.5),
+                vec2(14.0, 14.0),
+            );
+            let hovered = ui.rect_contains_pointer(box_rect);
+            let color = if hovered {
+                theme.text
+            } else {
+                theme.text_faint
+            };
+            if hovered {
+                gutter_painter.rect_filled(box_rect, CornerRadius::same(3), theme.wash(14));
+            }
+            crate::icons::paint(
+                &gutter_painter,
+                box_rect.shrink(3.0),
+                if folds.is_folded(line) {
+                    crate::icons::Icon::ChevronRight
+                } else {
+                    crate::icons::Icon::ChevronDown
+                },
+                color,
+                1.4,
+            );
+            if folds.is_folded(line) {
+                let chars = buffer.line_chars(line);
+                let map = char_map(&chars, 4);
+                let x = text_rect.left() + map[chars.len()] as f32 * char_w - view.scroll_x;
+                let badge = Rect::from_min_size(
+                    pos2(x + 6.0, cy + (line_h - 15.0) * 0.5),
+                    vec2(24.0, 15.0),
+                );
+                text_painter.rect_filled(badge, CornerRadius::same(3), theme.surface_hi);
+                text_painter.rect_stroke(
+                    badge,
+                    CornerRadius::same(3),
+                    Stroke::new(1.0, theme.border_strong),
+                    egui::StrokeKind::Inside,
+                );
+                for i in 0..3 {
+                    text_painter.circle_filled(
+                        pos2(badge.center().x - 5.0 + i as f32 * 5.0, badge.center().y),
+                        1.5,
+                        theme.text_dim,
+                    );
+                }
+            }
+        }
+    }
+
+    // Sticky scopes: the enclosing block headers that scrolled off the top,
+    // pinned so the eye keeps its place, the way VS Code's sticky scroll does.
+    let sticky = sticky_scopes(folds, folds.line_at_row(first), style.sticky);
+    if !sticky.is_empty() {
+        let band = Rect::from_min_max(
+            pos2(rect.left(), text_rect.top()),
+            pos2(rect.right(), text_rect.top() + sticky.len() as f32 * line_h),
+        );
+        painter.rect_filled(band, 0.0, theme.surface);
+        for (row, line) in sticky.iter().enumerate() {
+            let y = text_rect.top() + row as f32 * line_h;
+            let row_rect = Rect::from_min_max(
+                pos2(text_rect.left(), y),
+                pos2(text_rect.right(), y + line_h),
+            );
+            if !buffer.line(*line).is_empty() {
+                let indent = indent_of(buffer.line(*line)) as f32 * char_w;
+                let job = line_job(buffer, spans, *line, theme, font, line_h);
+                let galley = ui.painter().layout_job(job);
+                painter.with_clip_rect(row_rect).galley(
+                    pos2(text_rect.left() + indent - view.scroll_x, y),
+                    galley,
+                    theme.text,
+                );
+            }
+        }
+        painter.line_segment(
+            [band.left_bottom(), band.right_bottom()],
+            Stroke::new(1.0, theme.border_soft),
+        );
+    }
+
     // Caret.
     if focused {
         let blink = ((now - view.last_input) % 1.15) < 0.68;
@@ -1067,7 +1659,7 @@ fn paint_editor(
             let map = char_map(&chars, 4);
             let x = text_rect.left() + map[buffer.cursor.col.min(chars.len())] as f32 * char_w
                 - view.scroll_x;
-            let cy = text_rect.top() + buffer.cursor.line as f32 * line_h - view.scroll_y;
+            let cy = row_y(folds.row_of(buffer.cursor.line));
             text_painter.rect_filled(
                 Rect::from_min_size(
                     pos2(x, cy + 1.0),
@@ -1078,6 +1670,91 @@ fn paint_editor(
             );
         }
     }
+}
+
+/// Layout for one unwrapped line: the syntax spans of the line turned into a
+/// job that paints one row tall.
+fn line_job(
+    buffer: &Buffer,
+    spans: &[Vec<Span>],
+    line: usize,
+    theme: &Theme,
+    font: &FontId,
+    line_h: f32,
+) -> egui::text::LayoutJob {
+    let chars = buffer.line_chars(line);
+    let map = char_map(&chars, 4);
+    let expanded = expand_tabs(&chars, 4);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    job.first_row_min_height = line_h;
+    let line_spans = spans.get(line).map(|s| s.as_slice()).unwrap_or(&[]);
+    let mut cursor = 0usize;
+    for span in line_spans {
+        if span.start >= chars.len() || span.end <= span.start {
+            continue;
+        }
+        let start = span.start.max(cursor).min(chars.len());
+        let end = span.end.min(chars.len());
+        if end <= start {
+            continue;
+        }
+        let s = map[start];
+        let e = if end >= chars.len() {
+            expanded.len()
+        } else {
+            map[end]
+        };
+        if s > cursor {
+            let plain: String = expanded.chars().skip(cursor).take(s - cursor).collect();
+            job.append(
+                &plain,
+                0.0,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color: theme.text,
+                    ..Default::default()
+                },
+            );
+        }
+        let text: String = expanded.chars().skip(s).take(e.saturating_sub(s)).collect();
+        job.append(
+            &text,
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: theme::syntax_color(theme, span.tok),
+                ..Default::default()
+            },
+        );
+        cursor = e;
+    }
+    if cursor < expanded.len() {
+        let rest: String = expanded.chars().skip(cursor).collect();
+        job.append(
+            &rest,
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: theme.text,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+/// Block headers that scrolled off the top of the view, outermost first, at
+/// most three deep so the band never eats the editor.
+fn sticky_scopes(folds: &FoldState, top_line: usize, max: usize) -> Vec<usize> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let mut scopes = folds.ancestors(top_line);
+    if scopes.len() > max {
+        scopes.drain(..scopes.len() - max);
+    }
+    scopes
 }
 
 /// Painting for soft-wrapped buffers: every line is placed at its cached top,
@@ -1112,6 +1789,67 @@ fn paint_wrapped(
     let brackets = bracket_pair(buffer, caret.line, caret.col);
     let top_of = |line: usize| text_rect.top() + wrap.tops[line] - view.scroll_y;
 
+    // Fold chevrons and collapsed badges, on the wrapped layout's own tops.
+    for (line, line_height) in wrap.heights.iter().enumerate().take(last).skip(first) {
+        if view.folds.hidden(line) || view.folds.fold_at(line).is_none() {
+            continue;
+        }
+        let top = top_of(line);
+        let height = line_height.max(row_h);
+        let box_rect = Rect::from_min_size(
+            pos2(rect.left() + 2.0, top + (height - 14.0) * 0.5),
+            vec2(14.0, 14.0),
+        );
+        let hovered = ui.rect_contains_pointer(box_rect);
+        if hovered {
+            painter.rect_filled(box_rect, CornerRadius::same(3), theme.wash(14));
+        }
+        crate::icons::paint(
+            &painter.with_clip_rect(Rect::from_min_max(
+                rect.min,
+                pos2(text_rect.left(), rect.max.y),
+            )),
+            box_rect.shrink(3.0),
+            if view.folds.is_folded(line) {
+                crate::icons::Icon::ChevronRight
+            } else {
+                crate::icons::Icon::ChevronDown
+            },
+            if hovered {
+                theme.text
+            } else {
+                theme.text_faint
+            },
+            1.4,
+        );
+        if view.folds.is_folded(line) {
+            let chars = buffer.line_chars(line);
+            let galley = line_galley(ui.ctx(), buffer, spans, line, theme, font, row_h, wrap_w);
+            let _ = chars;
+            let badge = Rect::from_min_size(
+                pos2(
+                    text_rect.left() + galley.size().x + 8.0,
+                    top + (row_h - 15.0) * 0.5,
+                ),
+                vec2(24.0, 15.0),
+            );
+            painter.rect_filled(badge, CornerRadius::same(3), theme.surface_hi);
+            painter.rect_stroke(
+                badge,
+                CornerRadius::same(3),
+                Stroke::new(1.0, theme.border_strong),
+                egui::StrokeKind::Inside,
+            );
+            for i in 0..3 {
+                painter.circle_filled(
+                    pos2(badge.center().x - 5.0 + i as f32 * 5.0, badge.center().y),
+                    1.5,
+                    theme.text_dim,
+                );
+            }
+        }
+    }
+
     if focused {
         let top = top_of(caret.line);
         let h = wrap.heights[caret.line];
@@ -1123,6 +1861,9 @@ fn paint_wrapped(
     }
 
     for line in first..last {
+        if view.folds.hidden(line) {
+            continue;
+        }
         let galley = line_galley(ui.ctx(), buffer, spans, line, theme, font, row_h, wrap_w);
         let top = top_of(line);
         let chars = buffer.line_chars(line);
@@ -1239,8 +1980,132 @@ fn paint_wrapped(
         }
     }
 
+    // Extra carets and their selections, on the wrapped geometry.
+    for (start, end) in buffer.extras.iter().copied() {
+        if view.folds.hidden(end.line) {
+            continue;
+        }
+        let galley = line_galley(
+            ui.ctx(),
+            buffer,
+            spans,
+            end.line,
+            theme,
+            font,
+            row_h,
+            wrap_w,
+        );
+        let chars = buffer.line_chars(end.line);
+        if start != end {
+            for line in start.line..=end.line.min(buffer.line_count().saturating_sub(1)) {
+                if view.folds.hidden(line) {
+                    continue;
+                }
+                let line_chars = buffer.line_chars(line);
+                let from = if line == start.line { start.col } else { 0 };
+                let to = if line == end.line {
+                    end.col
+                } else {
+                    line_chars.len()
+                };
+                let rows = if line == end.line {
+                    range_rows(&galley, &chars, from, to)
+                } else {
+                    Vec::new()
+                };
+                for (x0, x1, y0, y1) in rows {
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            pos2(text_rect.left() + x0, top_of(line) + y0),
+                            pos2(text_rect.left() + x1, top_of(line) + y1),
+                        ),
+                        2.0,
+                        theme.selection,
+                    );
+                }
+            }
+        }
+        if focused && ((now - view.last_input) % 1.15) < 0.68 {
+            let map = char_map(&chars, 4);
+            let idx = map[end.col.min(chars.len())];
+            let r = galley.pos_from_cursor(egui::text::CCursor::new(idx));
+            text_painter.rect_filled(
+                Rect::from_min_size(
+                    pos2(text_rect.left() + r.min.x, top_of(end.line) + r.min.y + 1.0),
+                    vec2(r.width().max(1.6), r.height() - 2.0),
+                ),
+                1.0,
+                theme.accent,
+            );
+        }
+    }
+
+    // Rainbow brackets over the token colours, on the wrapped geometry.
+    for line in first..last {
+        if !style.rainbow {
+            break;
+        }
+        if view.folds.hidden(line) {
+            continue;
+        }
+        let chars = buffer.line_chars(line);
+        if chars.len() > 2000 {
+            continue;
+        }
+        let (marks, _) = scan_brackets(&chars, view.depth_at(line));
+        if marks.is_empty() {
+            continue;
+        }
+        let galley = line_galley(ui.ctx(), buffer, spans, line, theme, font, row_h, wrap_w);
+        let map = char_map(&chars, 4);
+        let top = top_of(line);
+        for (col, depth) in marks {
+            let idx = map.get(col).copied().unwrap_or(0);
+            let r = galley.pos_from_cursor(egui::text::CCursor::new(idx));
+            let color = bracket_color(depth);
+            let glyph = text_painter.layout_no_wrap(chars[col].to_string(), font.clone(), color);
+            text_painter.galley(
+                pos2(text_rect.left() + r.min.x, top + r.min.y),
+                glyph,
+                color,
+            );
+        }
+    }
+
+    // Sticky scopes pinned to the top of the pane.
+    let sticky = sticky_scopes(&view.folds, wrap.line_at(view.scroll_y), style.sticky);
+    if !sticky.is_empty() {
+        let band = Rect::from_min_max(
+            pos2(rect.left(), text_rect.top()),
+            pos2(rect.right(), text_rect.top() + sticky.len() as f32 * row_h),
+        );
+        painter.rect_filled(band, 0.0, theme.surface);
+        for (row, line) in sticky.iter().enumerate() {
+            let y = text_rect.top() + row as f32 * row_h;
+            let row_rect = Rect::from_min_max(
+                pos2(text_rect.left(), y),
+                pos2(text_rect.right(), y + row_h),
+            );
+            if !buffer.line(*line).is_empty() {
+                let indent = indent_of(buffer.line(*line)) as f32 * char_w;
+                let galley =
+                    line_galley(ui.ctx(), buffer, spans, *line, theme, font, row_h, wrap_w);
+                painter.with_clip_rect(row_rect).galley(
+                    pos2(text_rect.left() + indent, y),
+                    galley,
+                    theme.text,
+                );
+            }
+        }
+        painter.line_segment(
+            [band.left_bottom(), band.right_bottom()],
+            Stroke::new(1.0, theme.border_soft),
+        );
+    }
+
     if style.show_indents {
         let guide = theme.border_soft;
+        let step = view.indent_step(style, buffer);
         for (line, height) in (first..last).zip(wrap.heights.iter().skip(first)) {
             let chars = buffer.line_chars(line);
             let lead = chars
@@ -1250,14 +2115,14 @@ fn paint_wrapped(
             let map = char_map(&chars, 4);
             let width = map[lead];
             let top = top_of(line);
-            let mut col = 4;
-            while col < width {
-                let x = text_rect.left() + col as f32 * char_w;
+            let mut col = 0;
+            while col + step <= width {
+                let x = text_rect.left() + col as f32 * char_w + 0.5;
                 painter.line_segment(
                     [pos2(x, top + 2.0), pos2(x, top + height - 2.0)],
                     Stroke::new(1.0, guide),
                 );
-                col += 4;
+                col += step;
             }
         }
     }
@@ -1280,8 +2145,21 @@ fn hit_test(
 ) -> Pos {
     let local_y = pointer.y - text_rect.top() + view.scroll_y;
     let line = match wrap {
-        Some(w) => w.line_at(local_y),
-        None => (local_y / row_h).floor().max(0.0) as usize,
+        Some(w) => {
+            let line = w.line_at(local_y);
+            if view.folds.hidden(line) {
+                (0..line)
+                    .rev()
+                    .find(|l| view.folds.fold_at(*l).is_some())
+                    .unwrap_or(line)
+            } else {
+                line
+            }
+        }
+        None => {
+            let row = (local_y / row_h).floor().max(0.0) as usize;
+            view.folds.line_at_row(row)
+        }
     }
     .min(buffer.line_count().saturating_sub(1));
     let chars = buffer.line_chars(line);
@@ -1380,18 +2258,26 @@ fn handle_keys(
         match ev {
             Event::Text(text) => {
                 if !text.is_empty() {
-                    let mut handled = false;
-                    if text.chars().count() == 1 {
-                        handled = buffer.auto_pair(text.chars().next().unwrap_or(' '));
-                    }
-                    if !handled {
-                        buffer.insert_text(&text);
+                    if buffer.multi() {
+                        buffer.insert_all(&text);
+                    } else {
+                        let mut handled = false;
+                        if text.chars().count() == 1 {
+                            handled = buffer.auto_pair(text.chars().next().unwrap_or(' '));
+                        }
+                        if !handled {
+                            buffer.insert_text(&text);
+                        }
                     }
                     touched = true;
                 }
             }
             Event::Paste(text) => {
-                buffer.insert_text(&text);
+                if buffer.multi() {
+                    buffer.insert_all(&text);
+                } else {
+                    buffer.insert_text(&text);
+                }
                 touched = true;
             }
             Event::Key {
@@ -1403,7 +2289,37 @@ fn handle_keys(
                 let cmd = modifiers.command;
                 let shift = modifiers.shift;
                 let alt = modifiers.alt;
+                // Any plain movement drops back to a single caret, as VS Code
+                // does; Ctrl+Alt+arrows are how you stack more of them.
+                if buffer.multi()
+                    && !(cmd && alt)
+                    && matches!(
+                        key,
+                        Key::ArrowLeft
+                            | Key::ArrowRight
+                            | Key::ArrowUp
+                            | Key::ArrowDown
+                            | Key::Home
+                            | Key::End
+                            | Key::PageUp
+                            | Key::PageDown
+                    )
+                {
+                    buffer.clear_extras();
+                }
                 match key {
+                    Key::ArrowUp if cmd && alt => {
+                        buffer.add_caret_line(false);
+                        touched = true;
+                    }
+                    Key::ArrowDown if cmd && alt => {
+                        buffer.add_caret_line(true);
+                        touched = true;
+                    }
+                    Key::Escape if buffer.multi() => {
+                        buffer.clear_extras();
+                        touched = true;
+                    }
                     Key::Enter if cmd && shift => {
                         buffer.insert_line_above();
                         touched = true;
@@ -1413,7 +2329,11 @@ fn handle_keys(
                         touched = true;
                     }
                     Key::Enter => {
-                        buffer.newline();
+                        if buffer.multi() {
+                            buffer.insert_all("\n");
+                        } else {
+                            buffer.newline();
+                        }
                         touched = true;
                     }
                     Key::Backspace if cmd => {
@@ -1421,7 +2341,11 @@ fn handle_keys(
                         touched = true;
                     }
                     Key::Backspace => {
-                        buffer.backspace();
+                        if buffer.multi() {
+                            buffer.backspace_all();
+                        } else {
+                            buffer.backspace();
+                        }
                         touched = true;
                     }
                     Key::Delete if cmd => {
@@ -1429,7 +2353,11 @@ fn handle_keys(
                         touched = true;
                     }
                     Key::Delete => {
-                        buffer.delete_forward();
+                        if buffer.multi() {
+                            buffer.delete_all();
+                        } else {
+                            buffer.delete_forward();
+                        }
                         touched = true;
                     }
                     Key::Tab => {
@@ -1556,6 +2484,14 @@ fn handle_keys(
                         buffer.toggle_comment();
                         touched = true;
                     }
+                    Key::OpenBracket if cmd && shift => {
+                        view.folds.fold_here(buffer.cursor.line);
+                        touched = true;
+                    }
+                    Key::CloseBracket if cmd && shift => {
+                        view.folds.unfold_here(buffer.cursor.line);
+                        touched = true;
+                    }
                     Key::OpenBracket if cmd => {
                         buffer.outdent();
                         touched = true;
@@ -1572,7 +2508,7 @@ fn handle_keys(
                             touched = true;
                         }
                     }
-                    Key::L if cmd => {
+                    Key::L if cmd && !shift => {
                         buffer.select_line();
                         touched = true;
                     }
@@ -1581,7 +2517,22 @@ fn handle_keys(
                         touched = true;
                     }
                     Key::D if cmd => {
-                        select_next_occurrence(buffer);
+                        if buffer.selection().is_none() {
+                            buffer.select_word();
+                        } else {
+                            buffer.add_next_occurrence();
+                        }
+                        touched = true;
+                    }
+                    Key::L if cmd && shift => {
+                        if buffer.selection().is_none() {
+                            buffer.select_word();
+                        }
+                        while buffer.add_next_occurrence() {}
+                        touched = true;
+                    }
+                    Key::U if cmd && !shift => {
+                        buffer.pop_extra();
                         touched = true;
                     }
                     Key::K if cmd && shift => {
@@ -2043,5 +2994,55 @@ mod tests {
 ",
         );
         assert!(bracket_pair(&buffer, 0, 4).is_none());
+    }
+    #[test]
+    fn bracket_depths_track_nesting_and_skip_strings() {
+        let buffer = Buffer::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn main() {\n    let v = vec![1, 2];\n    println!(\")\");\n}\n",
+        );
+        let depths = line_depths(&buffer);
+        assert_eq!(depths, [0, 1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn bracket_marks_colour_by_nesting() {
+        let chars: Vec<char> = "a(b[c])".chars().collect();
+        let (marks, end) = scan_brackets(&chars, 0);
+        assert_eq!(marks, [(1, 0), (3, 1), (5, 1), (6, 0)]);
+        assert_eq!(end, 0);
+    }
+
+    #[test]
+    fn sticky_scopes_list_enclosing_blocks() {
+        let buffer = Buffer::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn outer() {\n    if a {\n        b();\n    }\n}\n",
+        );
+        let mut folds = FoldState::default();
+        folds.ensure(&buffer);
+        assert_eq!(folds.ancestors(2), [0, 1]);
+        assert!(folds.ancestors(0).is_empty());
+    }
+
+    #[test]
+    fn folds_survive_a_save_and_restore() {
+        let buffer = Buffer::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn outer() {\n    if a {\n        b();\n    }\n}\n",
+        );
+        let mut folds = FoldState::default();
+        folds.ensure(&buffer);
+        folds.toggle(0);
+        let saved = folds.folded_lines();
+        assert_eq!(saved, [0]);
+        assert!(folds.take_dirty());
+        let mut again = FoldState::default();
+        again.ensure(&buffer);
+        again.restore(&saved);
+        assert!(again.is_folded(0));
+        assert!(again.hidden(2));
+        assert!(!again.hidden(4));
+        assert_eq!(again.total_rows(), 3);
     }
 }

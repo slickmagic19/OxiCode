@@ -7,6 +7,10 @@ use egui::{pos2, vec2, Color32, CornerRadius, Key, Margin, RichText, Sense, Stro
 pub enum PaletteMode {
     Files,
     Commands,
+    /// Go to Symbol in Editor: functions, types and headings of the open file.
+    Symbols,
+    /// Go to Symbol in Workspace: the same, across every indexed file.
+    Workspace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +20,10 @@ pub enum Command {
     SaveAll,
     ReopenTab,
     GotoLine,
+    GotoSymbol,
+    GotoDefinition,
+    FindReferences,
+    FormatDocument,
     ShowGit,
     ToggleTerminal,
     ToggleWrap,
@@ -37,6 +45,10 @@ pub enum Command {
     ToggleComment,
     GoToNextEditor,
     GoToPreviousEditor,
+    FoldRegion,
+    UnfoldRegion,
+    FoldAll,
+    UnfoldAll,
 }
 
 pub struct PaletteState {
@@ -62,6 +74,10 @@ impl Default for PaletteState {
 pub enum PaletteAction {
     OpenFile(String),
     Command(Command),
+    /// Jump to a 1-based line in the focused editor.
+    GotoLine(usize),
+    /// Jump to a 1-based line in a workspace-relative file.
+    GotoInFile(String, usize),
 }
 
 pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
@@ -73,6 +89,14 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Close Tab", Command::CloseTab, "Ctrl+W"),
         ("Close All Editors", Command::CloseAllTabs, "Ctrl+K W"),
         ("Go to Line…", Command::GotoLine, "Ctrl+G"),
+        (
+            "Go to Symbol in Editor…",
+            Command::GotoSymbol,
+            "Ctrl+Shift+O",
+        ),
+        ("Go to Definition", Command::GotoDefinition, "F12"),
+        ("Go to References", Command::FindReferences, "Shift+F12"),
+        ("Format Document", Command::FormatDocument, "Shift+Alt+F"),
         ("Find in File…", Command::FindInFile, "Ctrl+F"),
         ("Replace in File…", Command::ReplaceInFile, "Ctrl+H"),
         ("Toggle Comment", Command::ToggleComment, "Ctrl+/"),
@@ -83,6 +107,10 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
             Command::TrimWhitespace,
             "Ctrl+K Ctrl+X",
         ),
+        ("Fold Region", Command::FoldRegion, "Ctrl+Shift+["),
+        ("Unfold Region", Command::UnfoldRegion, "Ctrl+Shift+]"),
+        ("Fold All", Command::FoldAll, "Ctrl+K Ctrl+0"),
+        ("Unfold All", Command::UnfoldAll, "Ctrl+K Ctrl+J"),
         ("Split Editor", Command::SplitEditor, "Ctrl+\\"),
         ("Next Editor", Command::GoToNextEditor, "Ctrl+Tab"),
         (
@@ -117,13 +145,103 @@ struct FileHit {
     recent: bool,
 }
 
+/// The name a header line declares, for breadcrumbs: `fn draw(` gives `draw`.
+pub fn header_name(line: &str) -> Option<String> {
+    file_symbols(&[line])
+        .into_iter()
+        .next()
+        .map(|(name, _)| name.trim().to_string())
+}
+
+/// Names worth jumping to in a text buffer: definitions recognised across the
+/// languages OxiCode highlights, plus markdown headings. Indentation is kept as
+/// leading spaces so nesting reads at a glance.
+pub fn file_symbols(lines: &[&str]) -> Vec<(String, usize)> {
+    file_symbols_in(crate::lang::Lang::Rust, lines)
+}
+
+/// Symbols for one file, with markdown headings only where they are headings
+/// rather than `#` comments in another language.
+pub fn file_symbols_for(path: &std::path::Path, lines: &[&str]) -> Vec<(String, usize)> {
+    file_symbols_in(crate::lang::detect(path), lines)
+}
+
+fn file_symbols_in(lang: crate::lang::Lang, lines: &[&str]) -> Vec<(String, usize)> {
+    const KEYWORDS: [&str; 12] = [
+        "fn ",
+        "def ",
+        "class ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "interface ",
+        "impl ",
+        "function ",
+        "module ",
+        "type ",
+        "func ",
+    ];
+    let mut out = Vec::new();
+    for (idx, raw) in lines.iter().enumerate() {
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') && !trimmed.starts_with("#[") {
+            if matches!(lang, crate::lang::Lang::Markdown) {
+                let level = trimmed.chars().take_while(|c| *c == '#').count();
+                if level <= 6 && trimmed.chars().nth(level) == Some(' ') {
+                    out.push((trimmed[level..].trim().to_string(), idx + 1));
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with('*') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        let stripped = trimmed
+            .trim_start_matches("pub(crate) ")
+            .trim_start_matches("pub(super) ")
+            .trim_start_matches("pub ")
+            .trim_start_matches("export ")
+            .trim_start_matches("public ")
+            .trim_start_matches("private ")
+            .trim_start_matches("protected ")
+            .trim_start_matches("static ")
+            .trim_start_matches("async ")
+            .trim_start_matches("unsafe ")
+            .trim_start_matches("default ")
+            .trim_start_matches("const ")
+            .trim_start_matches("abstract ");
+        let Some(rest) = KEYWORDS.iter().find_map(|kw| stripped.strip_prefix(kw)) else {
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+            .collect();
+        let name = name.trim_end_matches('.');
+        if name.is_empty() {
+            continue;
+        }
+        let pad = " ".repeat((indent / 2).min(10));
+        out.push((format!("{pad}{name}"), idx + 1));
+    }
+    out
+}
+
 const RECENT_BOOST: i32 = 120;
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ctx: &egui::Context,
     state: &mut PaletteState,
     files: &[String],
     recent: &[String],
+    symbols: &[(String, usize)],
+    workspace_symbols: &[(String, String, usize)],
     theme: &Theme,
 ) -> Option<PaletteAction> {
     if !state.open {
@@ -136,7 +254,34 @@ pub fn show(
 
     let mut hits: Vec<FileHit> = Vec::new();
     let mut cmds: Vec<(&'static str, Command, &'static str)> = Vec::new();
-    if state.mode == PaletteMode::Files {
+    let mut syms: Vec<(String, usize)> = Vec::new();
+    let mut ws_syms: Vec<(String, String, usize)> = Vec::new();
+    if state.mode == PaletteMode::Workspace {
+        let needle = state.query.trim().to_lowercase();
+        ws_syms = workspace_symbols
+            .iter()
+            .filter(|(name, path, _)| {
+                needle.is_empty()
+                    || name.to_lowercase().contains(&needle)
+                    || path.to_lowercase().contains(&needle)
+                    || fuzzy_score(&needle, name).is_some()
+            })
+            .cloned()
+            .collect();
+        ws_syms.truncate(150);
+    } else if state.mode == PaletteMode::Symbols {
+        let needle = state.query.trim().to_lowercase();
+        syms = symbols
+            .iter()
+            .filter(|(label, _)| {
+                needle.is_empty()
+                    || label.trim().to_lowercase().contains(&needle)
+                    || fuzzy_score(&needle, label.trim()).is_some()
+            })
+            .cloned()
+            .collect();
+        syms.truncate(120);
+    } else if state.mode == PaletteMode::Files {
         let q = state.query.trim();
         if q.is_empty() {
             for path in recent.iter().filter(|p| files.iter().any(|f| f == *p)) {
@@ -179,10 +324,11 @@ pub fn show(
             .filter(|(label, _, _)| q.is_empty() || label.to_lowercase().contains(&q))
             .collect();
     }
-    let count = if state.mode == PaletteMode::Files {
-        hits.len()
-    } else {
-        cmds.len()
+    let count = match state.mode {
+        PaletteMode::Files => hits.len(),
+        PaletteMode::Commands => cmds.len(),
+        PaletteMode::Symbols => syms.len(),
+        PaletteMode::Workspace => ws_syms.len(),
     };
     state.selected = state.selected.min(count.saturating_sub(1));
 
@@ -245,10 +391,13 @@ pub fn show(
                                     .desired_width(panel_w - 92.0)
                                     .frame(egui::Frame::NONE)
                                     .hint_text(
-                                        RichText::new(if state.mode == PaletteMode::Files {
-                                            "Search files by name…"
-                                        } else {
-                                            "Run a command…"
+                                        RichText::new(match state.mode {
+                                            PaletteMode::Files => "Search files by name…",
+                                            PaletteMode::Commands => "Run a command…",
+                                            PaletteMode::Symbols => "Go to symbol in this file…",
+                                            PaletteMode::Workspace => {
+                                                "Search symbols across the workspace…"
+                                            }
                                         })
                                         .size(14.0)
                                         .color(theme.text_faint),
@@ -275,10 +424,20 @@ pub fn show(
                                 state.selected = (state.selected + 1) % count;
                             }
                             if enter && count > 0 {
-                                action = Some(if state.mode == PaletteMode::Files {
-                                    PaletteAction::OpenFile(hits[state.selected].path.clone())
-                                } else {
-                                    PaletteAction::Command(cmds[state.selected].1)
+                                action = Some(match state.mode {
+                                    PaletteMode::Files => {
+                                        PaletteAction::OpenFile(hits[state.selected].path.clone())
+                                    }
+                                    PaletteMode::Commands => {
+                                        PaletteAction::Command(cmds[state.selected].1)
+                                    }
+                                    PaletteMode::Symbols => {
+                                        PaletteAction::GotoLine(syms[state.selected].1)
+                                    }
+                                    PaletteMode::Workspace => {
+                                        let hit = &ws_syms[state.selected];
+                                        PaletteAction::GotoInFile(hit.1.clone(), hit.2)
+                                    }
                                 });
                                 close = true;
                             }
@@ -315,6 +474,65 @@ pub fn show(
                                     });
                                     if resp.clicked() {
                                         action = Some(PaletteAction::OpenFile(hit.path.clone()));
+                                        close = true;
+                                    }
+                                }
+                            } else if state.mode == PaletteMode::Workspace {
+                                if ws_syms.is_empty() {
+                                    empty_hint(ui, "Indexing symbols…", theme);
+                                }
+                                for (idx, (name, path, line)) in ws_syms.iter().enumerate() {
+                                    let selected = idx == state.selected;
+                                    let resp = row(ui, panel_w, selected, theme, |ui| {
+                                        ui.label(
+                                            RichText::new(name.as_str())
+                                                .size(12.5)
+                                                .color(theme.text),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add_space(theme::space::M);
+                                                ui.label(
+                                                    RichText::new(format!("{path}:{line}"))
+                                                        .size(10.0)
+                                                        .color(theme.text_faint),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    if resp.clicked() {
+                                        action =
+                                            Some(PaletteAction::GotoInFile(path.clone(), *line));
+                                        close = true;
+                                    }
+                                }
+                            } else if state.mode == PaletteMode::Symbols {
+                                if syms.is_empty() {
+                                    empty_hint(ui, "No symbols in this file", theme);
+                                }
+                                for (idx, (label, line)) in syms.iter().enumerate() {
+                                    let selected = idx == state.selected;
+                                    let resp = row(ui, panel_w, selected, theme, |ui| {
+                                        ui.label(
+                                            RichText::new(label.trim())
+                                                .size(12.5)
+                                                .color(theme.text),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add_space(theme::space::M);
+                                                ui.label(
+                                                    RichText::new(format!("Ln {line}"))
+                                                        .size(10.0)
+                                                        .color(theme.text_faint),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    if resp.clicked() {
+                                        action = Some(PaletteAction::GotoLine(*line));
                                         close = true;
                                     }
                                 }
@@ -362,6 +580,8 @@ pub fn show(
                             RichText::new(match state.mode {
                                 PaletteMode::Files => "Ctrl+Shift+P  commands",
                                 PaletteMode::Commands => "Ctrl+P  files",
+                                PaletteMode::Symbols => "Ctrl+Shift+O  symbols in workspace",
+                                PaletteMode::Workspace => "Ctrl+Shift+O  symbols in this file",
                             })
                             .size(10.0)
                             .color(theme.text_faint),
@@ -526,5 +746,44 @@ mod tests {
     #[test]
     fn command_list_is_nonempty() {
         assert!(commands().len() >= 8);
+    }
+
+    #[test]
+    fn symbols_find_definitions_and_headings() {
+        let lines = [
+            "# Title",
+            "",
+            "pub struct Settings {",
+            "    value: usize,",
+            "}",
+            "",
+            "impl Settings {",
+            "    pub fn new() -> Self {",
+            "    }",
+            "}",
+            "// fn commented_out() {}",
+            "fn helper<T>(v: T) {}",
+        ];
+        let found = file_symbols_for(std::path::Path::new("README.md"), &lines);
+        let names: Vec<&str> = found.iter().map(|(l, _)| l.trim()).collect();
+        assert_eq!(names, ["Title", "Settings", "Settings", "new", "helper",]);
+        let lines_of: Vec<usize> = found.iter().map(|(_, l)| *l).collect();
+        assert_eq!(lines_of, [1, 3, 7, 8, 12]);
+    }
+
+    #[test]
+    fn hash_lines_are_only_headings_in_markdown() {
+        let lines = ["# include <stdio.h>", "fn real() {}"];
+        let rust = file_symbols_for(std::path::Path::new("a.rs"), &lines);
+        assert_eq!(rust.len(), 1);
+        assert_eq!(rust[0].0, "real");
+        let md = file_symbols_for(std::path::Path::new("a.md"), &lines);
+        assert_eq!(md.len(), 2);
+    }
+
+    #[test]
+    fn symbols_ignore_comments() {
+        let lines = ["// fn ghost() {}", "    // class Nope:", "let x = 1;"];
+        assert!(file_symbols(&lines).is_empty());
     }
 }

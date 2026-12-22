@@ -13,7 +13,8 @@ use egui::{vec2, Color32, CornerRadius, Response, RichText, Sense, Stroke, Ui, V
 pub const TAB_H: f32 = crate::theme::space::TAB;
 /// Tab band plus the hairline that closes it.
 pub const STRIP_H: f32 = TAB_H + 1.0;
-pub const MSG_GAP: f32 = 0.0;
+/// Air between two turns, on top of the padding each turn already carries.
+pub const MSG_GAP: f32 = 12.0;
 pub const ACTION_ICON: f32 = 22.0;
 
 /// Blend `b` into `a` (gamma space, t in 0..=1).

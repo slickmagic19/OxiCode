@@ -60,11 +60,7 @@ fn assert_inside(output: &egui::FullOutput, size: egui::Vec2) {
 fn welcome_renders_at_both_sizes() {
     let ctx = context();
     for size in [vec2(1280.0, 720.0), vec2(1000.0, 620.0)] {
-        let settings = Settings::default();
-        let output = frame(&ctx, size, |ui| {
-            let action = welcome::show(ui, &settings, &DARK, false);
-            assert!(action.is_none());
-        });
+        let output = frame(&ctx, size, |ui| welcome::show(ui, &DARK));
         assert_inside(&output, size);
     }
 }
@@ -82,30 +78,34 @@ fn palette_renders_commands() {
     };
     let files = vec!["src/main.rs".to_string(), "src/theme.rs".to_string()];
     let output = frame(&ctx, size, |ui| {
-        let _ = palette::show(ui.ctx(), &mut state, &files, &[], &DARK);
+        let _ = palette::show(ui.ctx(), &mut state, &files, &[], &[], &[], &DARK);
     });
     assert_inside(&output, size);
     assert!(state.open);
 }
 
 #[test]
-fn settings_modal_renders_and_scrolls() {
+fn settings_tab_renders_and_scrolls() {
     let ctx = context();
     let size = vec2(1280.0, 720.0);
     let mut settings = Settings::default();
     let output = frame(&ctx, size, |ui| {
         let mut page = settings_view::Page::default();
+        let mut scope = settings_view::Scope::default();
         let action = settings_view::show(
-            ui.ctx(),
+            ui,
             &mut settings,
             settings_view::View {
                 status: &AgentStatus::Offline("Kilo Code CLI not found".into()),
+                has_workspace: false,
+                baseline: &Settings::default(),
                 model_label: "kilo-auto/free",
                 usage: Default::default(),
                 profile: None,
                 update: &oxicode::update::Updater::new(),
             },
             &mut page,
+            &mut scope,
             &DARK,
         );
         assert!(!action.close);
@@ -126,6 +126,9 @@ fn editor_renders_with_syntax_and_gutter() {
         line_numbers: true,
         show_indents: true,
         wrap: false,
+        rainbow: true,
+        sticky: 3,
+        indent: None,
     };
     let output = frame(&ctx, size, |ui| {
         let out = editor_view::show(ui, &mut file, &DARK, &style);
@@ -284,6 +287,9 @@ fn editor_wraps_long_lines_when_asked() {
         line_numbers: true,
         show_indents: true,
         wrap: true,
+        rainbow: true,
+        sticky: 3,
+        indent: None,
     };
     let output = frame(&ctx, size, |ui| {
         let _ = editor_view::show(ui, &mut file, &DARK, &style);

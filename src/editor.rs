@@ -50,6 +50,9 @@ pub struct Buffer {
     pub lines: Vec<String>,
     pub cursor: Pos,
     pub anchor: Option<Pos>,
+    /// Further carets, each a (start, end) range in document order. Empty for
+    /// the ordinary single-caret buffer.
+    pub extras: Vec<(Pos, Pos)>,
     pub dirty: bool,
     pub scroll_y: f32,
     pub rev: u64,
@@ -65,6 +68,88 @@ pub struct Buffer {
     /// Column the caret is trying to reach while moving between lines, so a
     /// run of Up/Down through short lines comes back to the original column.
     want_col: Option<usize>,
+}
+
+/// Byte offset of a caret in the newline-joined document.
+fn offset_of(lines: &[String], pos: Pos) -> usize {
+    let mut off = 0usize;
+    for line in lines.iter().take(pos.line.min(lines.len())) {
+        off += line.len() + 1;
+    }
+    let text = lines.get(pos.line).map(|l| l.as_str()).unwrap_or("");
+    off + crate::util::byte_of_char(text, pos.col.min(text.chars().count()))
+}
+
+/// Caret for a byte offset in the newline-joined document.
+fn pos_of(lines: &[String], mut off: usize) -> Pos {
+    for (idx, line) in lines.iter().enumerate() {
+        if off <= line.len() {
+            let mut cut = off;
+            while cut > 0 && !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            return Pos::new(idx, line[..cut].chars().count());
+        }
+        off = off.saturating_sub(line.len() + 1);
+    }
+    let last = lines.len().saturating_sub(1);
+    Pos::new(
+        last,
+        lines.get(last).map(|l| l.chars().count()).unwrap_or(0),
+    )
+}
+
+fn prev_boundary(lines: &[String], off: usize) -> usize {
+    if off == 0 {
+        return 0;
+    }
+    let flat_len = |lines: &[String]| lines.iter().map(|l| l.len() + 1).sum::<usize>();
+    if off >= flat_len(lines) {
+        return off;
+    }
+    let (line, col) = split_offset(lines, off);
+    if col > 0 {
+        let text = &lines[line];
+        let mut cut = col.min(text.len());
+        while cut > 0 && !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut == col && cut > 0 {
+            let mut back = col - 1;
+            while back > 0 && !text.is_char_boundary(back) {
+                back -= 1;
+            }
+            return off - (col - back);
+        }
+        return off - (col - cut);
+    }
+    off - 1
+}
+
+fn next_boundary(lines: &[String], off: usize) -> usize {
+    let (line, col) = split_offset(lines, off);
+    let Some(text) = lines.get(line) else {
+        return off;
+    };
+    if col < text.len() {
+        let mut next = col + 1;
+        while next < text.len() && !text.is_char_boundary(next) {
+            next += 1;
+        }
+        return off + (next - col);
+    }
+    off + 1
+}
+
+fn split_offset(lines: &[String], mut off: usize) -> (usize, usize) {
+    for (idx, line) in lines.iter().enumerate() {
+        if off <= line.len() {
+            return (idx, off);
+        }
+        off = off.saturating_sub(line.len() + 1);
+    }
+    let last = lines.len().saturating_sub(1);
+    (last, lines.get(last).map(|l| l.len()).unwrap_or(0))
 }
 
 const MAX_UNDO: usize = 120;
@@ -96,6 +181,7 @@ impl Buffer {
             lines,
             cursor: Pos::default(),
             anchor: None,
+            extras: Vec::new(),
             dirty: false,
             scroll_y: 0.0,
             rev: 1,
@@ -1002,6 +1088,212 @@ impl Buffer {
         self.cursor = Pos::new(self.cursor.line, end);
     }
 
+    // ---- multiple carets -------------------------------------------------
+    //
+    // The primary caret stays in `cursor`/`anchor`; `extras` holds the rest as
+    // ordered ranges. Edits rebuild the document once from byte offsets, so
+    // every caret lands where it should without incremental shifting.
+
+    pub fn multi(&self) -> bool {
+        !self.extras.is_empty()
+    }
+
+    /// Every caret, primary included, in document order.
+    pub fn all_ranges(&self) -> Vec<(Pos, Pos)> {
+        let mut out: Vec<(Pos, Pos)> = self.extras.clone();
+        if let Some((a, b)) = self.selection() {
+            out.push((a, b));
+        } else {
+            out.push((self.cursor, self.cursor));
+        }
+        out.sort_by_key(|(a, b)| (a.line, a.col, b.line, b.col));
+        out.dedup();
+        out
+    }
+
+    pub fn clear_extras(&mut self) {
+        self.extras.clear();
+    }
+
+    /// Ctrl+U: undo the last caret that was added.
+    pub fn pop_extra(&mut self) -> bool {
+        self.extras.pop().is_some()
+    }
+
+    /// Replace the whole document, keeping one undo step for it.
+    pub fn replace_all_text(&mut self, text: &str) {
+        let lines: Vec<String> = text.split('\n').map(|l| l.to_string()).collect();
+        if lines == self.lines {
+            return;
+        }
+        let now = now_stamp();
+        self.snapshot(EditKind::Other, now);
+        self.lines = if lines.is_empty() {
+            vec![String::new()]
+        } else {
+            lines
+        };
+        self.cursor = self.clamp_pos(self.cursor);
+        self.anchor = None;
+        self.extras.clear();
+        self.touched();
+    }
+
+    /// Alt+click: add a caret, or a caret with the word under it selected.
+    pub fn add_caret(&mut self, pos: Pos, select_word: bool) {
+        let pos = self.clamp_pos(pos);
+        if pos == self.cursor || pos == self.anchor.unwrap_or(self.cursor) {
+            return;
+        }
+        if select_word {
+            let saved = (self.cursor, self.anchor);
+            self.cursor = pos;
+            self.anchor = None;
+            self.select_word();
+            let range = self.selection().unwrap_or((pos, pos));
+            self.cursor = saved.0;
+            self.anchor = saved.1;
+            self.extras.push(range);
+        } else {
+            self.extras.push((pos, pos));
+        }
+        self.extras.sort_by_key(|(a, _)| (a.line, a.col));
+        self.extras.dedup();
+    }
+
+    /// Ctrl+Alt+Up / Ctrl+Alt+Down: stack a caret on the neighbouring line.
+    pub fn add_caret_line(&mut self, down: bool) {
+        let ends = self.all_ranges();
+        let last = ends.last().map(|(_, e)| *e).unwrap_or(self.cursor);
+        let line = if down {
+            last.line + 1
+        } else {
+            last.line.saturating_sub(1)
+        };
+        if line == last.line || line >= self.lines.len() {
+            return;
+        }
+        let col = last.col.min(self.len_of_line(line));
+        self.extras.push((Pos::new(line, col), Pos::new(line, col)));
+        self.extras.sort_by_key(|(a, _)| (a.line, a.col));
+        self.extras.dedup();
+    }
+
+    /// Select the next occurrence of the current selection as another caret.
+    pub fn add_next_occurrence(&mut self) -> bool {
+        let Some(text) = self.selection().map(|_| self.selected_text()) else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        let after = self
+            .all_ranges()
+            .iter()
+            .map(|(_, e)| *e)
+            .max()
+            .unwrap_or(self.cursor);
+        let mut search = after;
+        for _ in 0..2 {
+            let Some(found) = self.find_after(&text, search) else {
+                break;
+            };
+            let end = Pos::new(found.line, found.col + text.chars().count());
+            let taken = self
+                .all_ranges()
+                .iter()
+                .any(|(s, _)| *s == found && Pos::new(s.line, s.col + text.chars().count()) == end);
+            if !taken {
+                self.extras.push((found, end));
+                self.extras.sort_by_key(|(a, _)| (a.line, a.col));
+                self.extras.dedup();
+                return true;
+            }
+            search = end;
+        }
+        false
+    }
+
+    /// Replace every caret's selection with `text`.
+    pub fn insert_all(&mut self, text: &str) {
+        let ranges = self.all_ranges();
+        let mut slots = Vec::with_capacity(ranges.len());
+        for (a, b) in ranges {
+            slots.push((offset_of(&self.lines, a), offset_of(&self.lines, b.max(a))));
+        }
+        self.apply_slots(&slots, text, EditKind::Insert);
+    }
+
+    /// Delete one character (or the selection) at every caret.
+    pub fn backspace_all(&mut self) {
+        let ranges = self.all_ranges();
+        let mut slots = Vec::with_capacity(ranges.len());
+        for (a, b) in ranges {
+            let start = offset_of(&self.lines, a);
+            let end = offset_of(&self.lines, b);
+            if start < end {
+                slots.push((start, end));
+            } else {
+                slots.push((prev_boundary(&self.lines, start), start));
+            }
+        }
+        self.apply_slots(&slots, "", EditKind::Delete);
+    }
+
+    /// Delete forward at every caret.
+    pub fn delete_all(&mut self) {
+        let ranges = self.all_ranges();
+        let mut slots = Vec::with_capacity(ranges.len());
+        for (a, b) in ranges {
+            let start = offset_of(&self.lines, a);
+            let end = offset_of(&self.lines, b);
+            if start < end {
+                slots.push((start, end));
+            } else {
+                slots.push((start, next_boundary(&self.lines, start)));
+            }
+        }
+        self.apply_slots(&slots, "", EditKind::Delete);
+    }
+
+    /// Rebuild the document applying `text` over each byte range in one step.
+    fn apply_slots(&mut self, slots: &[(usize, usize)], text: &str, kind: EditKind) {
+        if slots.is_empty() {
+            return;
+        }
+        let now = now_stamp();
+        self.snapshot(kind, now);
+        let flat = self.lines.join("\n");
+        let mut out = String::with_capacity(flat.len() + text.len() * slots.len());
+        let mut ends = Vec::with_capacity(slots.len());
+        let mut prev = 0usize;
+        let mut dropped = 0usize;
+        for &(start, end) in slots {
+            let start = start.min(flat.len());
+            let end = end.min(flat.len()).max(start);
+            if start < prev {
+                dropped += 1;
+                continue;
+            }
+            out.push_str(&flat[prev..start]);
+            out.push_str(text);
+            ends.push(out.len());
+            prev = end;
+        }
+        if dropped == slots.len() {
+            return;
+        }
+        out.push_str(&flat[prev..]);
+        self.lines = out.split('\n').map(|l| l.to_string()).collect();
+        self.touched();
+        let mut positions: Vec<Pos> = ends.iter().map(|&o| pos_of(&self.lines, o)).collect();
+        let primary = positions.pop().unwrap_or(self.cursor);
+        self.cursor = primary;
+        self.anchor = None;
+        self.extras = positions.into_iter().map(|p| (p, p)).collect();
+        self.want_col = None;
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(snap) = self.undo_stack.pop() else {
             return false;
@@ -1025,6 +1317,7 @@ impl Buffer {
         self.lines = snap.lines;
         self.cursor = self.clamp_pos(snap.cursor);
         self.anchor = snap.anchor;
+        self.extras.clear();
         self.dirty = true;
         self.rev += 1;
         self.last_kind = None;
@@ -1054,6 +1347,7 @@ impl Buffer {
         self.lines = snap.lines;
         self.cursor = self.clamp_pos(snap.cursor);
         self.anchor = snap.anchor;
+        self.extras.clear();
         self.dirty = true;
         self.rev += 1;
         self.last_kind = None;
@@ -1461,5 +1755,120 @@ three"
         assert_eq!(b.indent_unit, "\t");
         let b = Buffer::from_text(None, "  x\n  y");
         assert_eq!(b.indent_unit, "  ");
+    }
+
+    #[test]
+    fn a_second_caret_types_everywhere() {
+        let mut b = buf("let a = 1;
+let b = 2;");
+        b.set_cursor(Pos::new(0, 8), false);
+        b.add_caret(Pos::new(1, 8), false);
+        assert!(b.multi());
+        b.insert_all("x");
+        assert_eq!(
+            b.text(),
+            "let a = x1;
+let b = x2;"
+        );
+        assert_eq!(b.cursor, Pos::new(1, 9));
+        assert_eq!(b.extras, vec![(Pos::new(0, 9), Pos::new(0, 9))]);
+    }
+
+    #[test]
+    fn backspace_clears_every_caret() {
+        let mut b = buf("aa
+bb");
+        b.set_cursor(Pos::new(0, 1), false);
+        b.add_caret(Pos::new(1, 1), false);
+        b.backspace_all();
+        assert_eq!(
+            b.text(),
+            "a
+b"
+        );
+    }
+
+    #[test]
+    fn ctrl_d_accumulates_occurrences() {
+        let mut b = buf("foo bar foo baz foo");
+        b.set_cursor(Pos::new(0, 1), false);
+        b.select_word();
+        assert!(b.add_next_occurrence());
+        assert_eq!(b.extras.len(), 1);
+        assert!(b.add_next_occurrence());
+        assert_eq!(b.extras.len(), 2);
+        assert!(!b.add_next_occurrence());
+        b.insert_all("q");
+        assert_eq!(b.text(), "q bar q baz q");
+    }
+
+    #[test]
+    fn inserting_across_lines_keeps_carets_in_place() {
+        let mut b = buf("one
+two");
+        b.set_cursor(Pos::new(0, 3), false);
+        b.add_caret(Pos::new(1, 3), false);
+        b.insert_all(
+            "
+X",
+        );
+        assert_eq!(
+            b.text(),
+            "one
+X
+two
+X"
+        );
+        assert_eq!(b.cursor, Pos::new(3, 1));
+        assert_eq!(b.extras, vec![(Pos::new(1, 1), Pos::new(1, 1))]);
+    }
+
+    #[test]
+    fn movements_collapse_extra_carets() {
+        let mut b = buf("aa
+bb");
+        b.set_cursor(Pos::new(0, 1), false);
+        b.add_caret(Pos::new(1, 0), false);
+        b.clear_extras();
+        assert!(!b.multi());
+        assert_eq!(b.cursor, Pos::new(0, 1));
+    }
+
+    #[test]
+    fn selecting_every_occurrence_stops_at_the_end() {
+        let mut b = buf("x x x x");
+        b.set_cursor(Pos::new(0, 0), false);
+        b.select_word();
+        while b.add_next_occurrence() {}
+        assert_eq!(b.all_ranges().len(), 4);
+        assert!(b.pop_extra());
+        assert_eq!(b.all_ranges().len(), 3);
+    }
+
+    #[test]
+    fn replacing_the_whole_text_keeps_one_undo_step() {
+        let mut b = buf("fn  main( ) {  }");
+        b.replace_all_text(
+            "fn main() {}
+",
+        );
+        assert_eq!(
+            b.text(),
+            "fn main() {}
+"
+        );
+        assert!(b.undo());
+        assert_eq!(b.text(), "fn  main( ) {  }");
+    }
+
+    #[test]
+    fn typing_over_every_occurrence_replaces_them_all() {
+        let mut b = buf("aa aa aa aa");
+        b.set_cursor(Pos::new(0, 0), false);
+        b.select_word();
+        while b.add_next_occurrence() {}
+        assert_eq!(b.all_ranges().len(), 4);
+        b.insert_all("b");
+        assert_eq!(b.text(), "b b b b");
     }
 }

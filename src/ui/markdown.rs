@@ -256,6 +256,9 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
     ui.set_max_width(content_w);
     let blocks = parse_blocks(text);
     for (idx, block) in blocks.iter().enumerate() {
+        // Separators hang *between* blocks, never after the last one: a trailing
+        // gap would show up as a heavy bottom margin on cards and bubbles.
+        let last = idx + 1 == blocks.len();
         match block {
             Block::Paragraph(p) => {
                 render_inline(ui, p, theme, base_size, Color32::TRANSPARENT, wrap_w);
@@ -352,7 +355,9 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
                     ui.add_space(space::S);
                 }
                 table(ui, headers, rows, theme, wrap_w);
-                ui.add_space(space::S);
+                if !last {
+                    ui.add_space(space::S);
+                }
             }
             Block::Rule => {
                 ui.add_space(4.0);
@@ -364,7 +369,7 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
                 ui.add_space(4.0);
             }
         }
-        if matches!(block, Block::Paragraph(_)) {
+        if matches!(block, Block::Paragraph(_)) && !last {
             ui.add_space(space::S);
         }
     }

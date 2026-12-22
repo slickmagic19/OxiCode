@@ -1,5 +1,5 @@
 use crate::agent::{self, types::RunStatus, Cmd, Ev};
-use crate::config::Settings;
+use crate::config::{settings_diff, settings_patch, Settings, WorkspaceSettings};
 use crate::design;
 use crate::editor::{Buffer, Pos};
 use crate::fs_ops::{self, SearchHit};
@@ -21,10 +21,21 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 pub struct OxiApp {
+    /// The settings the app runs with: the user's file, overridden by the
+    /// open folder's `.oxicode/settings.json`.
     settings: Settings,
+    /// The user's own settings file, which is what `Settings::save` writes.
+    user_settings: Settings,
+    /// The open folder's sparse overrides, if any.
+    workspace_settings: WorkspaceSettings,
+    /// Which settings file the settings view is editing.
+    settings_scope: settings_view::Scope,
     workspace: Option<PathBuf>,
     index: Vec<String>,
     index_pending: bool,
+    /// Symbols across the workspace, filled by the index job for Ctrl+T.
+    ws_symbols: Vec<(String, String, usize)>,
+    ws_symbols_pending: bool,
     jobs_tx: Sender<JobResult>,
     jobs_rx: Receiver<JobResult>,
     open: Vec<OpenFile>,
@@ -89,6 +100,10 @@ pub struct OxiApp {
     saved_toast_at: Option<Instant>,
     /// When the Ctrl+K chord prefix was pressed, if it is still live.
     chord_at: Option<Instant>,
+    /// Tab being dragged along the strip, for reordering.
+    tab_drag: Option<usize>,
+    /// When the caret last moved, so saving it can wait for a pause.
+    caret_dirty_at: Option<Instant>,
     /// Zen mode hides the chrome; the pair is what it looked like before.
     zen: bool,
     zen_saved: (bool, bool),
@@ -109,6 +124,7 @@ enum DragEdge {
 enum JobResult {
     Index(Vec<String>),
     Search(Vec<SearchHit>),
+    Symbols(Vec<(String, String, usize)>),
 }
 
 use crate::ui::sidebar::{self, View as SidebarView};
@@ -117,6 +133,79 @@ use crate::ui::sidebar::{self, View as SidebarView};
 struct SecondPane {
     open: Vec<OpenFile>,
     active: Option<usize>,
+}
+
+/// Run the language's formatter over `text` and return what it produced.
+/// rustfmt reads stdin with `--emit stdout`; prettier takes a virtual filename
+/// so it picks the right parser.
+fn format_source(path: &std::path::Path, text: &str) -> Result<String, String> {
+    use crate::lang::Lang;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let (program, args): (&str, Vec<String>) = match crate::lang::detect(path) {
+        Lang::Rust => (
+            "rustfmt",
+            vec![
+                "--edition".into(),
+                "2021".into(),
+                "--emit".into(),
+                "stdout".into(),
+            ],
+        ),
+        Lang::JavaScript
+        | Lang::TypeScript
+        | Lang::Json
+        | Lang::Css
+        | Lang::Markdown
+        | Lang::Html => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            (
+                program_for_prettier(),
+                vec!["--stdin-filepath".into(), name],
+            )
+        }
+        _ => return Err("No formatter for this language".into()),
+    };
+
+    let mut child = Command::new(program)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| format!("{program} is not on PATH"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("{program} failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("{program} failed")
+        } else {
+            err
+        });
+    }
+    let formatted = String::from_utf8_lossy(&out.stdout).to_string();
+    if formatted.trim().is_empty() {
+        return Err(format!("{program} returned nothing"));
+    }
+    Ok(formatted)
+}
+
+/// prettier is a `.cmd` shim on Windows, so spawn the wrapper there.
+fn program_for_prettier() -> &'static str {
+    if cfg!(windows) {
+        "prettier.cmd"
+    } else {
+        "prettier"
+    }
 }
 
 /// Split a rect into two panes and the divider between them.
@@ -152,6 +241,15 @@ impl Toast {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum FoldAction {
+    Here,
+    UnfoldHere,
+    All,
+    UnfoldAll,
+    Level(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PromptKind {
     Rename,
     Delete,
@@ -165,7 +263,14 @@ struct FsPrompt {
 
 impl OxiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let settings = Settings::load();
+        let user_settings = Settings::load();
+        let workspace_settings = WorkspaceSettings::load(
+            user_settings
+                .initial_folder()
+                .as_deref()
+                .filter(|folder| folder.is_dir()),
+        );
+        let settings = workspace_settings.apply(&user_settings);
         theme::install_fonts(&cc.egui_ctx);
         if let Some(system) = cc.egui_ctx.system_theme() {
             theme::set_system_dark(system == egui::Theme::Dark);
@@ -184,11 +289,13 @@ impl OxiApp {
         let (ev_tx, agent_rx) = channel();
         let agent_cmd = agent::spawn(ev_tx);
         let mut app = Self {
-            settings_page: settings_view::Page::Appearance,
+            settings_page: settings_view::Page::TextEditor,
             updater: crate::update::Updater::new(),
             update_checked: false,
             saved_toast_at: None,
             chord_at: None,
+            tab_drag: None,
+            caret_dirty_at: None,
             zen: false,
             zen_saved: (true, true),
             fullscreen: false,
@@ -201,9 +308,14 @@ impl OxiApp {
             sidebar_width: design::clamp_sidebar_width(settings.sidebar_width),
             agent_width: design::clamp_agent_width(settings.agent_width),
             settings,
+            user_settings,
+            workspace_settings,
+            settings_scope: settings_view::Scope::default(),
             workspace: None,
             index: Vec::new(),
             index_pending: false,
+            ws_symbols: Vec::new(),
+            ws_symbols_pending: false,
             jobs_tx,
             jobs_rx,
             open: Vec::new(),
@@ -281,13 +393,26 @@ impl OxiApp {
                     }
                 }
             }
+            if app.settings.split_open {
+                if let Some(rel) = app.settings.split_file.clone() {
+                    let path = app.workspace.clone().unwrap_or_default().join(&rel);
+                    if path.is_file()
+                        && app
+                            .open
+                            .iter()
+                            .all(|f| f.buffer.path.as_deref() != Some(path.as_path()))
+                    {
+                        app.open_file_second(path);
+                    }
+                }
+            }
         }
         app
     }
 
     fn toggle_word_wrap(&mut self) {
         self.settings.word_wrap = !self.settings.word_wrap;
-        self.settings.save();
+        self.save_user_settings();
         self.toast(
             if self.settings.word_wrap {
                 "Word wrap on"
@@ -501,6 +626,26 @@ _Exported from OxiCode_
             && (!self.settings.notify_only_unfocused || !self.window_focused)
     }
 
+    /// The volume each notification is played at, or the default 80 %.
+    fn sound_volume(&self) -> f32 {
+        self.settings.sound_volume.unwrap_or(0.8).clamp(0.0, 1.0)
+    }
+
+    /// Play the sound configured for a notification kind, unless sounds are
+    /// switched off.
+    fn play_sound(&mut self, kind: crate::notify::Kind) {
+        if !self.settings.notification_sound {
+            return;
+        }
+        let pick = match kind {
+            crate::notify::Kind::Complete => self.settings.sound_complete.as_deref(),
+            crate::notify::Kind::Approval => self.settings.sound_approval.as_deref(),
+            crate::notify::Kind::Error => self.settings.sound_error.as_deref(),
+            crate::notify::Kind::Alert => self.settings.sound_alert.as_deref(),
+        };
+        crate::notify::play_kind(kind, pick, self.sound_volume());
+    }
+
     fn ping_window(&mut self) {
         if !self.window_focused {
             self.attention = true;
@@ -554,6 +699,8 @@ _Exported from OxiCode_
         self.active = None;
         self.tree = TreeState::default();
         self.index.clear();
+        self.ws_symbols.clear();
+        self.ws_symbols_pending = false;
         self.search = SearchState::default();
         self.git = crate::ui::git_view::GitUi::default();
         if self.terminal.visible {
@@ -564,7 +711,7 @@ _Exported from OxiCode_
             self.settings.remember_folder(&root);
             self.settings.open_files.clear();
             self.settings.active_file = None;
-            self.settings.save();
+            self.save_user_settings();
         }
         self.settings.sidebar_open = self.sidebar_open;
         self.index_pending = false;
@@ -572,9 +719,60 @@ _Exported from OxiCode_
             root: root.clone(),
             kilo_bin: self.settings.kilo_bin.clone(),
         });
+        self.load_workspace_settings(Some(root.as_path()));
+        self.reload_agent();
+        // Warm the symbol index so F12 and Ctrl+T answer on the first press.
+        self.ensure_workspace_symbols();
         if remember {
             self.toast(format!("Opened {}", root.display()), false);
         }
+    }
+
+    /// Fill the workspace symbol list once: read every indexed file whose size
+    /// is sane and pull out its definitions.
+    fn ensure_workspace_symbols(&mut self) {
+        if self.ws_symbols_pending || !self.ws_symbols.is_empty() || self.workspace.is_none() {
+            return;
+        }
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        self.ws_symbols_pending = true;
+        let tx = self.jobs_tx.clone();
+        std::thread::spawn(move || {
+            let files = fs_ops::index_files(&root, fs_ops::MAX_INDEX_FILES);
+            let mut out = Vec::new();
+            for rel in files.iter().take(6000) {
+                let path = root.join(rel);
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                if meta.len() > 400_000 {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let lines: Vec<&str> = text.lines().collect();
+                for (name, line) in palette::file_symbols_for(&path, &lines) {
+                    out.push((name.trim().to_string(), rel.clone(), line));
+                }
+                if out.len() > 60_000 {
+                    break;
+                }
+            }
+            let _ = tx.send(JobResult::Symbols(out));
+        });
+    }
+
+    /// Clear the agent panel back to its boot state, so switching folders
+    /// shows the new workspace's agent immediately instead of the old
+    /// transcript while the kernel restarts underneath.
+    fn reload_agent(&mut self) {
+        self.agent = AgentData::default();
+        self.agent.status = crate::agent::AgentStatus::Starting;
+        self.agent_ui = AgentUi::new();
+        self.agent_ui.stick_bottom = true;
     }
 
     fn ensure_index(&mut self) {
@@ -616,6 +814,9 @@ _Exported from OxiCode_
         col: Option<usize>,
         preview: bool,
     ) {
+        // Settings has no tab of its own yet, so opening a file leaves it the
+        // way switching to a file tab leaves the settings tab in VS Code.
+        self.settings_open = false;
         let preview = preview && self.settings.preview_tabs;
         if let Some(idx) = self
             .open
@@ -650,6 +851,7 @@ _Exported from OxiCode_
                 let buffer = Buffer::from_text(Some(path.clone()), &text);
                 let mut tab = OpenFile::new(buffer);
                 tab.preview = preview;
+                self.restore_folds(&mut tab);
                 self.place_tab(tab);
                 if let Some(idx) = self.active {
                     if let Some(line) = line {
@@ -693,6 +895,147 @@ _Exported from OxiCode_
         }
     }
 
+    /// Workspace-relative key for a tab's path, matching the ones settings use.
+    fn rel_key(&self, path: &std::path::Path) -> String {
+        match self
+            .workspace
+            .as_ref()
+            .and_then(|r| path.strip_prefix(r).ok())
+        {
+            Some(rel) => rel.to_string_lossy().replace('\\', "/"),
+            None => path.to_string_lossy().replace('\\', "/"),
+        }
+    }
+
+    /// Put back the collapsed regions and caret saved for this file, if any.
+    fn restore_folds(&self, tab: &mut OpenFile) {
+        let Some(path) = tab.buffer.path.clone() else {
+            return;
+        };
+        let key = self.rel_key(&path);
+        if let Some(saved) = self.settings.folded.get(&key) {
+            tab.view.folds.ensure(&tab.buffer);
+            tab.view.folds.restore(saved);
+            let _ = tab.view.folds.take_dirty();
+        }
+        if let Some(saved) = self.settings.caret.get(&key) {
+            if let (Some(&line), Some(&col), Some(&scroll)) =
+                (saved.first(), saved.get(1), saved.get(2))
+            {
+                let line = line.min(tab.buffer.line_count().saturating_sub(1));
+                let col = col.min(tab.buffer.len_of_line(line));
+                tab.buffer.cursor = Pos::new(line, col);
+                tab.view.scroll_y = scroll as f32;
+                tab.view.seen_cursor = Some(tab.buffer.cursor);
+            }
+        }
+    }
+
+    /// Remember where the caret sits in every open tab. Written a beat after
+    /// the last move so typing does not write settings on every keystroke.
+    fn remember_carets(&mut self) {
+        let mut map = std::collections::BTreeMap::new();
+        let paths: Vec<(String, usize, usize, f32)> = self
+            .open
+            .iter()
+            .chain(
+                self.second
+                    .as_ref()
+                    .map(|p| p.open.iter())
+                    .into_iter()
+                    .flatten(),
+            )
+            .filter_map(|f| {
+                let path = f.buffer.path.clone()?;
+                Some((
+                    self.rel_key(&path),
+                    f.buffer.cursor.line,
+                    f.buffer.cursor.col,
+                    f.view.scroll_y,
+                ))
+            })
+            .collect();
+        for (key, line, col, scroll) in paths {
+            map.insert(key, vec![line, col, scroll.max(0.0) as usize]);
+        }
+        if map == self.settings.caret {
+            self.caret_dirty_at = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        let since = *self.caret_dirty_at.get_or_insert(now);
+        if now.duration_since(since) < Duration::from_millis(1200) {
+            return;
+        }
+        self.settings.caret = map;
+        self.save_user_settings();
+        self.caret_dirty_at = None;
+    }
+
+    /// Save the collapsed regions of every open tab, so folds survive a restart.
+    fn persist_folds(&mut self) {
+        let mut folded = std::collections::BTreeMap::new();
+        let mut dirty = false;
+        for file in self.open.iter_mut().chain(
+            self.second
+                .as_mut()
+                .map(|p| p.open.iter_mut())
+                .into_iter()
+                .flatten(),
+        ) {
+            let Some(path) = file.buffer.path.clone() else {
+                continue;
+            };
+            let key = match self
+                .workspace
+                .as_ref()
+                .and_then(|r| path.strip_prefix(r).ok())
+            {
+                Some(rel) => rel.to_string_lossy().replace('\\', "/"),
+                None => path.to_string_lossy().replace('\\', "/"),
+            };
+            if file.view.folds.take_dirty() {
+                dirty = true;
+            }
+            let lines = file.view.folds.folded_lines();
+            if !lines.is_empty() {
+                folded.insert(key, lines);
+            }
+        }
+        if !dirty {
+            return;
+        }
+        self.settings.folded = folded;
+        self.save_user_settings();
+    }
+
+    /// Persist whether the editor is split and what the second pane showed, so
+    /// the sidebar's layout comes back after a restart.
+    fn remember_split(&mut self) {
+        let (open, file) = match self.second.as_ref() {
+            Some(pane) => {
+                let idx = pane
+                    .active
+                    .or(if pane.open.is_empty() { None } else { Some(0) });
+                let file = idx
+                    .and_then(|i| pane.open.get(i))
+                    .and_then(|f| f.buffer.path.clone())
+                    .map(|p| self.rel_key(&p));
+                (
+                    pane.open.is_empty() && pane.active.is_none() || !pane.open.is_empty(),
+                    file,
+                )
+            }
+            None => (false, None),
+        };
+        if self.settings.split_open == open && self.settings.split_file == file {
+            return;
+        }
+        self.settings.split_open = open;
+        self.settings.split_file = file;
+        self.save_user_settings();
+    }
+
     fn remember_open_files(&mut self) {
         let Some(root) = self.workspace.clone() else {
             return;
@@ -716,7 +1059,7 @@ _Exported from OxiCode_
                     .map(|r| r.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_else(|_| p.to_string_lossy().to_string())
             });
-        self.settings.save();
+        self.save_user_settings();
     }
 
     fn save_tab(&mut self, idx: usize) -> bool {
@@ -729,6 +1072,15 @@ _Exported from OxiCode_
         let Some(path) = file.buffer.path.clone() else {
             return false;
         };
+        if self.settings.format_on_save && file.buffer.dirty {
+            let formatted = {
+                let text = file.buffer.text();
+                format_source(&path, &text)
+            };
+            if let Ok(text) = formatted {
+                file.buffer.replace_all_text(&text);
+            }
+        }
         match fs_ops::write_text(&path, &file.buffer.text()) {
             Ok(()) => {
                 file.buffer.mark_saved();
@@ -784,10 +1136,34 @@ _Exported from OxiCode_
             egui::Key::S => self.save_all(),
             egui::Key::W => self.close_all_tabs(),
             egui::Key::Z => self.toggle_zen(),
+            egui::Key::Num0 => self.fold_active(FoldAction::All),
+            egui::Key::Num1 => self.fold_active(FoldAction::Level(1)),
+            egui::Key::Num2 => self.fold_active(FoldAction::Level(2)),
+            egui::Key::Num3 => self.fold_active(FoldAction::Level(3)),
+            egui::Key::Num4 => self.fold_active(FoldAction::Level(4)),
+            egui::Key::Num5 => self.fold_active(FoldAction::Level(5)),
+            egui::Key::Num6 => self.fold_active(FoldAction::Level(6)),
+            egui::Key::Num7 => self.fold_active(FoldAction::Level(7)),
+            egui::Key::J => self.fold_active(FoldAction::UnfoldAll),
             egui::Key::F => self.close_folder(),
             egui::Key::R => self.open_palette(PaletteMode::Commands),
             egui::Key::O => self.choose_folder(),
             _ => {}
+        }
+    }
+
+    fn fold_active(&mut self, action: FoldAction) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let line = self.open[idx].buffer.cursor.line;
+        let folds = &mut self.open[idx].view.folds;
+        match action {
+            FoldAction::Here => folds.fold_here(line),
+            FoldAction::UnfoldHere => folds.unfold_here(line),
+            FoldAction::All => folds.fold_all(),
+            FoldAction::UnfoldAll => folds.unfold_all(),
+            FoldAction::Level(depth) => folds.fold_level(depth),
         }
     }
 
@@ -922,6 +1298,9 @@ _Exported from OxiCode_
         if mode == PaletteMode::Files {
             self.ensure_index();
         }
+        if mode == PaletteMode::Workspace {
+            self.ensure_workspace_symbols();
+        }
         self.palette.open = true;
         self.palette.mode = mode;
         self.palette.query.clear();
@@ -941,6 +1320,10 @@ _Exported from OxiCode_
                     self.search.results = hits;
                     self.search.running = false;
                 }
+                JobResult::Symbols(found) => {
+                    self.ws_symbols = found;
+                    self.ws_symbols_pending = false;
+                }
             }
         }
     }
@@ -950,6 +1333,12 @@ _Exported from OxiCode_
             match ev {
                 Ev::Status(status) => {
                     let was_ready = self.agent.ready();
+                    if was_ready && !matches!(status, crate::agent::AgentStatus::Ready { .. }) {
+                        // The kernel dropped out from under an open session.
+                        if self.wants_notification() {
+                            self.play_sound(crate::notify::Kind::Alert);
+                        }
+                    }
                     self.agent.status = status;
                     if !was_ready && self.agent.ready() {
                         if self.settings.model.is_none() {
@@ -1098,9 +1487,7 @@ _Exported from OxiCode_
                             };
                             self.toast(what.clone(), false);
                             crate::notify::toast("OxiCode", &what);
-                            if self.settings.notification_sound {
-                                crate::notify::play();
-                            }
+                            self.play_sound(crate::notify::Kind::Approval);
                             self.ping_window();
                         }
                         self.agent.permissions.push(card);
@@ -1123,9 +1510,7 @@ _Exported from OxiCode_
                         if finished && self.wants_notification() {
                             self.toast("Agent run finished".to_string(), false);
                             crate::notify::toast("OxiCode", "Agent run finished");
-                            if self.settings.notification_sound {
-                                crate::notify::play();
-                            }
+                            self.play_sound(crate::notify::Kind::Complete);
                             self.ping_window();
                         }
                     }
@@ -1138,7 +1523,11 @@ _Exported from OxiCode_
                 }
                 Ev::Error(err) => {
                     self.agent.error = Some(err.clone());
-                    self.toast(err, true);
+                    self.toast(err.clone(), true);
+                    if self.wants_notification() {
+                        self.play_sound(crate::notify::Kind::Error);
+                        self.ping_window();
+                    }
                 }
             }
         }
@@ -1407,7 +1796,7 @@ _Exported from OxiCode_
                     } else {
                         self.settings.pinned_sessions.push(id);
                     }
-                    self.settings.save();
+                    self.save_user_settings();
                 }
                 AgentAction::RenameSession(id) => {
                     let current = self
@@ -1464,15 +1853,15 @@ _Exported from OxiCode_
                     } else {
                         Some(m.choice())
                     };
-                    self.settings.save();
+                    self.save_user_settings();
                 }
                 AgentAction::SetReasoning(variant) => {
                     self.settings.reasoning = variant;
-                    self.settings.save();
+                    self.save_user_settings();
                 }
                 AgentAction::SetAgent(name) => {
                     self.settings.agent = Some(name);
-                    self.settings.save();
+                    self.save_user_settings();
                 }
                 AgentAction::ClearError => self.agent.error = None,
                 AgentAction::OpenSettings => self.settings_open = true,
@@ -1536,7 +1925,21 @@ _Exported from OxiCode_
                 self.chord_at = None;
             }
         }
-        if (cmd && shift && pressed(egui::Key::P)) || pressed(egui::Key::F1) {
+        if pressed(egui::Key::F12) {
+            if shift {
+                self.find_references();
+            } else {
+                self.goto_definition();
+            }
+        }
+        if alt && shift && pressed(egui::Key::F) {
+            self.format_active();
+        }
+        if cmd && pressed(egui::Key::T) {
+            self.open_palette(PaletteMode::Workspace);
+        } else if cmd && shift && pressed(egui::Key::O) {
+            self.open_palette(PaletteMode::Symbols);
+        } else if (cmd && shift && pressed(egui::Key::P)) || pressed(egui::Key::F1) {
             self.open_palette(PaletteMode::Commands);
         } else if cmd && pressed(egui::Key::P) {
             self.open_palette(PaletteMode::Files);
@@ -1572,7 +1975,16 @@ _Exported from OxiCode_
         if cmd && !shift && pressed(egui::Key::G) {
             self.goto = Some(String::new());
         }
-        if cmd && pressed(egui::Key::O) {
+        if cmd && (pressed(egui::Key::Equals) || pressed(egui::Key::Plus)) {
+            self.zoom_font(1.0);
+        }
+        if cmd && pressed(egui::Key::Minus) {
+            self.zoom_font(-1.0);
+        }
+        if cmd && pressed(egui::Key::Num0) {
+            self.zoom_font(-1000.0);
+        }
+        if cmd && !shift && pressed(egui::Key::O) {
             self.choose_folder();
         }
         if cmd && shift && pressed(egui::Key::S) {
@@ -1743,7 +2155,7 @@ _Exported from OxiCode_
                 };
                 if crate::ui::menu_item(ui, theme, label, "", true) {
                     self.settings.autosave = !autosave;
-                    self.settings.save();
+                    self.save_user_settings();
                     self.toast(
                         format!("Auto Save {}", if autosave { "off" } else { "on" }),
                         false,
@@ -1992,7 +2404,7 @@ _Exported from OxiCode_
                             true,
                         ) {
                             self.settings.split_below = !below;
-                            self.settings.save();
+                            self.save_user_settings();
                             ui.close();
                         }
                     });
@@ -2026,6 +2438,23 @@ _Exported from OxiCode_
                 crate::ui::menu_item(ui, theme, "Output", "Ctrl+Shift+U", false);
                 crate::ui::menu_item(ui, theme, "Debug Console", "Ctrl+Shift+Y", false);
                 crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Fold Region", "Ctrl+Shift+[", true) {
+                    self.fold_active(FoldAction::Here);
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Unfold Region", "Ctrl+Shift+]", true) {
+                    self.fold_active(FoldAction::UnfoldHere);
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Fold All", "Ctrl+K Ctrl+0", true) {
+                    self.fold_active(FoldAction::All);
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Unfold All", "Ctrl+K Ctrl+J", true) {
+                    self.fold_active(FoldAction::UnfoldAll);
+                    ui.close();
+                }
+                crate::ui::menu_gap(ui);
                 let wrap = self.settings.word_wrap;
                 if crate::ui::menu_item(
                     ui,
@@ -2051,11 +2480,24 @@ _Exported from OxiCode_
                     self.open_palette(PaletteMode::Files);
                     ui.close();
                 }
-                crate::ui::menu_item(ui, theme, "Go to Symbol in Workspace…", "Ctrl+T", false);
+                if crate::ui::menu_item(ui, theme, "Go to Symbol in Workspace…", "Ctrl+T", true) {
+                    self.open_palette(PaletteMode::Workspace);
+                    ui.close();
+                }
                 crate::ui::menu_gap(ui);
-                crate::ui::menu_item(ui, theme, "Go to Symbol in Editor…", "Ctrl+Shift+O", false);
-                crate::ui::menu_item(ui, theme, "Go to Definition", "F12", false);
-                crate::ui::menu_item(ui, theme, "Go to References", "Shift+F12", false);
+                if crate::ui::menu_item(ui, theme, "Go to Symbol in Editor…", "Ctrl+Shift+O", true)
+                {
+                    self.open_palette(PaletteMode::Symbols);
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Go to Definition", "F12", true) {
+                    self.goto_definition();
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Go to References", "Shift+F12", true) {
+                    self.find_references();
+                    ui.close();
+                }
                 crate::ui::menu_gap(ui);
                 if crate::ui::menu_item(ui, theme, "Go to Line/Column…", "Ctrl+G", true) {
                     self.goto = Some(String::new());
@@ -2145,7 +2587,7 @@ _Exported from OxiCode_
                 }
                 if crate::ui::menu_item(ui, theme, "About OxiCode", "", true) {
                     self.settings_open = true;
-                    self.settings_page = settings_view::Page::About;
+                    self.settings_page = settings_view::Page::Application;
                     ui.close();
                 }
             });
@@ -2249,6 +2691,108 @@ _Exported from OxiCode_
         self.ensure_title(&egui::Context::default());
     }
 
+    /// The word the caret sits on or beside, for F12 and Shift+F12.
+    fn word_at_caret(&self) -> Option<String> {
+        let file = self.active.and_then(|idx| self.open.get(idx))?;
+        let line = file.buffer.line(file.buffer.cursor.line);
+        let chars: Vec<char> = line.chars().collect();
+        let mut start = file.buffer.cursor.col.min(chars.len());
+        while start > 0 && crate::util::is_word_char(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = file.buffer.cursor.col.min(chars.len());
+        while end < chars.len() && crate::util::is_word_char(chars[end]) {
+            end += 1;
+        }
+        if start == end {
+            return None;
+        }
+        let word: String = chars[start..end].iter().collect();
+        if word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Some(word)
+    }
+
+    /// F12: jump to the workspace definition of the word under the caret.
+    fn goto_definition(&mut self) {
+        let Some(word) = self.word_at_caret() else {
+            return;
+        };
+        if self.ws_symbols.is_empty() {
+            self.ensure_workspace_symbols();
+            self.toast("Indexing symbols — try again in a moment", false);
+            return;
+        }
+        let current = self
+            .active
+            .and_then(|idx| self.open.get(idx))
+            .and_then(|f| f.buffer.path.clone())
+            .map(|p| self.rel_key(&p));
+        let mut hits: Vec<(String, String, usize)> = self
+            .ws_symbols
+            .iter()
+            .filter(|(name, _, _)| name == &word)
+            .cloned()
+            .collect();
+        if hits.is_empty() {
+            self.toast(format!("No definition found for {word}"), true);
+            return;
+        }
+        hits.sort_by_key(|(_, path, line)| {
+            let same = current.as_deref() != Some(path.as_str());
+            (same, path.clone(), *line)
+        });
+        if let Some(root) = self.workspace.clone() {
+            let (_, path, line) = hits[0].clone();
+            self.open_file(root.join(path), Some(line), Some(1));
+        }
+    }
+
+    /// Shift+F12: list the word's uses in the search pane.
+    fn find_references(&mut self) {
+        let Some(word) = self.word_at_caret() else {
+            return;
+        };
+        self.search.query = word;
+        self.search.case = true;
+        self.search.whole_word = true;
+        self.sidebar_open = true;
+        self.set_sidebar_view(SidebarView::Search);
+        self.run_search();
+    }
+
+    /// Shift+Alt+F: format the focused buffer in place.
+    fn format_active(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let Some(path) = self.open[idx].buffer.path.clone() else {
+            self.toast("Save the file before formatting it", true);
+            return;
+        };
+        match format_source(&path, &self.open[idx].buffer.text()) {
+            Ok(text) => {
+                self.open[idx].buffer.replace_all_text(&text);
+                self.toast("Formatted", false);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// Ctrl+= / Ctrl+- / Ctrl+0: step the editor font, `-1000` resets it.
+    fn zoom_font(&mut self, delta: f32) {
+        let next = if delta <= -1000.0 {
+            12.5
+        } else {
+            (self.settings.mono_size + delta).clamp(10.0, 22.0)
+        };
+        if (next - self.settings.mono_size).abs() > f32::EPSILON {
+            self.settings.mono_size = next;
+            self.save_user_settings();
+        }
+    }
+
     fn toggle_fullscreen(&mut self) {
         self.fullscreen = !self.fullscreen;
         // The viewport command needs the live context; handle_shortcuts has it,
@@ -2301,11 +2845,14 @@ _Exported from OxiCode_
     }
 
     fn handle_palette(&mut self, ctx: &egui::Context) {
+        let symbols = self.active_symbols();
         if let Some(action) = palette::show(
             ctx,
             &mut self.palette,
             &self.index,
             &self.settings.recent_files,
+            &symbols,
+            &self.ws_symbols,
             theme::active(),
         ) {
             match action {
@@ -2315,7 +2862,35 @@ _Exported from OxiCode_
                     }
                 }
                 PaletteAction::Command(cmd) => self.run_command(cmd),
+                PaletteAction::GotoLine(line) => {
+                    if let Some(idx) = self.active {
+                        self.goto(idx, line, 1);
+                    }
+                }
+                PaletteAction::GotoInFile(path, line) => {
+                    if let Some(root) = self.workspace.clone() {
+                        self.open_file(root.join(path), Some(line), Some(1));
+                    }
+                }
             }
+        }
+    }
+
+    /// Symbols of the focused editor, rebuilt only while the palette is open on
+    /// them so an idle editor costs nothing.
+    fn active_symbols(&self) -> Vec<(String, usize)> {
+        if self.palette.mode != PaletteMode::Symbols {
+            return Vec::new();
+        }
+        let Some(file) = self.active.and_then(|idx| self.open.get(idx)) else {
+            return Vec::new();
+        };
+        let lines: Vec<&str> = (0..file.buffer.line_count())
+            .map(|i| file.buffer.line(i))
+            .collect();
+        match file.buffer.path.as_deref() {
+            Some(path) => palette::file_symbols_for(path, &lines),
+            None => palette::file_symbols(&lines),
         }
     }
 
@@ -2327,6 +2902,10 @@ _Exported from OxiCode_
             C::SaveAll => self.save_all(),
             C::ReopenTab => self.reopen_closed(),
             C::GotoLine => self.goto = Some(String::new()),
+            C::GotoSymbol => self.open_palette(PaletteMode::Symbols),
+            C::GotoDefinition => self.goto_definition(),
+            C::FindReferences => self.find_references(),
+            C::FormatDocument => self.format_active(),
             C::FindInFile => {
                 if let Some(idx) = self.active {
                     self.open[idx].view.find_open = true;
@@ -2345,6 +2924,10 @@ _Exported from OxiCode_
             C::TrimWhitespace => self.trim_active(),
             C::CommentLines => self.comment_active(true),
             C::UncommentLines => self.comment_active(false),
+            C::FoldRegion => self.fold_active(FoldAction::Here),
+            C::UnfoldRegion => self.fold_active(FoldAction::UnfoldHere),
+            C::FoldAll => self.fold_active(FoldAction::All),
+            C::UnfoldAll => self.fold_active(FoldAction::UnfoldAll),
             C::ToggleComment => {
                 if let Some(idx) = self.active {
                     self.open[idx].buffer.toggle_comment();
@@ -2367,7 +2950,11 @@ _Exported from OxiCode_
                 }
             }
             C::CloseTab => {
-                if let Some(idx) = self.active {
+                // Settings is a tab of its own: close it before the files
+                // underneath, the way VS Code does.
+                if self.settings_open {
+                    self.settings_open = false;
+                } else if let Some(idx) = self.active {
                     self.request_close(idx);
                 }
             }
@@ -2382,7 +2969,7 @@ _Exported from OxiCode_
             }
             C::ToggleFullAuto => {
                 self.settings.full_auto = !self.settings.full_auto;
-                self.settings.save();
+                self.save_user_settings();
                 self.toast(
                     format!(
                         "Full auto approvals {}",
@@ -2391,7 +2978,7 @@ _Exported from OxiCode_
                     false,
                 );
             }
-            C::Settings => self.settings_open = true,
+            C::Settings => self.settings_open = !self.settings_open,
             C::NewSession => {
                 self.agent_open = true;
                 self.agent_cmd.send(Cmd::NewSession);
@@ -2454,22 +3041,9 @@ _Exported from OxiCode_
         let rect = ui.max_rect();
         let cy = rect.center().y;
 
+        // The OS title already names the app, so the bar opens straight on the
+        // menu.
         let mut x = rect.left() + space::L;
-        let logo = egui::Rect::from_min_size(pos2(x, cy - 9.0), vec2(18.0, 18.0));
-        icons::logo(ui.painter(), logo, theme::active().text);
-        x += 18.0 + space::S;
-        let galley = ui.painter().layout_no_wrap(
-            "OxiCode".to_owned(),
-            theme::ui_medium(13.0),
-            theme::active().text,
-        );
-        let title_w = galley.size().x;
-        ui.painter().galley(
-            pos2(x, cy - galley.size().y * 0.5),
-            galley,
-            theme::active().text,
-        );
-        x += title_w + space::M;
 
         // Right-hand controls.
         let icon = 28.0;
@@ -2670,11 +3244,19 @@ _Exported from OxiCode_
                 .max_rect(rail_rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        if let Some(view) = sidebar::rail(&mut rail_ui, self.sidebar_view, theme) {
+        let (view, rail_event) = sidebar::rail(
+            &mut rail_ui,
+            self.sidebar_view,
+            theme,
+            &self.settings.recent_folders,
+        );
+        if let Some(view) = view {
             self.set_sidebar_view(view);
         }
-        if sidebar::take_open_folder(ui.ctx()) {
-            self.choose_folder();
+        match rail_event {
+            Some(sidebar::RailEvent::OpenFolder) => self.choose_folder(),
+            Some(sidebar::RailEvent::OpenRecent(path)) => self.set_workspace(path, true),
+            None => {}
         }
 
         let body =
@@ -2973,6 +3555,7 @@ _Exported from OxiCode_
                     let mut pin: Option<usize> = None;
                     let mut move_other: Option<usize> = None;
                     let mut split = false;
+                    let mut tab_rects: Vec<egui::Rect> = Vec::with_capacity(self.open.len());
                     for (idx, file) in self.open.iter().enumerate() {
                         let active = self.active == Some(idx);
                         let name = file
@@ -2984,11 +3567,23 @@ _Exported from OxiCode_
                             .unwrap_or_else(|| "Untitled".into());
                         let dirty = file.buffer.dirty;
                         let width = design::tab_width(&name);
-                        let (rect, resp) =
-                            ui.allocate_exact_size(vec2(width, space::TAB), Sense::click());
+                        let (rect, resp) = ui
+                            .allocate_exact_size(vec2(width, space::TAB), Sense::click_and_drag());
+                        tab_rects.push(rect);
+                        if resp.drag_started() || (resp.dragged() && self.tab_drag == Some(idx)) {
+                            self.tab_drag = Some(idx);
+                        }
                         let resp = resp.on_hover_text(&name);
                         if resp.middle_clicked() {
                             close = Some(idx);
+                        }
+                        if self.tab_drag == Some(idx) {
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(0),
+                                Stroke::new(1.0, theme::active().accent),
+                                egui::StrokeKind::Inside,
+                            );
                         }
                         let abs = file.buffer.path.clone();
                         resp.context_menu(|ui| {
@@ -3167,7 +3762,38 @@ _Exported from OxiCode_
                             }
                         }
                         if resp.clicked() {
-                            self.active = Some(idx);
+                            if ui.input(|i| i.modifiers.command) && self.second.is_some() {
+                                move_other = Some(idx);
+                            } else {
+                                self.active = Some(idx);
+                            }
+                        }
+                    }
+                    // Finish a tab drag: drop it into the slot under the pointer.
+                    if let Some(from) = self.tab_drag {
+                        if ui.input(|i| i.pointer.any_released()) {
+                            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                                let to = tab_rects
+                                    .iter()
+                                    .position(|r| p.x < r.center().x)
+                                    .unwrap_or(tab_rects.len().saturating_sub(1));
+                                let to = if to > from { to - 1 } else { to };
+                                if to != from && from < self.open.len() {
+                                    let tab = self.open.remove(from);
+                                    let to = to.min(self.open.len());
+                                    self.open.insert(to, tab);
+                                    if let Some(active) = self.active {
+                                        self.active = Some(match active {
+                                            a if a == from => to,
+                                            a if from < a && to >= a => a - 1,
+                                            a if from > a && to <= a => a + 1,
+                                            a => a,
+                                        });
+                                    }
+                                    self.remember_open_files();
+                                }
+                            }
+                            self.tab_drag = None;
                         }
                     }
                     if split {
@@ -3226,11 +3852,9 @@ _Exported from OxiCode_
 
         match self.second.as_ref() {
             Some(other) if other.open.is_empty() => {
-                if self.second_had_tabs {
-                    self.second = None;
-                    self.open_on_right = false;
-                    self.second_had_tabs = false;
-                }
+                self.second = None;
+                self.open_on_right = false;
+                self.second_had_tabs = false;
             }
             Some(_) => self.second_had_tabs = true,
             None => self.second_had_tabs = false,
@@ -3238,23 +3862,14 @@ _Exported from OxiCode_
     }
 
     fn editor_area(&mut self, ui: &mut Ui) {
+        if self.settings_open {
+            self.settings_surface(ui);
+            return;
+        }
         self.collapse_empty_panes();
         let second_empty = self.second.as_ref().is_none_or(|p| p.open.is_empty());
         if self.open.is_empty() && second_empty {
-            let action = welcome::show(
-                ui,
-                &self.settings,
-                theme::active(),
-                self.workspace.is_some(),
-            );
-            if let Some(action) = action {
-                match action {
-                    welcome::WelcomeAction::OpenFolder => self.choose_folder(),
-                    welcome::WelcomeAction::OpenRecent(path) => self.set_workspace(path, true),
-                    welcome::WelcomeAction::OpenSettings => self.settings_open = true,
-                    welcome::WelcomeAction::OpenPalette => self.open_palette(PaletteMode::Files),
-                }
-            }
+            welcome::show(ui, theme::active());
             return;
         }
 
@@ -3281,6 +3896,103 @@ _Exported from OxiCode_
         self.split_divider(ui, divider, below, rect);
         if std::mem::take(&mut self.want_second_focus) {
             self.focus_second();
+        }
+    }
+
+    /// Path and symbol trail above the editor: `src › ui › app.rs › OxiApp › menu_bar`.
+    /// Symbol crumbs jump to their line; path crumbs are just orientation.
+    fn breadcrumbs(&mut self, ui: &mut Ui, idx: usize) {
+        let theme = theme::active();
+        let (rel, line, chain) = {
+            let Some(file) = self.open.get(idx) else {
+                return;
+            };
+            let Some(path) = file.buffer.path.clone() else {
+                return;
+            };
+            let line = file.buffer.cursor.line;
+            let mut chain: Vec<usize> = file.view.folds.ancestors(line);
+            if palette::header_name(file.buffer.line(line)).is_some() {
+                chain.push(line);
+            }
+            (self.rel_key(&path), line, chain)
+        };
+        let mut crumbs: Vec<(String, Option<usize>)> = Vec::new();
+        for part in rel.split('/').filter(|p| !p.is_empty()) {
+            crumbs.push((part.to_string(), None));
+        }
+        for at in chain {
+            if let Some(file) = self.open.get(idx) {
+                if let Some(name) = palette::header_name(file.buffer.line(at)) {
+                    crumbs.push((name, Some(at)));
+                }
+            }
+        }
+        let _ = line;
+        if crumbs.is_empty() {
+            return;
+        }
+
+        const H: f32 = 22.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, theme.panel);
+        // Live click targets only while the pointer is on the strip; the rest
+        // of the time the crumbs are plain painting.
+        let live = ui.rect_contains_pointer(rect);
+        let font = theme::ui_font(11.0);
+        let mut x = rect.left() + space::M;
+        let mut jump: Option<usize> = None;
+        for (i, (label, target)) in crumbs.iter().enumerate() {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.clone(), font.clone(), theme.text_dim);
+            let w = galley.size().x;
+            if x + w > rect.right() - space::M {
+                break;
+            }
+            let item = egui::Rect::from_min_size(
+                pos2(x, rect.top() + (H - galley.size().y) * 0.5),
+                vec2(w, galley.size().y),
+            );
+            let sense = if live { Sense::click() } else { Sense::hover() };
+            let resp = ui.interact(item, ui.make_persistent_id(("crumb", idx, i)), sense);
+            // One layout per crumb; only the hovered one is laid out again in
+            // the brighter colour, so an idle strip stays cheap.
+            let color = match target {
+                Some(_) if resp.hovered() => theme.text,
+                Some(_) => theme.text_dim,
+                None => theme.text_faint,
+            };
+            if color == theme.text_dim {
+                ui.painter().galley(item.min, galley, color);
+            } else {
+                let galley = ui
+                    .painter()
+                    .layout_no_wrap(label.clone(), font.clone(), color);
+                ui.painter().galley(item.min, galley, color);
+            }
+            if resp.clicked() {
+                jump = *target;
+            }
+            x += w;
+            if i + 1 < crumbs.len() {
+                let sep =
+                    ui.painter()
+                        .layout_no_wrap("›".to_owned(), font.clone(), theme.text_disabled);
+                ui.painter().galley(
+                    pos2(x + 4.0, rect.top() + (H - sep.size().y) * 0.5),
+                    sep.clone(),
+                    theme.text_disabled,
+                );
+                x += sep.size().x + 8.0;
+            }
+        }
+        ui.painter().line_segment(
+            [rect.left_bottom(), rect.right_bottom()],
+            Stroke::new(1.0, theme.border_soft),
+        );
+        if let Some(target) = jump {
+            self.goto(idx, target + 1, 1);
         }
     }
 
@@ -3333,11 +4045,23 @@ _Exported from OxiCode_
             if idx >= self.open.len() {
                 return;
             }
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if self.settings.breadcrumbs {
+                self.breadcrumbs(ui, idx);
+            }
+            ui.spacing_mut().item_spacing.y = gap;
             let style = EditorStyle {
                 font_size: self.settings.mono_size,
                 line_numbers: self.settings.show_line_numbers,
-                show_indents: true,
+                show_indents: self.settings.indent_guides,
                 wrap: self.settings.word_wrap,
+                rainbow: self.settings.rainbow_brackets,
+                sticky: if self.settings.sticky_scroll {
+                    self.settings.sticky_lines
+                } else {
+                    0
+                },
+                indent: self.settings.indent_width,
             };
             if let Some(image) = self.open[idx].image.as_mut() {
                 crate::ui::image_view::show(ui, image, theme::active());
@@ -3367,6 +4091,7 @@ _Exported from OxiCode_
                         }
                     }
                     EditorCommand::ToggleTerminal => self.toggle_terminal(),
+                    EditorCommand::GotoDefinition => self.goto_definition(),
                 }
             }
             if out.zoom != 0.0 {
@@ -3377,7 +4102,7 @@ _Exported from OxiCode_
                 };
                 if (next - self.settings.mono_size).abs() > f32::EPSILON {
                     self.settings.mono_size = next;
-                    self.settings.save();
+                    self.save_user_settings();
                 }
             }
         });
@@ -3450,14 +4175,24 @@ _Exported from OxiCode_
             return;
         }
         if self.open.len() == 1 {
-            // Nothing to move across: keep the editor and open a bare pane
-            // beside it, focused, so the next file lands there.
+            // One editor only: show the same file in the new group the way
+            // VS Code does, so a split never leaves an empty pane behind.
+            let Some(idx) = self.active else {
+                return;
+            };
+            let is_image = self.open[idx].image.is_some();
+            let Some(path) = self.open[idx].buffer.path.clone().filter(|_| !is_image) else {
+                return;
+            };
+            let text = self.open[idx].buffer.text();
+            let mut copy = OpenFile::new(Buffer::from_text(Some(path), &text));
+            self.restore_folds(&mut copy);
             self.second = Some(SecondPane {
-                open: Vec::new(),
-                active: None,
+                open: vec![copy],
+                active: Some(0),
             });
             self.focus_second();
-            self.open_had_tabs = false;
+            self.open_had_tabs = true;
             self.second_had_tabs = true;
             return;
         }
@@ -3527,6 +4262,32 @@ _Exported from OxiCode_
         self.remember_open_files();
     }
 
+    /// Open a path in the second pane, creating the pane when it is missing.
+    fn open_file_second(&mut self, path: PathBuf) {
+        let text = match fs_ops::read_text(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                self.toast(e, true);
+                return;
+            }
+        };
+        let buffer = Buffer::from_text(Some(path), &text);
+        let mut tab = OpenFile::new(buffer);
+        self.restore_folds(&mut tab);
+        if self.second.is_none() {
+            self.second = Some(SecondPane {
+                open: Vec::new(),
+                active: None,
+            });
+        }
+        if let Some(pane) = self.second.as_mut() {
+            pane.active = Some(pane.open.len());
+            pane.open.push(tab);
+        }
+        self.second_had_tabs = true;
+        self.remember_open_files();
+    }
+
     fn reindex_workspace(&mut self) {
         if self.index.is_empty() && !self.index_pending {
             return;
@@ -3544,7 +4305,13 @@ _Exported from OxiCode_
 
     fn handle_fs_action(&mut self, ctx: &egui::Context, action: FsAction) {
         match action {
-            FsAction::OpenFile(path) => self.open_preview(path, None, None),
+            FsAction::OpenFile(path) => {
+                if ctx.input(|i| i.modifiers.command) {
+                    self.open_file_second(path);
+                } else {
+                    self.open_preview(path, None, None);
+                }
+            }
             FsAction::OpenFilePermanent(path) => self.open_file(path, None, None),
             FsAction::NewEntry { parent, is_dir } => {
                 self.tree.open.insert(parent.clone());
@@ -3625,6 +4392,7 @@ _Exported from OxiCode_
 
     fn statusbar(&mut self, ui: &mut Ui) {
         let mut open_updates = false;
+        let mut sign_in = false;
         ui.horizontal_centered(|ui| {
             ui.add_space(space::L);
             let mut shown_path = false;
@@ -3667,6 +4435,7 @@ _Exported from OxiCode_
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(space::L);
                         self.agent_badge(ui);
+                        sign_in |= self.account_badge(ui);
                         open_updates |= self.update_badge(ui);
                         self.usage_badge(ui);
                         ui.add_space(space::M);
@@ -3731,14 +4500,100 @@ _Exported from OxiCode_
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(space::L);
                     self.agent_badge(ui);
+                    sign_in |= self.account_badge(ui);
                     open_updates |= self.update_badge(ui);
                 });
             }
         });
         if open_updates {
-            self.settings_page = settings_view::Page::About;
+            self.settings_page = settings_view::Page::Application;
             self.settings_open = true;
         }
+        if sign_in {
+            self.agent_open = true;
+            self.agent_cmd.send(Cmd::SignIn);
+        }
+    }
+
+    /// Who is signed in, at the foot of the window beside the agent state.
+    /// Returns `true` when the signed-out chip was clicked.
+    fn account_badge(&self, ui: &mut Ui) -> bool {
+        let t = theme::active();
+        let Some(profile) = self.agent.profile.as_ref() else {
+            let (rect, resp) = ui.allocate_exact_size(vec2(66.0, 19.0), egui::Sense::click());
+            let hot = resp.hovered();
+            ui.painter().rect(
+                rect,
+                egui::CornerRadius::same(5),
+                if hot {
+                    t.accent_soft
+                } else {
+                    egui::Color32::TRANSPARENT
+                },
+                egui::Stroke::new(1.0, if hot { t.accent_line } else { t.border }),
+                egui::StrokeKind::Inside,
+            );
+            icons::paint(
+                ui.painter(),
+                egui::Rect::from_center_size(
+                    pos2(rect.left() + 12.0, rect.center().y),
+                    vec2(11.0, 11.0),
+                ),
+                Icon::SignIn,
+                t.accent_text,
+                1.1,
+            );
+            ui.painter().text(
+                pos2(rect.left() + 22.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                "Sign in",
+                theme::ui_font(11.0),
+                t.accent_text,
+            );
+            if hot {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            return resp
+                .on_hover_text(
+                    RichText::new("Sign in to Kilo Code")
+                        .size(11.0)
+                        .color(t.text_dim),
+                )
+                .clicked();
+        };
+        let name = if profile.name.is_empty() {
+            profile.email.clone()
+        } else {
+            profile.name.clone()
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(name.clone(), theme::ui_font(11.0), t.text_faint);
+        let width = galley.size().x.min(120.0) + 26.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, 19.0), egui::Sense::hover());
+        icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                pos2(rect.left() + 6.0, rect.center().y),
+                vec2(11.0, 11.0),
+            ),
+            Icon::User,
+            t.text_faint,
+            1.1,
+        );
+        ui.painter().text(
+            pos2(rect.left() + 15.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            design::ellipsize(&name, width - 20.0, 5.6),
+            theme::ui_font(11.0),
+            t.text_faint,
+        );
+        let _ = resp.on_hover_text(
+            RichText::new(format!("Signed in as {} · {}", name, profile.email))
+                .size(11.0)
+                .color(t.text_dim),
+        );
+        false
     }
 
     fn update_badge(&self, ui: &mut Ui) -> bool {
@@ -3965,7 +4820,7 @@ _Exported from OxiCode_
                         provider_id,
                         model_id,
                     });
-                    self.settings.save();
+                    self.save_user_settings();
                     self.agent_cmd.send(Cmd::Restart);
                     self.agent.status = crate::agent::AgentStatus::Starting;
                     self.toast(format!("Added {label} — restarting Kilo"), false);
@@ -4053,7 +4908,7 @@ _Exported from OxiCode_
                     .session_titles
                     .insert(id.clone(), name.clone());
             }
-            self.settings.save();
+            self.save_user_settings();
             self.agent.titles = self.settings.session_titles.clone();
             self.toast(
                 format!(
@@ -4564,34 +5419,122 @@ _Exported from OxiCode_
         }
     }
 
-    fn modals(&mut self, ctx: &egui::Context) {
-        if self.settings_open {
-            let model_label = self
-                .settings
-                .model
-                .as_ref()
-                .map(|m| m.label())
-                .unwrap_or_else(|| "Auto (server default)".into());
-            let action = settings_view::show(
-                ctx,
-                &mut self.settings,
-                settings_view::View {
-                    status: &self.agent.status,
-                    model_label: &model_label,
-                    usage: self.agent.usage(),
-                    profile: self.agent.profile.as_ref(),
-                    update: &self.updater,
-                },
-                &mut self.settings_page,
-                theme::active(),
-            );
+    /// The user's own settings file always reflects the live session state
+    /// (open files, recents, window geometry) but never the folder's
+    /// overrides — those belong to the workspace file.
+    fn save_user_settings(&mut self) {
+        let mut user = serde_json::to_value(&self.user_settings).unwrap_or_default();
+        let live = serde_json::to_value(&self.settings).unwrap_or_default();
+        if let (Some(user), Some(live)) = (user.as_object_mut(), live.as_object()) {
+            for (key, value) in live {
+                if crate::config::workspace_key(key) {
+                    continue;
+                }
+                user.insert(key.clone(), value.clone());
+            }
+        }
+        self.user_settings = serde_json::from_value(user).unwrap_or_else(|_| self.settings.clone());
+        self.user_settings.save();
+    }
+
+    /// Recompute the live settings from the user's file plus the folder's
+    /// overrides, carrying the session state that only the live copy holds.
+    fn refresh_settings(&mut self) {
+        let mut next = self.workspace_settings.apply(&self.user_settings);
+        let live = serde_json::to_value(&self.settings).unwrap_or_default();
+        if let serde_json::Value::Object(live) = live {
+            let mut merged = serde_json::to_value(&next).unwrap_or_default();
+            if let Some(map) = merged.as_object_mut() {
+                for (key, value) in live {
+                    if !crate::config::workspace_key(&key) {
+                        map.insert(key, value);
+                    }
+                }
+                if let Ok(settings) = serde_json::from_value(merged) {
+                    next = settings;
+                }
+            }
+        }
+        self.settings = next;
+    }
+
+    /// Load the folder's overrides and apply them over the user's settings.
+    fn load_workspace_settings(&mut self, folder: Option<&std::path::Path>) {
+        self.workspace_settings = WorkspaceSettings::load(folder);
+        self.settings_scope = settings_view::Scope::User;
+        self.refresh_settings();
+        crate::theme::set_accent(self.settings.accent());
+        crate::theme::set_mode(self.settings.mode());
+    }
+
+    /// Settings, drawn into the editor area: a settings tab in VS Code terms.
+    fn settings_surface(&mut self, ui: &mut Ui) {
+        let model_label = self
+            .settings
+            .model
+            .as_ref()
+            .map(|m| m.label())
+            .unwrap_or_else(|| "Auto (server default)".into());
+        let has_workspace = self.workspace.is_some();
+        // The Workspace tab edits the live (merged) values against the user's
+        // as a baseline; the User tab edits the user's values against the
+        // shipped defaults.
+        let baseline = match self.settings_scope {
+            settings_view::Scope::User => Settings::default(),
+            settings_view::Scope::Workspace => self.user_settings.clone(),
+        };
+        let mut shown = match self.settings_scope {
+            settings_view::Scope::User => self.user_settings.clone(),
+            settings_view::Scope::Workspace => self.settings.clone(),
+        };
+        let before = shown.clone();
+        let action = settings_view::show(
+            ui,
+            &mut shown,
+            settings_view::View {
+                status: &self.agent.status,
+                has_workspace,
+                baseline: &baseline,
+                model_label: &model_label,
+                usage: self.agent.usage(),
+                profile: self.agent.profile.as_ref(),
+                update: &self.updater,
+            },
+            &mut self.settings_page,
+            &mut self.settings_scope,
+            theme::active(),
+        );
+        let changed = settings_diff(&before, &shown);
+        if !changed.is_empty() {
+            match self.settings_scope {
+                settings_view::Scope::User => {
+                    self.user_settings = settings_patch(&self.user_settings, &changed);
+                    self.save_user_settings();
+                }
+                settings_view::Scope::Workspace => {
+                    for (key, value) in &changed {
+                        if crate::config::workspace_key(key) {
+                            self.workspace_settings.set(key, value.clone());
+                        }
+                    }
+                    self.workspace_settings.prune(&self.user_settings);
+                    self.workspace_settings.save();
+                }
+            }
+            self.refresh_settings();
+        }
+        self.apply_settings(action, ui.ctx());
+    }
+
+    fn apply_settings(&mut self, action: settings_view::SettingsAction, ctx: &egui::Context) {
+        {
             if action.edited {
                 crate::theme::set_accent(self.settings.accent());
                 crate::theme::set_mode(self.settings.mode());
                 crate::theme::apply_style(ctx, self.settings.mono_size, self.settings.ui_scale);
                 self.applied_font = self.settings.mono_size;
                 self.applied_scale = self.settings.ui_scale;
-                self.settings.save();
+                self.save_user_settings();
                 self.saved_toast_at = Some(Instant::now());
             }
             if action.restart {
@@ -4641,7 +5584,12 @@ _Exported from OxiCode_
                 self.toast("Signed out of Kilo Code", false);
             }
             if action.test_sound {
-                crate::notify::play();
+                let kind = crate::notify::Kind::Complete;
+                crate::notify::play_kind(
+                    kind,
+                    self.settings.sound_complete.as_deref(),
+                    self.sound_volume(),
+                );
             }
             if action.add_model {
                 self.open_add_model(false);
@@ -4655,6 +5603,9 @@ _Exported from OxiCode_
                 self.settings_open = false;
             }
         }
+    }
+
+    fn modals(&mut self, ctx: &egui::Context) {
         if let Some(idx) = self.close_confirm {
             let name = self
                 .open
@@ -4906,7 +5857,7 @@ _Exported from OxiCode_
             }
         }
         if was_dragging && self.drag_edge.is_none() {
-            self.settings.save();
+            self.save_user_settings();
         }
     }
 
@@ -5022,7 +5973,9 @@ impl eframe::App for OxiApp {
             self.applied_font = self.settings.mono_size;
             self.applied_scale = self.settings.ui_scale;
         }
-        if !self.settings_open && !self.palette.open && self.fs_prompt.is_none() {
+        // Settings lives in the editor area like a VS Code settings tab, so
+        // the ordinary shortcuts (panels, tabs, save) stay live while it is up.
+        if !self.palette.open && self.fs_prompt.is_none() {
             self.handle_shortcuts(&ctx);
         }
         if let Some(on) = self.want_fullscreen.take() {
@@ -5030,6 +5983,9 @@ impl eframe::App for OxiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
         }
         self.autosave_tick();
+        self.persist_folds();
+        self.remember_split();
+        self.remember_carets();
         self.handle_drops(&ctx);
         self.handle_panel_drag(&ctx);
         self.ensure_title(&ctx);
@@ -5260,7 +6216,7 @@ impl eframe::App for OxiApp {
         self.terminal.close();
         crate::recovery::clear();
         self.settings.open_files = self.settings.open_files.clone();
-        self.settings.save();
+        self.save_user_settings();
         self.agent_cmd.send(Cmd::Shutdown);
         std::thread::sleep(Duration::from_millis(400));
         crate::agent::kilo::cleanup_recorded_servers();
@@ -5410,5 +6366,23 @@ mod tests {
     #[test]
     fn app_name_is_stable() {
         assert_eq!(crate::APP_NAME, "OxiCode");
+    }
+
+    #[test]
+    fn rustfmt_tidies_a_messy_file() {
+        let dir = std::env::temp_dir().join("oxicode-fmt-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("messy.rs");
+        std::fs::write(&path, "fn main(){let x=1;println!(\"{x}\");}").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let formatted = super::format_source(&path, &text).expect("rustfmt runs");
+        assert!(formatted.contains("fn main() {"));
+        assert!(formatted.contains("    let x = 1;"));
+    }
+
+    #[test]
+    fn unknown_languages_report_no_formatter() {
+        let path = std::path::Path::new("notes.txt");
+        assert!(super::format_source(path, "hello").is_err());
     }
 }

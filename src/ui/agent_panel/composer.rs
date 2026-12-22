@@ -223,11 +223,7 @@ pub fn composer(
         .filter(|a| !a.is_empty())
         .unwrap_or("build");
     let agent_label = super::upper_first(agent);
-    let account_w = match &data.profile {
-        Some(profile) => (account_width(ui, profile.display(), theme)).min(140.0),
-        None => sign_in_width(ui),
-    };
-    let reserved = 30.0 + 8.0 + account_w + 12.0;
+    let reserved = 32.0 + 8.0 + 12.0;
     let mut budget = (row_rect.width() - reserved).max(72.0);
     let agent_w = chip_width(ui, &agent_label);
     let agent_chip = dd_chip(
@@ -310,14 +306,6 @@ pub fn composer(
                 send = true;
             }
         }
-        ui.add_space(2.0);
-        // Who is signed in, bottom right where the composer meets the panel
-        // edge: the account name, or the way in when there is none.
-        if let Some(profile) = &data.profile {
-            account_label(ui, profile.display(), theme);
-        } else if sign_in_chip(ui, theme) {
-            actions.push(AgentAction::SignIn);
-        }
     });
 
     for (which, rect) in chip_rects {
@@ -343,140 +331,50 @@ fn chip_width(ui: &Ui, label: &str) -> f32 {
     galley.size().x.min(200.0) + CHIP_CHROME
 }
 
-fn account_width(ui: &Ui, name: &str, theme: &Theme) -> f32 {
-    let galley = ui.painter().layout_no_wrap(
-        name.to_owned(),
-        crate::theme::ui_font(11.5),
-        theme.text_faint,
-    );
-    galley.size().x + 24.0
-}
-
-fn sign_in_width(ui: &Ui) -> f32 {
-    let galley = ui.painter().layout_no_wrap(
-        "Sign in".to_owned(),
-        crate::theme::ui_font(11.5),
-        Color32::WHITE,
-    );
-    galley.size().x + 26.0
-}
-
-/// Signed-in identity, quiet enough to live in the composer footer.
-fn account_label(ui: &mut Ui, name: &str, theme: &Theme) {
-    let galley = ui.painter().layout_no_wrap(
-        name.to_owned(),
-        crate::theme::ui_font(11.5),
-        theme.text_faint,
-    );
-    let width = (galley.size().x + 24.0).min(140.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
-    icons::paint(
-        ui.painter(),
-        egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 7.0, rect.center().y),
-            Vec2::splat(11.0),
-        ),
-        Icon::User,
-        theme.text_faint,
-        1.1,
-    );
-    ui.painter().text(
-        egui::pos2(rect.left() + 16.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        crate::design::ellipsize(name, width - 20.0, 6.0),
-        crate::theme::ui_font(11.5),
-        theme.text_dim,
-    );
-    let _ = resp.on_hover_text(
-        egui::RichText::new("Signed in to Kilo Code")
-            .size(11.0)
-            .color(theme.text_dim),
-    );
-}
-
-/// The way in, shown only while signed out.
-fn sign_in_chip(ui: &mut Ui, theme: &Theme) -> bool {
-    let galley = ui.painter().layout_no_wrap(
-        "Sign in".to_owned(),
-        crate::theme::ui_font(11.5),
-        theme.accent_text,
-    );
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(galley.size().x + 26.0, 24.0), Sense::click());
-    let hot = resp.hovered();
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(6),
-        if hot {
-            super::style::tint(theme.surface_hi, theme.accent, 0.18)
-        } else {
-            Color32::TRANSPARENT
-        },
-        Stroke::new(1.0, if hot { theme.accent } else { theme.border }),
-        egui::StrokeKind::Inside,
-    );
-    icons::paint(
-        ui.painter(),
-        egui::Rect::from_center_size(
-            egui::pos2(rect.left() + 10.0, rect.center().y),
-            Vec2::splat(11.0),
-        ),
-        Icon::SignIn,
-        theme.accent_text,
-        1.1,
-    );
-    ui.painter().text(
-        egui::pos2(rect.left() + 19.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        "Sign in",
-        crate::theme::ui_font(11.5),
-        theme.accent_text,
-    );
-    if hot {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.on_hover_text(
-        egui::RichText::new("Sign in to Kilo Code")
-            .size(11.0)
-            .color(theme.text_dim),
-    )
-    .clicked()
-}
-
 fn send_button(ui: &mut Ui, busy: bool, armed: bool, theme: &Theme) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-    let (fill, edge, glyph) = if busy {
-        // Stop is destructive: the same square turns red while a run is live.
-        (theme.red, theme.red, Color32::from_rgb(0x12, 0x06, 0x06))
-    } else if armed {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let hot = resp.hovered();
+    // One solid control in the theme's accent: bright while a prompt can go,
+    // held back to a quiet tint when there is nothing to send, and the same
+    // accent turned into a stop while a run is live.
+    let (fill, glyph) = if armed || busy {
         (
-            theme.accent,
-            theme.accent,
-            Color32::from_rgb(0x08, 0x0c, 0x14),
+            if hot {
+                theme.accent_hover
+            } else {
+                theme.accent
+            },
+            crate::theme::on_accent(theme.accent),
         )
     } else {
         (
-            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-            Color32::TRANSPARENT,
-            theme.text_faint,
+            Color32::from_rgba_unmultiplied(
+                theme.accent.r(),
+                theme.accent.g(),
+                theme.accent.b(),
+                if hot { 64 } else { 44 },
+            ),
+            theme.accent.gamma_multiply(0.8),
         )
     };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(6),
-        fill,
-        Stroke::new(1.0, edge),
-        egui::StrokeKind::Inside,
-    );
-    let icon = if busy { Icon::Stop } else { Icon::ArrowUp };
-    icons::paint(
-        ui.painter(),
-        egui::Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
-        icon,
-        glyph,
-        1.4,
-    );
-    if resp.hovered() {
+    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
+    if busy {
+        // A filled square reads as "stop" without an outline of its own.
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(rect.center(), Vec2::splat(9.0)),
+            CornerRadius::same(2),
+            glyph,
+        );
+    } else {
+        icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(rect.center(), Vec2::splat(15.0)),
+            Icon::ArrowUp,
+            glyph,
+            1.7,
+        );
+    }
+    if hot {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.on_hover_text(

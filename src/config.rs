@@ -53,6 +53,16 @@ pub struct Settings {
     pub notifications: bool,
     pub notification_sound: bool,
     pub notify_only_unfocused: bool,
+    /// Sound id played when a run finishes (`none`, a bundled id, or `file:<path>`).
+    pub sound_complete: Option<String>,
+    /// Sound id played when the agent waits for an approval.
+    pub sound_approval: Option<String>,
+    /// Sound id played when a run fails.
+    pub sound_error: Option<String>,
+    /// Sound id played when something needs attention (the kernel dropped).
+    pub sound_alert: Option<String>,
+    /// Notification volume, 0..1.
+    pub sound_volume: Option<f32>,
     pub kilo_bin: Option<String>,
     pub show_usage: bool,
     pub auto_check_updates: bool,
@@ -65,6 +75,200 @@ pub struct Settings {
     pub terminal_visible: bool,
     pub open_files: Vec<String>,
     pub active_file: Option<String>,
+    /// Collapsed regions per workspace-relative path, so folds come back with
+    /// the file.
+    pub folded: std::collections::BTreeMap<String, Vec<usize>>,
+    /// Whether the editor is split, and what the second pane held.
+    pub split_open: bool,
+    pub split_file: Option<String>,
+    /// Draw a vertical rule at each indentation level.
+    pub indent_guides: bool,
+    /// Show the path and symbol trail above the editor.
+    pub breadcrumbs: bool,
+    /// Run the language formatter before every save.
+    pub format_on_save: bool,
+    /// Colour brackets by nesting depth.
+    pub rainbow_brackets: bool,
+    /// Pin the enclosing block headers while scrolling.
+    pub sticky_scroll: bool,
+    /// How many pinned headers sticky scroll may show at once.
+    pub sticky_lines: usize,
+    /// Spaces per indent level. `None` detects it from the file.
+    pub indent_width: Option<usize>,
+    /// Caret, column and scroll offset per workspace-relative path.
+    pub caret: std::collections::BTreeMap<String, Vec<usize>>,
+}
+
+/// Settings that belong to the window and the session rather than to a
+/// project, so a workspace file cannot move them.
+pub fn workspace_key(key: &str) -> bool {
+    workspace_owned(key)
+}
+
+fn workspace_owned(key: &str) -> bool {
+    !matches!(
+        key,
+        "light_theme"
+            | "sidebar_open"
+            | "agent_open"
+            | "sidebar_width"
+            | "agent_width"
+            | "last_folder"
+            | "recent_folders"
+            | "recent_files"
+            | "window"
+            | "maximized"
+            | "session_titles"
+            | "pinned_sessions"
+            | "open_files"
+            | "active_file"
+            | "folded"
+            | "split_open"
+            | "split_file"
+            | "caret"
+            | "terminal_height"
+            | "terminal_visible"
+            | "auto_check_updates"
+    )
+}
+
+/// The overrides a folder carries in `<folder>/.oxicode/settings.json`.
+///
+/// Only the keys the folder actually changes are stored, and they win over the
+/// user's own settings — the same rule VS Code applies to `settings.json` in a
+/// workspace.
+#[derive(Clone, Default)]
+pub struct WorkspaceSettings {
+    path: Option<PathBuf>,
+    values: serde_json::Map<String, serde_json::Value>,
+}
+
+impl WorkspaceSettings {
+    pub fn file_for(folder: &Path) -> PathBuf {
+        folder.join(".oxicode").join("settings.json")
+    }
+
+    pub fn load(folder: Option<&Path>) -> Self {
+        let Some(folder) = folder else {
+            return Self::default();
+        };
+        let path = Self::file_for(folder);
+        let values = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        Self {
+            path: Some(path),
+            values,
+        }
+    }
+
+    pub fn save(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&self.values) {
+            let _ = fs_ops_write_atomic(path, &text);
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.values.keys()
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.values.contains_key(key)
+    }
+
+    pub fn set(&mut self, key: &str, value: serde_json::Value) {
+        self.values.insert(key.to_string(), value);
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.values.remove(key);
+    }
+
+    /// Drop every override that now matches the user's own value, so the file
+    /// only ever lists real differences.
+    pub fn prune(&mut self, user: &Settings) {
+        let Ok(user) = serde_json::to_value(user) else {
+            return;
+        };
+        let Some(user) = user.as_object() else {
+            return;
+        };
+        self.values.retain(|key, value| {
+            !workspace_owned(key) || user.get(key).map(|u| u != value).unwrap_or(true)
+        });
+    }
+
+    /// The settings the app runs with: the user's values, overridden by this
+    /// folder's.
+    pub fn apply(&self, user: &Settings) -> Settings {
+        if self.values.is_empty() {
+            return user.clone();
+        }
+        let Ok(mut base) = serde_json::to_value(user) else {
+            return user.clone();
+        };
+        if let Some(map) = base.as_object_mut() {
+            for (key, value) in &self.values {
+                if workspace_owned(key) {
+                    map.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        serde_json::from_value(base).unwrap_or_else(|_| user.clone())
+    }
+}
+
+/// Which keys differ between two states of the settings, as JSON, so a change
+/// made in the settings view can be written to the scope that owns it.
+pub fn settings_diff(
+    before: &Settings,
+    after: &Settings,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut diff = serde_json::Map::new();
+    let (Ok(a), Ok(b)) = (serde_json::to_value(before), serde_json::to_value(after)) else {
+        return diff;
+    };
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return diff;
+    };
+    for (key, value) in b {
+        if a.get(key) != Some(value) {
+            diff.insert(key.clone(), value.clone());
+        }
+    }
+    diff
+}
+
+/// `settings` with `patch` written over it.
+pub fn settings_patch(
+    settings: &Settings,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Settings {
+    let Ok(mut base) = serde_json::to_value(settings) else {
+        return settings.clone();
+    };
+    if let Some(map) = base.as_object_mut() {
+        for (key, value) in patch {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    serde_json::from_value(base).unwrap_or_else(|_| settings.clone())
 }
 
 impl Settings {
@@ -125,6 +329,11 @@ impl Default for Settings {
             free_agents_only: true,
             notifications: true,
             notification_sound: true,
+            sound_complete: None,
+            sound_approval: None,
+            sound_error: None,
+            sound_alert: None,
+            sound_volume: None,
             notify_only_unfocused: true,
             kilo_bin: None,
             show_usage: true,
@@ -138,6 +347,17 @@ impl Default for Settings {
             terminal_visible: true,
             open_files: Vec::new(),
             active_file: None,
+            folded: std::collections::BTreeMap::new(),
+            split_open: false,
+            split_file: None,
+            indent_guides: true,
+            breadcrumbs: true,
+            format_on_save: false,
+            rainbow_brackets: true,
+            sticky_scroll: true,
+            sticky_lines: 3,
+            indent_width: None,
+            caret: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -274,5 +494,66 @@ mod tests {
             model_id: "kilo/kilo-auto/free".into(),
         };
         assert_eq!(m.label(), "free");
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_overrides_win_over_user_values() {
+        let user = Settings {
+            mono_size: 12.5,
+            word_wrap: false,
+            ..Settings::default()
+        };
+        let mut ws = WorkspaceSettings::default();
+        ws.set("mono_size", serde_json::json!(16.0));
+        ws.set("word_wrap", serde_json::json!(true));
+        let merged = ws.apply(&user);
+        assert_eq!(merged.mono_size, 16.0);
+        assert!(merged.word_wrap);
+        assert_eq!(user.mono_size, 12.5, "the user's copy is left alone");
+    }
+
+    #[test]
+    fn session_state_cannot_be_put_in_a_workspace_file() {
+        let mut ws = WorkspaceSettings::default();
+        ws.set("last_folder", serde_json::json!("F:/elsewhere"));
+        ws.set("sidebar_width", serde_json::json!(900.0));
+        let user = Settings::default();
+        let merged = ws.apply(&user);
+        assert_eq!(merged.last_folder, user.last_folder);
+        assert_eq!(merged.sidebar_width, user.sidebar_width);
+    }
+
+    #[test]
+    fn prune_drops_overrides_that_match_the_user() {
+        let user = Settings {
+            mono_size: 14.0,
+            ..Settings::default()
+        };
+        let mut ws = WorkspaceSettings::default();
+        ws.set("mono_size", serde_json::json!(14.0));
+        ws.set("word_wrap", serde_json::json!(true));
+        ws.prune(&user);
+        assert!(!ws.contains("mono_size"));
+        assert!(ws.contains("word_wrap"));
+    }
+
+    #[test]
+    fn diff_and_patch_round_trip() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.mono_size = 15.0;
+        after.breadcrumbs = !after.breadcrumbs;
+        let patch = settings_diff(&before, &after);
+        assert_eq!(patch.len(), 2);
+        let patched = settings_patch(&before, &patch);
+        assert_eq!(patched.mono_size, 15.0);
+        assert_eq!(patched.breadcrumbs, after.breadcrumbs);
+        let empty = settings_diff(&after, &after);
+        assert!(empty.is_empty());
     }
 }

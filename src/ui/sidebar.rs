@@ -56,8 +56,22 @@ impl View {
     }
 }
 
-/// The activity rail: brand mark, the three views, and the folder action.
-pub fn rail(ui: &mut Ui, current: View, theme: &Theme) -> Option<View> {
+/// What the rail's foot control asked the app to do.
+pub enum RailEvent {
+    OpenFolder,
+    OpenRecent(std::path::PathBuf),
+}
+
+/// The activity rail: brand mark, the three views, and the folder control.
+///
+/// Returns the view to switch to and, when the folder menu was used, what it
+/// picked.
+pub fn rail(
+    ui: &mut Ui,
+    current: View,
+    theme: &Theme,
+    recents: &[String],
+) -> (Option<View>, Option<RailEvent>) {
     let mut picked = None;
     let (rect, _) = ui.allocate_exact_size(vec2(RAIL_W, ui.available_height()), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::ZERO, theme.bg);
@@ -88,24 +102,169 @@ pub fn rail(ui: &mut Ui, current: View, theme: &Theme) -> Option<View> {
         }
     }
 
+    let mut event = None;
     child.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
         ui.add_space(space::S);
-        if chrome_button(ui, Icon::Folder, "Open folder (Ctrl+O)", theme).clicked() {
-            ui.ctx()
-                .memory_mut(|m| m.data.insert_temp(rail_action_id(), 1u8));
+        let resp = chrome_button(ui, Icon::Folder, "Open folder or recent (Ctrl+O)", theme);
+        let mut just_opened = false;
+        if resp.clicked() {
+            just_opened = !menu_open(ui.ctx());
+            set_menu_open(ui.ctx(), just_opened);
+        }
+        if menu_open(ui.ctx()) {
+            if let Some(picked) = folder_menu(ui.ctx(), resp.rect, theme, recents, just_opened) {
+                event = Some(picked);
+                set_menu_open(ui.ctx(), false);
+            }
         }
     });
-    picked
+    (picked, event)
 }
 
-fn rail_action_id() -> egui::Id {
-    egui::Id::unique("sidebar-rail-open-folder")
+fn menu_id() -> egui::Id {
+    egui::Id::unique("sidebar-rail-folder-menu")
 }
 
-/// `true` once after the rail's folder button was pressed.
-pub fn take_open_folder(ctx: &egui::Context) -> bool {
-    ctx.memory_mut(|m| m.data.remove_temp::<u8>(rail_action_id()))
-        .is_some()
+fn menu_open(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.data.get_temp::<bool>(menu_id()).unwrap_or(false))
+}
+
+fn set_menu_open(ctx: &egui::Context, open: bool) {
+    ctx.memory_mut(|m| m.data.insert_temp(menu_id(), open));
+}
+
+/// The rail's folder menu: open a folder, or jump to a recent one.
+fn folder_menu(
+    ctx: &egui::Context,
+    anchor: egui::Rect,
+    theme: &Theme,
+    recents: &[String],
+    just_opened: bool,
+) -> Option<RailEvent> {
+    let mut chosen = None;
+    let mut rect = egui::Rect::NOTHING;
+    egui::Area::new(menu_id().with("popup"))
+        .order(crate::ui::MODAL_ORDER)
+        .fixed_pos(pos2(anchor.right() + 6.0, anchor.bottom()))
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .show(ctx, |ui| {
+            let frame = egui::Frame::new()
+                .fill(theme.surface_hi)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 8],
+                    blur: 22,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(90),
+                })
+                .inner_margin(egui::Margin::symmetric(6, 6));
+            frame.show(ui, |ui| {
+                ui.set_min_width(252.0);
+                ui.set_max_width(300.0);
+                if menu_row(
+                    ui,
+                    Some(Icon::Folder),
+                    "Open folder…",
+                    Some("Ctrl+O"),
+                    theme,
+                )
+                .clicked()
+                {
+                    chosen = Some(RailEvent::OpenFolder);
+                }
+                let live: Vec<&String> = recents
+                    .iter()
+                    .filter(|r| std::path::Path::new(r).is_dir())
+                    .take(6)
+                    .collect();
+                if !live.is_empty() {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("RECENT").size(9.5).color(theme.text_faint));
+                    for path in live {
+                        let name = std::path::Path::new(path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.clone());
+                        if menu_row(ui, Some(Icon::History), &name, Some(path), theme).clicked() {
+                            chosen = Some(RailEvent::OpenRecent(std::path::PathBuf::from(path)));
+                        }
+                    }
+                }
+            });
+            rect = ui.min_rect();
+        });
+    // The press that opened the menu is still in this frame's input; it lands
+    // on the button, so ignore it until the next one.
+    let clicked_out = !just_opened
+        && ctx.input(|i| {
+            i.pointer.any_click()
+                && i.pointer
+                    .interact_pos()
+                    .map(|p| !rect.expand(6.0).contains(p))
+                    .unwrap_or(false)
+        });
+    if clicked_out || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        set_menu_open(ctx, false);
+    }
+    chosen
+}
+
+fn menu_row(
+    ui: &mut Ui,
+    icon: Option<Icon>,
+    label: &str,
+    hint: Option<&str>,
+    theme: &Theme,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), theme.surface);
+    }
+    let mut left = rect.left() + 8.0;
+    if let Some(icon) = icon {
+        icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(pos2(left + 6.0, rect.center().y), vec2(12.0, 12.0)),
+            icon,
+            theme.text_faint,
+            1.1,
+        );
+        left += 20.0;
+    }
+    let mut right = rect.right() - 8.0;
+    if let Some(hint) = hint {
+        let galley =
+            ui.painter()
+                .layout_no_wrap(hint.to_owned(), theme::ui_font(10.0), theme.text_disabled);
+        right -= galley.size().x + 10.0;
+        ui.painter().galley(
+            pos2(
+                rect.right() - 8.0 - galley.size().x,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            theme.text_disabled,
+        );
+    }
+    ui.painter().text(
+        pos2(left, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        crate::design::ellipsize(label, (right - left).max(20.0), 6.2),
+        theme::ui_font(12.0),
+        if resp.hovered() {
+            theme.text
+        } else {
+            theme.text_dim
+        },
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 fn rail_button(ui: &mut Ui, icon: Icon, active: bool, tip: &str, theme: &Theme) -> Response {

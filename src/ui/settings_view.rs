@@ -1,12 +1,17 @@
-//! Settings modal: a fixed left navigation with icons and one page at a time,
-//! so the window never turns into a long scroll of unrelated switches.
+//! Settings, in the shape VS Code taught everyone: one searchable list, a
+//! category rail on the left, and one row per setting with its value on the
+//! right. Opening settings takes over the editor area the way a settings tab
+//! does in VS Code, so the sidebar and the agent panel stay where they are.
 
 use crate::agent::types::{AgentStatus, Profile, Usage};
 use crate::config::Settings;
 use crate::icons::{self, Icon};
-use crate::theme::{self, space, Theme};
+use crate::notify;
+use crate::theme::{self, Theme};
 use crate::update::{Phase, Updater};
-use egui::{pos2, vec2, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Ui};
+use egui::{
+    pos2, vec2, Color32, CornerRadius, Layout, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+};
 
 #[derive(Default)]
 pub struct SettingsAction {
@@ -24,326 +29,644 @@ pub struct SettingsAction {
     pub close: bool,
 }
 
-/// One page of the modal.
+/// Which settings file the view is editing: the user's, or the folder's
+/// `.oxicode/settings.json`, exactly like VS Code's two settings tabs.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    #[default]
+    User,
+    Workspace,
+}
+
+impl Scope {
+    fn label(self) -> &'static str {
+        match self {
+            Scope::User => "User",
+            Scope::Workspace => "Workspace",
+        }
+    }
+}
+
+/// The categories in the left rail, in VS Code's order and wording.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
     #[default]
-    Appearance,
-    Agent,
-    Kilo,
-    Usage,
-    Notifications,
-    About,
+    TextEditor,
+    Workbench,
+    Window,
+    Features,
+    Application,
 }
 
 impl Page {
-    const ALL: [Page; 6] = [
-        Page::Appearance,
-        Page::Agent,
-        Page::Kilo,
-        Page::Usage,
-        Page::Notifications,
-        Page::About,
+    const ALL: [Page; 5] = [
+        Page::TextEditor,
+        Page::Workbench,
+        Page::Window,
+        Page::Features,
+        Page::Application,
     ];
 
     fn label(self) -> &'static str {
         match self {
-            Page::Appearance => "Appearance",
-            Page::Agent => "Agent",
-            Page::Kilo => "Kilo Code",
-            Page::Usage => "Usage",
-            Page::Notifications => "Notifications",
-            Page::About => "About",
+            Page::TextEditor => "Text Editor",
+            Page::Workbench => "Workbench",
+            Page::Window => "Window",
+            Page::Features => "Features",
+            Page::Application => "Application",
         }
     }
 
-    fn icon(self) -> Icon {
-        match self {
-            Page::Appearance => Icon::Palette,
-            Page::Agent => Icon::Robot,
-            Page::Kilo => Icon::Shield,
-            Page::Usage => Icon::Chart,
-            Page::Notifications => Icon::Bell,
-            Page::About => Icon::Info,
-        }
-    }
-
-    fn blurb(self) -> &'static str {
-        match self {
-            Page::Appearance => "Theme, scale and the editor's typography",
-            Page::Agent => "Models, approvals and the agent catalog",
-            Page::Kilo => "Your Kilo Code account and the local kernel",
-            Page::Usage => "Tokens and cost for this session",
-            Page::Notifications => "Toasts and sounds when a run finishes",
-            Page::About => "Version and credits",
-        }
+    fn index(self) -> usize {
+        Page::ALL.iter().position(|p| *p == self).unwrap_or(0)
     }
 }
 
-const NAV_W: f32 = 178.0;
-
 pub struct View<'a> {
     pub status: &'a AgentStatus,
+    pub has_workspace: bool,
+    /// Values a row compares against for its "modified" mark and resets to:
+    /// the shipped defaults on the User tab, the user's own values on the
+    /// Workspace tab.
+    pub baseline: &'a Settings,
     pub model_label: &'a str,
     pub usage: Usage,
     pub profile: Option<&'a Profile>,
     pub update: &'a Updater,
 }
 
+/// Title strip of the settings tab.
+const TAB_H: f32 = 35.0;
+/// The row that holds the search field.
+const SEARCH_H: f32 = 40.0;
+/// User / Workspace scope tabs.
+const SCOPE_H: f32 = 30.0;
+/// Width of the category rail.
+const TOC_W: f32 = 190.0;
+/// Left inset of a setting's text, matching VS Code's content gutter.
+const PAD: f32 = 20.0;
+/// Gap between the text column and the control column's right edge.
+const EDGE: f32 = 20.0;
+
+/// Cross-frame state: the query, the pending scroll jump and where each
+/// section started last frame.
+#[derive(Clone, Default)]
+struct State {
+    query: String,
+    focus_search: bool,
+    offset: f32,
+    sections: Vec<(Page, f32)>,
+    jump: Option<Page>,
+    counts: [usize; 5],
+    total: usize,
+    /// Which category the rail last settled on, so a change made outside the
+    /// view (the update badge opening Application) still scrolls there.
+    applied: Option<Page>,
+}
+
+fn state_id() -> egui::Id {
+    egui::Id::unique("settings-state")
+}
+
 pub fn show(
-    ctx: &egui::Context,
+    ui: &mut Ui,
     settings: &mut Settings,
     view: View<'_>,
     page: &mut Page,
+    scope: &mut Scope,
     theme: &Theme,
 ) -> SettingsAction {
     let View {
         status,
+        has_workspace,
+        baseline,
         model_label,
         usage,
         profile,
         update,
     } = view;
-    let screen = ctx.content_rect();
-    let width = (screen.width() - 24.0).clamp(320.0, 780.0);
-    let compact = width < 640.0;
     let mut action = SettingsAction::default();
+    let ctx = ui.ctx().clone();
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         action.close = true;
     }
+    let mut st = ctx.data(|d| d.get_temp::<State>(state_id()).unwrap_or_default());
+    if st.applied != Some(*page) {
+        st.jump = Some(*page);
+    }
 
-    egui::Area::new(egui::Id::unique("settings-scrim"))
-        .order(crate::ui::SCRIM_ORDER)
-        .fixed_pos(pos2(0.0, 0.0))
-        .show(ctx, |ui| {
-            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
-            if resp.clicked() {
-                action.close = true;
+    let full = ui.max_rect();
+    ui.painter().rect_filled(full, 0.0, theme.bg);
+
+    let tab_rect = egui::Rect::from_min_max(full.min, pos2(full.right(), full.top() + TAB_H));
+    let search_rect = egui::Rect::from_min_max(
+        pos2(full.left(), tab_rect.bottom()),
+        pos2(full.right(), tab_rect.bottom() + SEARCH_H),
+    );
+    let scope_rect = egui::Rect::from_min_max(
+        pos2(full.left(), search_rect.bottom()),
+        pos2(full.right(), search_rect.bottom() + SCOPE_H),
+    );
+    let body = egui::Rect::from_min_max(pos2(full.left(), scope_rect.bottom()), full.max);
+
+    settings_tab(ui, tab_rect, theme, &mut action);
+    let query_changed = search_row(ui, search_rect, theme, &mut st, &mut action);
+    let list_left = body.left() + if body.width() >= 520.0 { TOC_W } else { 0.0 };
+    let was = *scope;
+    scope_tabs(ui, scope_rect, theme, list_left + 4.0, scope, has_workspace);
+    if *scope != was {
+        st.offset = 0.0;
+        st.jump = Some(Page::ALL[0]);
+        *page = Page::ALL[0];
+    }
+    if query_changed {
+        st.offset = 0.0;
+        st.jump = Some(Page::ALL[0]);
+        *page = Page::ALL[0];
+    }
+
+    let defaults = baseline;
+    let searching = !st.query.is_empty();
+
+    // Pass one while searching: count matches per category without painting
+    // anything, so empty sections stay out of the rail and the list.
+    let mut counts = [0usize; 5];
+    if searching {
+        let mut dry = Rows::counting(&st.query);
+        let mut sink = SettingsAction::default();
+        let mut mark = 0usize;
+        text_editor(ui, settings, defaults, theme, &mut dry, &mut sink);
+        counts[0] = dry.total - mark;
+        mark = dry.total;
+        workbench(ui, settings, defaults, theme, &mut dry, &mut sink);
+        counts[1] = dry.total - mark;
+        mark = dry.total;
+        window(ui, settings, defaults, theme, &mut dry, &mut sink);
+        counts[2] = dry.total - mark;
+        mark = dry.total;
+        features(ui, settings, defaults, theme, &mut dry, &mut sink);
+        counts[3] = dry.total - mark;
+        mark = dry.total;
+        application(
+            ui,
+            settings,
+            defaults,
+            status,
+            model_label,
+            usage,
+            profile,
+            update,
+            theme,
+            &mut dry,
+            &mut sink,
+        );
+        counts[4] = dry.total - mark;
+        st.counts = counts;
+        st.total = dry.total;
+    }
+
+    // ── Category rail. A sliver of an editor group drops it so the list
+    // keeps a readable width, the way VS Code sheds chrome on small groups.
+    let rail_w = if body.width() >= 520.0 { TOC_W } else { 0.0 };
+    if rail_w > 0.0 {
+        let toc = egui::Rect::from_min_max(body.min, pos2(body.left() + rail_w, body.bottom()));
+        ui.painter().rect_filled(toc, 0.0, theme.bg);
+        ui.painter().line_segment(
+            [
+                pos2(toc.right(), toc.top()),
+                pos2(toc.right(), toc.bottom()),
+            ],
+            Stroke::new(1.0, theme.border_soft),
+        );
+        let mut toc_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    pos2(toc.left() + 8.0, toc.top() + 10.0),
+                    pos2(toc.right() - 4.0, toc.bottom() - 10.0),
+                ))
+                .layout(Layout::top_down(egui::Align::Min)),
+        );
+        toc_ui.spacing_mut().item_spacing.y = 0.0;
+        for candidate in Page::ALL {
+            let count = counts[candidate.index()];
+            if searching && count == 0 {
+                continue;
             }
+            if toc_item(
+                &mut toc_ui,
+                theme,
+                candidate,
+                *page,
+                if searching { Some(count) } else { None },
+            )
+            .clicked()
+            {
+                *page = candidate;
+                st.jump = Some(candidate);
+            }
+        }
+    }
+
+    // ── The list itself.
+    let content = egui::Rect::from_min_max(
+        pos2(
+            body.left() + rail_w + if rail_w > 0.0 { 1.0 } else { 0.0 },
+            body.top(),
+        ),
+        body.max,
+    );
+    let mut content_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(content)
+            .layout(Layout::top_down(egui::Align::Min)),
+    );
+    content_ui.spacing_mut().item_spacing.y = 0.0;
+    if searching {
+        content_ui.add_space(12.0);
+        let text = if st.total == 1 {
+            "1 setting found".to_string()
+        } else {
+            format!("{} settings found", st.total)
+        };
+        content_ui.horizontal(|ui| {
+            ui.add_space(PAD);
+            ui.label(RichText::new(text).size(12.0).color(theme.text_faint));
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(EDGE);
+                if crate::ui::ghost_button(ui, "Clear Search", theme).clicked() {
+                    st.query.clear();
+                    st.jump = Some(Page::ALL[0]);
+                }
+            });
         });
+    }
 
-    let modal_h = (screen.height() - 40.0).clamp(300.0, 720.0);
-    egui::Area::new(egui::Id::unique("settings-modal"))
-        .order(crate::ui::MODAL_ORDER)
-        .fixed_pos(pos2(
-            screen.center().x - width / 2.0,
-            screen.top() + ((screen.height() - modal_h) * 0.5).max(space::S),
-        ))
-        .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(theme.surface)
-                .stroke(Stroke::new(1.0, theme.border_strong))
-                .corner_radius(CornerRadius::same(space::RADIUS_L))
-                .inner_margin(Margin::ZERO)
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 20],
-                    blur: 56,
-                    spread: 0,
-                    color: Color32::from_black_alpha(200),
-                })
-                .show(ui, |ui| {
-                    ui.set_width(width);
-                    ui.set_height(modal_h);
-                    // Header
-                    ui.horizontal(|ui| {
-                        ui.add_space(space::XL);
-                        ui.vertical(|ui| {
-                            ui.add_space(space::L);
-                            ui.label(
-                                RichText::new("Settings")
-                                    .font(theme::ui_medium(15.0))
-                                    .color(theme.text),
-                            );
-                            ui.add_space(2.0);
-                            ui.label(
-                                RichText::new(page.blurb())
-                                    .size(10.5)
-                                    .color(theme.text_faint),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(space::L);
-                            if crate::ui::icon_button(ui, Icon::Close, 26.0, "Close", theme)
-                                .clicked()
-                            {
-                                action.close = true;
-                            }
-                        });
-                    });
-                    ui.add_space(space::M);
-                    crate::ui::hline(ui, theme);
+    let mut rows = Rows::new(&st.query);
+    let mut scroll = crate::ui::vscroll(&mut content_ui, "settings-list")
+        .auto_shrink([false, false])
+        .max_height(content.height());
+    if st.query.is_empty() {
+        if let Some(target) = st.jump.take() {
+            let wanted = st
+                .sections
+                .iter()
+                .find(|(p, _)| *p == target)
+                .map(|(_, y)| *y)
+                .unwrap_or(0.0);
+            scroll = scroll.vertical_scroll_offset(wanted.max(0.0));
+        }
+    } else {
+        st.jump = None;
+    }
 
-                    let body_h = ui.available_height();
+    let mut sections: Vec<(Page, f32)> = Vec::new();
+    let out = scroll.show(&mut content_ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space(6.0);
+        let origin = ui.cursor().top();
+        let mut heading = |ui: &mut Ui, page: Page| {
+            sections.push((page, ui.cursor().top() - origin));
+            section_header(ui, theme, page.label());
+        };
+        let shown = |index: usize| !searching || counts[index] > 0;
 
-                    // A narrow window turns the sidebar into a tab strip on
-                    // top, so the page never gets squeezed into a sliver.
-                    if compact {
-                        ui.horizontal(|ui| {
-                            ui.add_space(space::M);
-                            crate::ui::hscroll(ui, "settings-nav-compact")
-                                .max_height(34.0)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = space::XS;
-                                        for candidate in Page::ALL {
-                                            if compact_tab(ui, candidate, *page, theme).clicked() {
-                                                *page = candidate;
-                                            }
-                                        }
-                                    });
-                                });
-                        });
-                        ui.add_space(space::S);
-                        crate::ui::hline(ui, theme);
-                    }
+        if shown(0) {
+            heading(ui, Page::TextEditor);
+            text_editor(ui, settings, defaults, theme, &mut rows, &mut action);
+        }
+        if shown(1) {
+            heading(ui, Page::Workbench);
+            workbench(ui, settings, defaults, theme, &mut rows, &mut action);
+        }
+        if shown(2) {
+            heading(ui, Page::Window);
+            window(ui, settings, defaults, theme, &mut rows, &mut action);
+        }
+        if shown(3) {
+            heading(ui, Page::Features);
+            features(ui, settings, defaults, theme, &mut rows, &mut action);
+        }
+        if shown(4) {
+            heading(ui, Page::Application);
+            application(
+                ui,
+                settings,
+                defaults,
+                status,
+                model_label,
+                usage,
+                profile,
+                update,
+                theme,
+                &mut rows,
+                &mut action,
+            );
+        }
+        ui.add_space(40.0);
+    });
 
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        if !compact {
-                            // Navigation
-                            let (nav_rect, _) =
-                                ui.allocate_exact_size(vec2(NAV_W, body_h), Sense::hover());
-                            ui.painter()
-                                .rect_filled(nav_rect, CornerRadius::ZERO, theme.bg);
-                            ui.painter().line_segment(
-                                [nav_rect.right_top(), nav_rect.right_bottom()],
-                                Stroke::new(1.0, theme.border),
-                            );
-                            let mut nav_ui = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(nav_rect.shrink2(vec2(0.0, space::M)))
-                                    .layout(Layout::top_down(egui::Align::Min)),
-                            );
-                            nav_ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                            nav_ui.add_space(space::XS);
-                            for candidate in Page::ALL {
-                                if nav_row(&mut nav_ui, candidate, *page, theme).clicked() {
-                                    *page = candidate;
-                                }
-                            }
-                        }
+    if searching && st.total == 0 {
+        // Nothing matched: say so where the list would be.
+        ui.painter().text(
+            pos2(content.center().x, content.center().y - 20.0),
+            egui::Align2::CENTER_CENTER,
+            "No settings found",
+            theme::ui_font(13.0),
+            theme.text_faint,
+        );
+    }
 
-                        // Content
-                        let content_w = if compact { width } else { width - NAV_W };
-                        let gutter = if compact { space::M } else { space::XL };
-                        crate::ui::vscroll(ui, "settings-page")
-                            .max_height(body_h)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.set_width(content_w);
-                                ui.add_space(space::L);
-                                ui.horizontal(|ui| {
-                                    ui.add_space(gutter);
-                                    ui.vertical(|ui| {
-                                        ui.set_width(content_w - gutter * 2.0);
-                                        match *page {
-                                            Page::Appearance => {
-                                                appearance(ui, settings, theme, &mut action)
-                                            }
-                                            Page::Agent => {
-                                                agent(ui, settings, model_label, theme, &mut action)
-                                            }
-                                            Page::Kilo => kilo(
-                                                ui,
-                                                settings,
-                                                status,
-                                                profile,
-                                                theme,
-                                                &mut action,
-                                            ),
-                                            Page::Usage => {
-                                                usage_page(ui, settings, usage, theme, &mut action)
-                                            }
-                                            Page::Notifications => {
-                                                notifications(ui, settings, theme, &mut action)
-                                            }
-                                            Page::About => {
-                                                about(ui, settings, theme, update, &mut action)
-                                            }
-                                        }
-                                        ui.add_space(space::XL);
-                                    });
-                                });
-                            });
-                    });
-                });
-        });
+    // Track where we are: manual scrolling moves the rail's highlight, a rail
+    // click moves the list.
+    let offset = out.state.clamped_offset().y;
+    let moved = if st.query.is_empty() && (offset - st.offset).abs() > 0.5 {
+        st.sections
+            .iter()
+            .rev()
+            .find(|(_, y)| *y <= offset + 40.0)
+            .map(|(p, _)| *p)
+    } else {
+        None
+    };
+    if let Some(page_at) = moved {
+        *page = page_at;
+    }
+    st.sections = sections;
+    st.offset = offset;
+    st.applied = Some(*page);
+    if !searching {
+        st.total = rows.total;
+        st.counts = counts;
+    }
+    ctx.data_mut(|d| d.insert_temp(state_id(), st));
     action
 }
 
-fn compact_tab(ui: &mut Ui, page: Page, current: Page, theme: &Theme) -> egui::Response {
-    let active = page == current;
-    let galley =
-        ui.painter()
-            .layout_no_wrap(page.label().to_owned(), theme::ui_font(12.0), theme.text);
-    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 30.0, 28.0), Sense::click());
-    let fill = if active {
-        theme.surface_hi
-    } else if resp.hovered() {
-        theme.panel_soft
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(space::RADIUS_S), fill);
+// ── Chrome ──────────────────────────────────────────────────────────────────
+
+fn settings_tab(ui: &mut Ui, rect: egui::Rect, theme: &Theme, action: &mut SettingsAction) {
+    ui.painter().rect_filled(rect, 0.0, theme.panel_soft);
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, theme.border),
+    );
+    let width = 148.0;
+    let tab = egui::Rect::from_min_max(rect.min, pos2(rect.left() + width, rect.bottom()));
+    ui.painter().rect_filled(tab, 0.0, theme.bg);
+    ui.painter().line_segment(
+        [tab.left_top(), tab.right_top()],
+        Stroke::new(1.0, theme.accent),
+    );
+    ui.painter().line_segment(
+        [tab.right_top(), tab.right_bottom()],
+        Stroke::new(1.0, theme.border_soft),
+    );
     icons::paint(
         ui.painter(),
-        egui::Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(12.0, 12.0)),
-        page.icon(),
-        if active {
-            theme.accent
+        egui::Rect::from_center_size(pos2(tab.left() + 18.0, tab.center().y), Vec2::splat(13.0)),
+        Icon::Sliders,
+        theme.text_dim,
+        1.1,
+    );
+    ui.painter().text(
+        pos2(tab.left() + 32.0, tab.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Settings",
+        theme::ui_font(13.0),
+        theme.text,
+    );
+    let close =
+        egui::Rect::from_center_size(pos2(tab.right() - 16.0, tab.center().y), Vec2::splat(18.0));
+    let resp = ui.interact(
+        close,
+        ui.scope_id().with("settings-tab-close"),
+        Sense::click(),
+    );
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(close, CornerRadius::same(4), theme.surface_hi);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(close.center(), Vec2::splat(11.0)),
+        Icon::Close,
+        if resp.hovered() {
+            theme.text
         } else {
             theme.text_faint
         },
         1.1,
     );
-    ui.painter().text(
-        pos2(rect.left() + 24.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        page.label(),
-        theme::ui_font(12.0),
-        if active { theme.text } else { theme.text_dim },
-    );
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        action.close = true;
     }
-    resp
 }
 
-fn nav_row(ui: &mut Ui, page: Page, current: Page, theme: &Theme) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(NAV_W - space::S * 2.0, 32.0), Sense::click());
+fn search_row(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    theme: &Theme,
+    st: &mut State,
+    action: &mut SettingsAction,
+) -> bool {
+    let mut changed = false;
+    let _ = action;
+    let box_w = 600.0f32.min(rect.width() - 80.0);
+    let field =
+        egui::Rect::from_center_size(pos2(rect.center().x, rect.center().y), vec2(box_w, 28.0));
+    let hot = ui.rect_contains_pointer(field);
+    ui.painter().rect(
+        field,
+        CornerRadius::same(4),
+        theme.surface_hi,
+        Stroke::new(
+            1.0,
+            if hot || st.focus_search {
+                theme.border_strong
+            } else {
+                theme.border
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(
+            pos2(field.left() + 14.0, field.center().y),
+            Vec2::splat(14.0),
+        ),
+        Icon::Search,
+        theme.text_faint,
+        1.1,
+    );
+    let clear = egui::Rect::from_center_size(
+        pos2(field.right() - 14.0, field.center().y),
+        Vec2::splat(16.0),
+    );
+    let mut text_rect = field.shrink2(vec2(26.0, 0.0));
+    if !st.query.is_empty() {
+        text_rect.max.x = clear.left() - 6.0;
+    }
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(Layout::left_to_right(egui::Align::Center)),
+    );
+    // No widget margin: the field's own 28 px box is the whole frame, so the
+    // text sits dead centre instead of riding high with a gap underneath.
+    child.spacing_mut().interact_size.y = 18.0;
+    let edit = child.add(
+        egui::TextEdit::singleline(&mut st.query)
+            .id_salt("settings-search")
+            .frame(egui::Frame::NONE)
+            .margin(Vec2::ZERO)
+            .desired_width(text_rect.width())
+            .font(theme::ui_font(13.0))
+            .text_color(theme.text)
+            .hint_text(
+                RichText::new("Search settings")
+                    .size(13.0)
+                    .color(theme.text_faint),
+            ),
+    );
+    st.focus_search = edit.has_focus();
+    if edit.changed() {
+        changed = true;
+    }
+    if !st.query.is_empty() {
+        let resp = ui.interact(
+            clear,
+            ui.scope_id().with("settings-search-clear"),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(clear, CornerRadius::same(4), theme.surface);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(clear.center(), Vec2::splat(11.0)),
+            Icon::Close,
+            theme.text_faint,
+            1.1,
+        );
+        if resp.clicked() {
+            st.query.clear();
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn scope_tabs(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    theme: &Theme,
+    left: f32,
+    scope: &mut Scope,
+    has_workspace: bool,
+) {
+    let mut x = left;
+    for candidate in [Scope::User, Scope::Workspace] {
+        let label = candidate.label();
+        let enabled = candidate == Scope::User || has_workspace;
+        let galley =
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), theme::ui_font(13.0), theme.text);
+        let w = galley.size().x + 24.0;
+        let tab = egui::Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height()));
+        let resp = ui.interact(
+            tab,
+            ui.scope_id().with(("settings-scope", label)),
+            Sense::click(),
+        );
+        let active = candidate == *scope;
+        if resp.clicked() && enabled && !active {
+            *scope = candidate;
+        }
+        if active {
+            ui.painter().line_segment(
+                [
+                    pos2(tab.left() + 4.0, tab.bottom() - 1.0),
+                    pos2(tab.right() - 4.0, tab.bottom() - 1.0),
+                ],
+                Stroke::new(1.0, theme.accent),
+            );
+        }
+        let color = if !enabled {
+            theme.text_disabled
+        } else if active {
+            theme.text
+        } else if resp.hovered() {
+            theme.text_dim
+        } else {
+            theme.text_faint
+        };
+        ui.painter().text(
+            tab.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            theme::ui_font(13.0),
+            color,
+        );
+        if enabled && !active && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if !enabled {
+            let _ = resp.on_hover_text(
+                RichText::new("Open a folder to set workspace settings")
+                    .size(11.0)
+                    .color(theme.text_dim),
+            );
+        }
+        x += w;
+    }
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, theme.border_soft),
+    );
+}
+
+fn toc_item(
+    ui: &mut Ui,
+    theme: &Theme,
+    page: Page,
+    current: Page,
+    count: Option<usize>,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
     let active = page == current;
     if active {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(space::RADIUS_S), theme.surface_hi);
+            .rect_filled(rect, CornerRadius::same(3), theme.surface_hi);
     } else if resp.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(space::RADIUS_S),
-            Color32::from_white_alpha(6),
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(3), theme.surface);
+    }
+    let color = if active {
+        theme.text
+    } else if resp.hovered() {
+        theme.text_dim
+    } else {
+        theme.text_faint
+    };
+    if let Some(count) = count {
+        ui.painter().text(
+            pos2(rect.right() - 10.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            count.to_string(),
+            theme::ui_font(11.0),
+            theme.text_faint,
         );
     }
-    let (fg, weight_color) = if active {
-        (theme.accent, theme.text)
-    } else {
-        (theme.text_faint, theme.text_dim)
-    };
-    icons::paint(
-        ui.painter(),
-        egui::Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(14.0, 14.0)),
-        page.icon(),
-        fg,
-        1.1,
-    );
     ui.painter().text(
-        pos2(rect.left() + 34.0, rect.center().y),
+        pos2(rect.left() + 10.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         page.label(),
         theme::ui_font(12.5),
-        weight_color,
+        color,
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -351,39 +674,1654 @@ fn nav_row(ui: &mut Ui, page: Page, current: Page, theme: &Theme) -> egui::Respo
     resp
 }
 
-fn group(ui: &mut Ui, theme: &Theme, title: &str, add: impl FnOnce(&mut Ui)) {
-    ui.label(
-        RichText::new(title)
-            .font(theme::ui_medium(11.0))
-            .color(theme.text_faint),
+// ── Sections ────────────────────────────────────────────────────────────────
+
+fn section_header(ui: &mut Ui, theme: &Theme, title: &str) {
+    ui.add_space(18.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    ui.painter().text(
+        pos2(rect.left() + PAD, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        theme::ui_medium(15.0),
+        theme.text,
     );
-    ui.add_space(space::S);
-    egui::Frame::new()
-        .fill(theme.bg)
-        .stroke(Stroke::new(1.0, theme.border))
-        .corner_radius(CornerRadius::same(space::RADIUS_L))
-        .inner_margin(Margin::same(space::L as i8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
-        });
-    ui.add_space(space::XL);
+    ui.add_space(4.0);
+    ui.painter().line_segment(
+        [
+            pos2(rect.left() + PAD, rect.bottom() + 2.0),
+            pos2(rect.right() - EDGE, rect.bottom() + 2.0),
+        ],
+        Stroke::new(1.0, theme.border),
+    );
 }
 
-fn row(ui: &mut Ui, theme: &Theme, label: &str, add: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        let control_w = 168.0f32.min(ui.available_width() * 0.6);
-        let label_w = (ui.available_width() - control_w - space::S).max(40.0);
-        ui.add(
-            egui::Label::new(RichText::new(label).size(12.5).color(theme.text_dim))
-                .truncate()
-                .wrap_mode(egui::TextWrapMode::Truncate),
+fn text_editor(
+    ui: &mut Ui,
+    s: &mut Settings,
+    d: &Settings,
+    theme: &Theme,
+    rows: &mut Rows<'_>,
+    action: &mut SettingsAction,
+) {
+    if rows.hit("Editor: Font Size", "Controls the font size in pixels.") {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Font Size",
+            "Controls the font size in pixels.",
+            s.mono_size != d.mono_size,
+            82.0,
+            26.0,
+            |ui| number_field(ui, theme, "font-size", &mut s.mono_size, 8.0, 32.0, 0.5),
         );
-        ui.scope(|ui| {
-            ui.set_max_width(label_w.max(40.0));
-        });
-        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| add(ui));
-    });
+        if out.reset {
+            s.mono_size = d.mono_size;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Line Numbers",
+        "Controls the display of line numbers in the editor gutter.",
+    ) {
+        let choices = ["On", "Off"];
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Line Numbers",
+            "Controls the display of line numbers in the editor gutter.",
+            s.show_line_numbers != d.show_line_numbers,
+            186.0,
+            26.0,
+            |ui| {
+                let index = if s.show_line_numbers { 0 } else { 1 };
+                match dropdown(ui, theme, "line-numbers", &choices, index) {
+                    Some(0) => {
+                        s.show_line_numbers = true;
+                        true
+                    }
+                    Some(_) => {
+                        s.show_line_numbers = false;
+                        true
+                    }
+                    None => false,
+                }
+            },
+        );
+        if out.reset {
+            s.show_line_numbers = d.show_line_numbers;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Word Wrap",
+        "Controls how lines that run past the viewport are wrapped.",
+    ) {
+        let choices = ["On", "Off"];
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Word Wrap",
+            "Controls how lines that run past the viewport are wrapped.",
+            s.word_wrap != d.word_wrap,
+            186.0,
+            26.0,
+            |ui| {
+                let index = if s.word_wrap { 0 } else { 1 };
+                match dropdown(ui, theme, "word-wrap", &choices, index) {
+                    Some(0) => {
+                        s.word_wrap = true;
+                        true
+                    }
+                    Some(_) => {
+                        s.word_wrap = false;
+                        true
+                    }
+                    None => false,
+                }
+            },
+        );
+        if out.reset {
+            s.word_wrap = d.word_wrap;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Render Indentation Guides",
+        "Render vertical lines at the leading indentation of a file.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Render Indentation Guides",
+            "Render vertical lines at the leading indentation of a file.",
+            s.indent_guides != d.indent_guides,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.indent_guides),
+        );
+        if out.reset {
+            s.indent_guides = d.indent_guides;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Bracket Pair Colorization",
+        "Colour matching bracket pairs by how deeply they nest.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Bracket Pair Colorization",
+            "Colour matching bracket pairs by how deeply they nest.",
+            s.rainbow_brackets != d.rainbow_brackets,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.rainbow_brackets),
+        );
+        if out.reset {
+            s.rainbow_brackets = d.rainbow_brackets;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Format On Save",
+        "Run the language formatter on a file when it is saved.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Format On Save",
+            "Run the language formatter on a file when it is saved.",
+            s.format_on_save != d.format_on_save,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.format_on_save),
+        );
+        if out.reset {
+            s.format_on_save = d.format_on_save;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Tab Size",
+        "The number of spaces an indentation level uses, or detect it from the file.",
+    ) {
+        let choices = ["Detect from file", "2", "4", "8"];
+        let index = match s.indent_width {
+            None => 0,
+            Some(2) => 1,
+            Some(4) => 2,
+            _ => 3,
+        };
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Tab Size",
+            "The number of spaces an indentation level uses, or detect it from the file.",
+            s.indent_width != d.indent_width,
+            186.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "tab-size", &choices, index) {
+                Some(0) => {
+                    s.indent_width = None;
+                    true
+                }
+                Some(n) => {
+                    s.indent_width = Some(match n {
+                        1 => 2,
+                        2 => 4,
+                        _ => 8,
+                    });
+                    true
+                }
+                None => false,
+            },
+        );
+        if out.reset {
+            s.indent_width = d.indent_width;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Sticky Scroll",
+        "Pins the enclosing scopes to the top of the editor while scrolling.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Sticky Scroll",
+            "Pins the enclosing scopes to the top of the editor while scrolling.",
+            s.sticky_scroll != d.sticky_scroll,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.sticky_scroll),
+        );
+        if out.reset {
+            s.sticky_scroll = d.sticky_scroll;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Sticky Scroll Max Lines",
+        "How many pinned scopes sticky scroll may stack at once.",
+    ) {
+        let mut lines = s.sticky_lines as f32;
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Sticky Scroll Max Lines",
+            "How many pinned scopes sticky scroll may stack at once.",
+            s.sticky_lines != d.sticky_lines,
+            82.0,
+            26.0,
+            |ui| {
+                let changed = number_field(ui, theme, "sticky-lines", &mut lines, 0.0, 5.0, 1.0);
+                s.sticky_lines = lines.round() as usize;
+                changed
+            },
+        );
+        if out.reset {
+            s.sticky_lines = d.sticky_lines;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+}
+
+fn workbench(
+    ui: &mut Ui,
+    s: &mut Settings,
+    d: &Settings,
+    theme: &Theme,
+    rows: &mut Rows<'_>,
+    action: &mut SettingsAction,
+) {
+    if rows.hit(
+        "Workbench: Color Theme",
+        "Specifies the colour theme OxiCode starts in.",
+    ) {
+        let labels: Vec<&str> = theme::Mode::ALL.iter().map(|m| m.label()).collect();
+        let index = theme::Mode::ALL
+            .iter()
+            .position(|m| *m == s.mode())
+            .unwrap_or(0);
+        let out = setting(
+            ui,
+            theme,
+            "Workbench: Color Theme",
+            "Specifies the colour theme OxiCode starts in.",
+            s.mode() != d.mode(),
+            186.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "color-theme", &labels, index) {
+                Some(picked) if picked != index => {
+                    s.set_mode(theme::Mode::ALL[picked]);
+                    true
+                }
+                _ => false,
+            },
+        );
+        if out.reset {
+            s.set_mode(d.mode());
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Workbench: Accent Color",
+        "Tints buttons, focus rings, links and the selection.",
+    ) {
+        let accents = theme::Accent::ALL;
+        let labels: Vec<&str> = accents.iter().map(|a| a.label()).collect();
+        let index = accents.iter().position(|a| *a == s.accent()).unwrap_or(0);
+        let out = setting(
+            ui,
+            theme,
+            "Workbench: Accent Color",
+            "Tints buttons, focus rings, links and the selection.",
+            s.accent() != d.accent(),
+            186.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "accent", &labels, index) {
+                Some(picked) if picked != index => {
+                    s.set_accent(accents[picked]);
+                    true
+                }
+                _ => false,
+            },
+        );
+        if out.reset {
+            s.set_accent(d.accent());
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Workbench: Breadcrumbs: Enabled",
+        "Show the file path and symbol trail above the editor.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Workbench: Breadcrumbs: Enabled",
+            "Show the file path and symbol trail above the editor.",
+            s.breadcrumbs != d.breadcrumbs,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.breadcrumbs),
+        );
+        if out.reset {
+            s.breadcrumbs = d.breadcrumbs;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Workbench › Editor: Enable Preview",
+        "Open a file in a reusable preview tab until it is edited or pinned.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Workbench › Editor: Enable Preview",
+            "Open a file in a reusable preview tab until it is edited or pinned.",
+            s.preview_tabs != d.preview_tabs,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.preview_tabs),
+        );
+        if out.reset {
+            s.preview_tabs = d.preview_tabs;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Workbench › Editor: Open Side By Side Direction",
+        "Where Ctrl+\\ puts the second editor group.",
+    ) {
+        let choices = ["Right", "Below"];
+        let index = if s.split_below { 1 } else { 0 };
+        let out = setting(
+            ui,
+            theme,
+            "Workbench › Editor: Open Side By Side Direction",
+            "Where Ctrl+\\ puts the second editor group.",
+            s.split_below != d.split_below,
+            186.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "split-direction", &choices, index) {
+                Some(0) => {
+                    s.split_below = false;
+                    true
+                }
+                Some(_) => {
+                    s.split_below = true;
+                    true
+                }
+                None => false,
+            },
+        );
+        if out.reset {
+            s.split_below = d.split_below;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Workbench › Explorer: Open Editors Visible",
+        "Show the OPEN EDITORS block above the folder tree.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Workbench › Explorer: Open Editors Visible",
+            "Show the OPEN EDITORS block above the folder tree.",
+            s.open_editors != d.open_editors,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.open_editors),
+        );
+        if out.reset {
+            s.open_editors = d.open_editors;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+}
+
+fn window(
+    ui: &mut Ui,
+    s: &mut Settings,
+    d: &Settings,
+    theme: &Theme,
+    rows: &mut Rows<'_>,
+    action: &mut SettingsAction,
+) {
+    if rows.hit(
+        "Window: Zoom Level",
+        "Scales the whole interface. 100% is the design size.",
+    ) {
+        let mut percent = s.ui_scale * 100.0;
+        let out = setting(
+            ui,
+            theme,
+            "Window: Zoom Level",
+            "Scales the whole interface. 100% is the design size.",
+            (s.ui_scale - d.ui_scale).abs() > f32::EPSILON,
+            96.0,
+            26.0,
+            |ui| {
+                let changed = percent_field(ui, theme, "zoom", &mut percent, 85.0, 135.0);
+                s.ui_scale = percent / 100.0;
+                changed
+            },
+        );
+        if out.reset {
+            s.ui_scale = d.ui_scale;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Window: Open Maximized",
+        "Start OxiCode filling the screen.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Window: Open Maximized",
+            "Start OxiCode filling the screen.",
+            s.maximized != d.maximized,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.maximized),
+        );
+        if out.reset {
+            s.maximized = d.maximized;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+}
+
+fn features(
+    ui: &mut Ui,
+    s: &mut Settings,
+    d: &Settings,
+    theme: &Theme,
+    rows: &mut Rows<'_>,
+    action: &mut SettingsAction,
+) {
+    if rows.hit(
+        "Files: Auto Save",
+        "Write dirty buffers automatically once typing pauses.",
+    ) {
+        let choices = ["After Delay", "Off"];
+        let index = if s.autosave { 0 } else { 1 };
+        let out = setting(
+            ui,
+            theme,
+            "Files: Auto Save",
+            "Write dirty buffers automatically once typing pauses.",
+            s.autosave != d.autosave,
+            186.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "auto-save", &choices, index) {
+                Some(0) => {
+                    s.autosave = true;
+                    true
+                }
+                Some(_) => {
+                    s.autosave = false;
+                    true
+                }
+                None => false,
+            },
+        );
+        if out.reset {
+            s.autosave = d.autosave;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Agent: Full Auto Approvals",
+        "Let the agent run tools without asking first. Use with care.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Agent: Full Auto Approvals",
+            "Let the agent run tools without asking first. Use with care.",
+            s.full_auto != d.full_auto,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.full_auto),
+        );
+        if out.reset {
+            s.full_auto = d.full_auto;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Agent: Show Only Free Agents",
+        "Hide paid models in the model picker.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Agent: Show Only Free Agents",
+            "Hide paid models in the model picker.",
+            s.free_agents_only != d.free_agents_only,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.free_agents_only),
+        );
+        if out.reset {
+            s.free_agents_only = d.free_agents_only;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Agent: Show Token Usage",
+        "Show the session token count and cost in the status bar.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Agent: Show Token Usage",
+            "Show the session token count and cost in the status bar.",
+            s.show_usage != d.show_usage,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.show_usage),
+        );
+        if out.reset {
+            s.show_usage = d.show_usage;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Agent: Model Catalog",
+        "Providers and models are written to Kilo's own configuration, so the CLI sees them too.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Agent: Model Catalog",
+            "Providers and models are written to Kilo's own configuration, so the CLI sees them too.",
+            false,
+            248.0,
+            26.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if crate::ui::secondary_button(ui, "Add Model…", theme).clicked() {
+                    action.add_model = true;
+                }
+                if crate::ui::secondary_button(ui, "Add Provider…", theme).clicked() {
+                    action.add_provider = true;
+                }
+                false
+            },
+        );
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Notifications: Enabled",
+        "Show a toast when an agent run finishes or needs approval.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Notifications: Enabled",
+            "Show a toast when an agent run finishes or needs approval.",
+            s.notifications != d.notifications,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.notifications),
+        );
+        if out.reset {
+            s.notifications = d.notifications;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Notifications: Sound",
+        "Play a sound with each notification.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Notifications: Sound",
+            "Play a sound with each notification.",
+            s.notification_sound != d.notification_sound,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.notification_sound),
+        );
+        if out.reset {
+            s.notification_sound = d.notification_sound;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Notifications: Only When Unfocused",
+        "Skip toasts and sound while OxiCode is the active window.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Notifications: Only When Unfocused",
+            "Skip toasts and sound while OxiCode is the active window.",
+            s.notify_only_unfocused != d.notify_only_unfocused,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.notify_only_unfocused),
+        );
+        if out.reset {
+            s.notify_only_unfocused = d.notify_only_unfocused;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Notifications: Preview Sound",
+        "Play the run-finished sound once, at the current volume.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Notifications: Preview Sound",
+            "Play the run-finished sound once, at the current volume.",
+            false,
+            110.0,
+            26.0,
+            |ui| {
+                if crate::ui::secondary_button(ui, "Play", theme).clicked() {
+                    action.test_sound = true;
+                }
+                false
+            },
+        );
+        action.edited |= out.changed;
+    }
+    let volume = s.sound_volume.unwrap_or(0.8);
+    let sound_rows = [
+        (
+            "notifications-sound-complete",
+            "Notifications › Sound: Agent Finished",
+            "Plays when an agent run finishes.",
+            notify::Kind::Complete,
+            &mut s.sound_complete,
+            d.sound_complete.clone(),
+        ),
+        (
+            "notifications-sound-approval",
+            "Notifications › Sound: Approval Needed",
+            "Plays when the agent is waiting for your approval.",
+            notify::Kind::Approval,
+            &mut s.sound_approval,
+            d.sound_approval.clone(),
+        ),
+        (
+            "notifications-sound-error",
+            "Notifications › Sound: Run Failed",
+            "Plays when a run fails or the agent reports an error.",
+            notify::Kind::Error,
+            &mut s.sound_error,
+            d.sound_error.clone(),
+        ),
+        (
+            "notifications-sound-alert",
+            "Notifications › Sound: Needs Attention",
+            "Plays when the Kilo Code kernel drops out from under a session.",
+            notify::Kind::Alert,
+            &mut s.sound_alert,
+            d.sound_alert.clone(),
+        ),
+    ];
+    for (id, title, desc, kind, value, baseline) in sound_rows {
+        if !rows.hit(title, desc) {
+            continue;
+        }
+        let out = setting(
+            ui,
+            theme,
+            title,
+            desc,
+            *value != baseline,
+            224.0,
+            26.0,
+            |ui| sound_picker(ui, theme, id, kind, value, volume),
+        );
+        if out.reset {
+            *value = baseline;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Notifications: Volume",
+        "How loud notification sounds play, from silent to full.",
+    ) {
+        let mut percent = volume * 100.0;
+        let out = setting(
+            ui,
+            theme,
+            "Notifications: Volume",
+            "How loud notification sounds play, from silent to full.",
+            s.sound_volume != d.sound_volume,
+            72.0,
+            26.0,
+            |ui| {
+                let changed = percent_field(ui, theme, "sound-volume", &mut percent, 0.0, 100.0);
+                s.sound_volume = Some((percent / 100.0).clamp(0.0, 1.0));
+                changed
+            },
+        );
+        if out.reset {
+            s.sound_volume = d.sound_volume;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn application(
+    ui: &mut Ui,
+    s: &mut Settings,
+    d: &Settings,
+    status: &AgentStatus,
+    model_label: &str,
+    usage: Usage,
+    profile: Option<&Profile>,
+    update: &Updater,
+    theme: &Theme,
+    rows: &mut Rows<'_>,
+    action: &mut SettingsAction,
+) {
+    if rows.hit(
+        "Kilo Code: Account",
+        "Sign in to Kilo Code so the agent can run without a terminal.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Kilo Code: Account",
+            "Sign in to Kilo Code so the agent can run without a terminal.",
+            false,
+            230.0,
+            26.0,
+            |ui| {
+                match profile {
+                    Some(profile) => {
+                        let name = profile.display();
+                        ui.label(RichText::new(name).size(12.5).color(theme.text_dim));
+                        if !profile.email.is_empty()
+                            && profile.email != name
+                            && crate::ui::secondary_button(ui, "Sign out", theme).clicked()
+                        {
+                            action.sign_out = true;
+                        }
+                    }
+                    None => {
+                        if crate::ui::primary_button(ui, "Sign in", None, theme).clicked() {
+                            action.sign_in = true;
+                        }
+                    }
+                }
+                false
+            },
+        );
+        action.edited |= out.changed;
+    }
+    // State that changes by itself lives in the description, where it has room
+    // to be read; the control column stays a tidy pair of buttons.
+    let kernel_desc = match status {
+        AgentStatus::Ready { version, .. } => {
+            format!("The local Kilo Code process the agent panel talks to. Connected · {version}")
+        }
+        AgentStatus::Starting => {
+            "The local Kilo Code process the agent panel talks to. Starting…".to_string()
+        }
+        AgentStatus::Offline(msg) => {
+            format!("The local Kilo Code process the agent panel talks to. {msg}")
+        }
+    };
+    if rows.hit("Kilo Code: Kernel", &kernel_desc) {
+        let out = setting(
+            ui,
+            theme,
+            "Kilo Code: Kernel",
+            &kernel_desc,
+            false,
+            196.0,
+            26.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if crate::ui::secondary_button(ui, "Restart", theme).clicked() {
+                    action.restart = true;
+                }
+                if crate::ui::secondary_button(ui, "Refresh", theme).clicked() {
+                    action.refresh = true;
+                }
+                false
+            },
+        );
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Kilo Code: Binary Path",
+        "Leave empty to use the bundled CLI, then PATH, npm and bun installs.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Kilo Code: Binary Path",
+            "Leave empty to use the bundled CLI, then PATH, npm and bun installs.",
+            s.kilo_bin != d.kilo_bin,
+            248.0,
+            26.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let mut path = s.kilo_bin.clone().unwrap_or_default();
+                let changed = text_field(ui, theme, "kilo-bin", &mut path, 168.0, "Auto-detect");
+                if changed {
+                    s.kilo_bin = if path.trim().is_empty() {
+                        None
+                    } else {
+                        Some(path.trim().to_string())
+                    };
+                }
+                if crate::ui::secondary_button(ui, "Browse…", theme).clicked() {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .set_title("Select the Kilo Code executable")
+                        .pick_file()
+                    {
+                        s.kilo_bin = Some(file.to_string_lossy().to_string());
+                        action.restart = true;
+                        return true;
+                    }
+                }
+                changed
+            },
+        );
+        if out.reset {
+            s.kilo_bin = d.kilo_bin.clone();
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit("Agent: Model", "The model the composer sends prompts to.") {
+        let out = setting(
+            ui,
+            theme,
+            "Agent: Model",
+            "The model the composer sends prompts to.",
+            false,
+            230.0,
+            26.0,
+            |ui| {
+                ui.label(
+                    RichText::new(title_case(model_label))
+                        .size(12.5)
+                        .color(theme.text_dim),
+                );
+                false
+            },
+        );
+        action.edited |= out.changed;
+    }
+    let usage_desc = format!(
+        "{} in · {} out · {} total · {} — counted from every message in the active session.",
+        format_tokens(usage.input),
+        format_tokens(usage.output),
+        format_tokens(usage.total()),
+        format_cost(usage.cost)
+    );
+    if rows.hit("Agent: Session Usage", &usage_desc) {
+        let out = setting(
+            ui,
+            theme,
+            "Agent: Session Usage",
+            &usage_desc,
+            false,
+            210.0,
+            4.0,
+            |ui| {
+                usage_bar(ui, theme, usage);
+                false
+            },
+        );
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Update: Check At Startup",
+        "Ask GitHub for a newer release once when OxiCode opens.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Update: Check At Startup",
+            "Ask GitHub for a newer release once when OxiCode opens.",
+            s.auto_check_updates != d.auto_check_updates,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.auto_check_updates),
+        );
+        if out.reset {
+            s.auto_check_updates = d.auto_check_updates;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    let (_dot, state) = update_status(update, theme);
+    let update_desc = format!("The installed build is v{}. {state}", crate::VERSION);
+    if rows.hit("Update: Version", &update_desc) {
+        let out = setting(
+            ui,
+            theme,
+            "Update: Version",
+            &update_desc,
+            false,
+            196.0,
+            26.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                match update.phase {
+                    Phase::Available | Phase::Ready => {
+                        if crate::ui::primary_button(ui, "Install", None, theme).clicked() {
+                            action.install_update = true;
+                        }
+                    }
+                    Phase::Downloading | Phase::Checking => {}
+                    _ => {
+                        if crate::ui::secondary_button(ui, "Check now", theme).clicked() {
+                            action.check_updates = true;
+                        }
+                    }
+                }
+                if update.release.is_some()
+                    && crate::ui::secondary_button(ui, "Notes", theme).clicked()
+                {
+                    action.open_releases = true;
+                }
+                false
+            },
+        );
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Application: About",
+        "Pure Rust · egui · Kilo Code agents. The kernel ships with OxiCode.",
+    ) {
+        ui.add_space(10.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+        icons::logo(
+            ui.painter(),
+            egui::Rect::from_min_size(
+                pos2(rect.left() + PAD, rect.center().y - 12.0),
+                Vec2::splat(24.0),
+            ),
+            theme.text,
+        );
+        ui.painter().text(
+            pos2(rect.left() + PAD + 34.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            format!("OxiCode {} · pure Rust · egui", crate::VERSION),
+            theme::ui_font(12.0),
+            theme.text_faint,
+        );
+        ui.add_space(6.0);
+    }
+}
+
+fn update_status(update: &Updater, theme: &Theme) -> (Color32, String) {
+    match update.phase {
+        Phase::Idle => (theme.text_disabled, "Not checked yet".to_string()),
+        Phase::Checking => (theme.yellow, "Checking GitHub…".to_string()),
+        Phase::UpToDate => (
+            theme.green,
+            if update.note.is_empty() {
+                "You are up to date.".to_string()
+            } else {
+                update.note.clone()
+            },
+        ),
+        Phase::Available => (
+            theme.accent,
+            format!(
+                "v{} is available",
+                update
+                    .release
+                    .as_ref()
+                    .map(|r| r.version.clone())
+                    .unwrap_or_default()
+            ),
+        ),
+        Phase::Downloading => (
+            theme.accent,
+            format!("Downloading… {:.0}%", update.progress * 100.0),
+        ),
+        Phase::Ready => (theme.green, "Ready — restart to install".to_string()),
+        Phase::Failed => {
+            let color = if update.note.starts_with("No releases") {
+                theme.yellow
+            } else {
+                theme.red
+            };
+            (color, update.note.clone())
+        }
+    }
+}
+
+fn usage_bar(ui: &mut Ui, theme: &Theme, usage: Usage) {
+    let (rect, _) = ui.allocate_exact_size(vec2(210.0, 4.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(2), theme.border);
+    let total = usage.total();
+    if total == 0 {
+        return;
+    }
+    let input_w = rect.width() * usage.input as f32 / total as f32;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(rect.min, pos2(rect.left() + input_w, rect.bottom())),
+        CornerRadius::same(2),
+        theme.accent,
+    );
+    if usage.output > 0 {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(pos2(rect.left() + input_w + 1.0, rect.top()), rect.max),
+            CornerRadius::same(2),
+            theme.accent.gamma_multiply(0.45),
+        );
+    }
+}
+
+// ── Rows ────────────────────────────────────────────────────────────────────
+
+/// Matches setting rows against the search box and counts what survived.
+struct Rows<'a> {
+    query: &'a str,
+    total: usize,
+    /// Count matches without letting any row draw: the pre-pass that numbers
+    /// the rail and keeps empty sections out of the list.
+    counting: bool,
+}
+
+impl<'a> Rows<'a> {
+    fn new(query: &'a str) -> Self {
+        Self {
+            query,
+            total: 0,
+            counting: false,
+        }
+    }
+
+    fn counting(query: &'a str) -> Self {
+        Self {
+            query,
+            total: 0,
+            counting: true,
+        }
+    }
+
+    fn hit(&mut self, title: &str, desc: &str) -> bool {
+        if self.query.is_empty() {
+            return !self.counting;
+        }
+        let q = self.query.to_lowercase();
+        let matched = title.to_lowercase().contains(&q) || desc.to_lowercase().contains(&q);
+        if matched {
+            self.total += 1;
+        }
+        matched && !self.counting
+    }
+}
+
+struct RowOut {
+    changed: bool,
+    reset: bool,
+}
+
+/// One setting row: name, description under it, control on the right, and a
+/// hairline under the whole thing.
+#[allow(clippy::too_many_arguments)]
+fn setting(
+    ui: &mut Ui,
+    theme: &Theme,
+    title: &str,
+    desc: &str,
+    modified: bool,
+    control_w: f32,
+    control_h: f32,
+    control: impl FnOnce(&mut Ui) -> bool,
+) -> RowOut {
+    let width = ui.available_width();
+    // Wide column: the control sits at the right, VS Code's two-column row. A
+    // narrow one wraps it under the description rather than squeezing the
+    // words into a sliver, which is what VS Code does in a small group too.
+    let stacked = width < 560.0;
+    let control_w = if stacked {
+        (width - PAD * 2.0).min(260.0)
+    } else {
+        control_w.min((width - 200.0).max(72.0))
+    };
+    let zone = if stacked { 0.0 } else { control_w + 30.0 };
+    let text_w = (width - PAD * 2.0 - zone).max(96.0);
+    let title_galley = ui.painter().layout_no_wrap(
+        crate::design::ellipsize(title, text_w, 6.6),
+        theme::ui_font(13.0),
+        theme.text,
+    );
+    let desc_galley = ui.painter().layout(
+        desc.to_owned(),
+        theme::ui_font(12.0),
+        theme.text_faint,
+        text_w,
+    );
+    let text_h = title_galley.size().y + 3.0 + desc_galley.size().y;
+    let row_h = if stacked {
+        text_h + control_h + 32.0
+    } else {
+        (text_h + 24.0).max(control_h + 22.0).max(52.0)
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+
+    let top = rect.top() + 12.0;
+    ui.painter().galley(
+        pos2(rect.left() + PAD, top),
+        title_galley.clone(),
+        theme.text,
+    );
+    ui.painter().galley(
+        pos2(rect.left() + PAD, top + title_galley.size().y + 3.0),
+        desc_galley,
+        theme.text_faint,
+    );
+    if modified {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(pos2(rect.left() + PAD - 8.0, top), vec2(2.0, row_h - 24.0)),
+            CornerRadius::same(1),
+            theme.accent,
+        );
+    }
+
+    let mut out = RowOut {
+        changed: false,
+        reset: false,
+    };
+    // The arrow owns the pointer once it is under it, so the row's own hover
+    // flag cannot decide whether it exists: check the arrow's rect too.
+    let hit = egui::Rect::from_center_size(
+        pos2(
+            rect.right() - EDGE - if stacked { 0.0 } else { control_w } - 18.0,
+            top + 6.0,
+        ),
+        Vec2::splat(18.0),
+    );
+    if modified && (resp.hovered() || ui.rect_contains_pointer(hit)) {
+        let reset = ui.interact(
+            hit,
+            ui.scope_id().with(("settings-reset", title)),
+            Sense::click(),
+        );
+        if reset.hovered() {
+            ui.painter()
+                .rect_filled(hit, CornerRadius::same(4), theme.surface_hi);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(hit.center(), Vec2::splat(12.0)),
+            Icon::Undo,
+            theme.text_faint,
+            1.1,
+        );
+        if reset.clicked() {
+            out.reset = true;
+        }
+        let _ = reset.on_hover_text(
+            RichText::new("Reset this setting")
+                .size(11.0)
+                .color(theme.text_dim),
+        );
+    }
+
+    let (control_rect, layout) = if stacked {
+        (
+            egui::Rect::from_min_size(
+                pos2(rect.left() + PAD, top + text_h + 10.0),
+                vec2(control_w, control_h),
+            ),
+            Layout::left_to_right(egui::Align::Min),
+        )
+    } else {
+        (
+            egui::Rect::from_min_size(
+                pos2(rect.right() - EDGE - control_w, top),
+                vec2(control_w, control_h),
+            ),
+            Layout::right_to_left(egui::Align::Min),
+        )
+    };
+    let mut zone_ui = ui.new_child(egui::UiBuilder::new().max_rect(control_rect).layout(layout));
+    zone_ui.spacing_mut().item_spacing.x = 6.0;
+    out.changed = control(&mut zone_ui);
+
+    ui.painter().line_segment(
+        [
+            pos2(rect.left(), rect.bottom() - 0.5),
+            pos2(rect.right(), rect.bottom() - 0.5),
+        ],
+        Stroke::new(1.0, theme.border_soft),
+    );
+    out
+}
+
+// ── Controls ────────────────────────────────────────────────────────────────
+
+/// On/off settings use the app's switch rather than a VS Code checkbox: the
+/// rest of OxiCode reads this way, so settings should too.
+fn toggle(ui: &mut Ui, theme: &Theme, value: &mut bool) -> bool {
+    crate::ui::switch(ui, value, theme).changed()
+}
+
+/// The bundled library plus a file pick, in the order the menu shows them.
+const SOUND_OPTIONS: [(&str, &str); 10] = [
+    ("none", "None"),
+    ("chime", "Chime"),
+    ("ding", "Ding"),
+    ("pop", "Pop"),
+    ("alert", "Alert"),
+    ("success", "Success"),
+    ("complete", "Complete"),
+    ("approval", "Approval"),
+    ("error", "Error"),
+    ("question", "Question"),
+];
+
+/// A sound row's control: the pick as a dropdown, with a play button that
+/// previews whatever is set — the same pairing Barang uses.
+fn sound_picker(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: &str,
+    kind: notify::Kind,
+    value: &mut Option<String>,
+    volume: f32,
+) -> bool {
+    let current = value
+        .clone()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| kind.default_sound().to_string());
+    ui.spacing_mut().item_spacing.x = 8.0;
+    if play_button(ui, theme) {
+        notify::play(&current, volume);
+    }
+    let mut labels: Vec<String> = SOUND_OPTIONS.iter().map(|(_, l)| l.to_string()).collect();
+    let custom_index = SOUND_OPTIONS.len();
+    let index = if notify::is_custom(&current) {
+        labels.push(notify::label(&current));
+        custom_index
+    } else {
+        labels.push("Choose File…".to_string());
+        SOUND_OPTIONS
+            .iter()
+            .position(|(key, _)| *key == current)
+            .unwrap_or(0)
+    };
+    let refs: Vec<&str> = labels.iter().map(|l| l.as_str()).collect();
+    match dropdown(ui, theme, id, &refs, index) {
+        Some(pick) if pick == custom_index => {
+            let Some(file) = rfd::FileDialog::new()
+                .set_title("Choose a notification sound")
+                .add_filter("WAV audio", &["wav"])
+                .pick_file()
+            else {
+                return false;
+            };
+            let path = format!("file:{}", file.display());
+            notify::play(&path, volume);
+            *value = Some(path);
+            true
+        }
+        Some(pick) => {
+            let (key, _) = SOUND_OPTIONS[pick];
+            *value = Some(key.to_string());
+            if key != "none" {
+                notify::play(key, volume);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+fn play_button(ui: &mut Ui, theme: &Theme) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let hot = resp.hovered();
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(3),
+        if hot { theme.surface_hi } else { theme.surface },
+        Stroke::new(
+            1.0,
+            if hot {
+                theme.border_strong
+            } else {
+                theme.border
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(rect.center(), Vec2::splat(12.0)),
+        Icon::Play,
+        if hot { theme.text } else { theme.text_dim },
+        1.2,
+    );
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(
+        RichText::new("Preview this sound")
+            .size(11.0)
+            .color(theme.text_dim),
+    )
+    .clicked()
+}
+
+fn dropdown(ui: &mut Ui, theme: &Theme, id: &str, labels: &[&str], index: usize) -> Option<usize> {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    let open_id = egui::Id::unique(("settings-dropdown", id));
+    let mut open = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    let mut just_opened = false;
+    if resp.clicked() {
+        just_opened = !open;
+        open = just_opened;
+    }
+    let stroke = if open || resp.hovered() {
+        theme.border_strong
+    } else {
+        theme.border
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(3),
+        theme.surface_hi,
+        Stroke::new(1.0, stroke),
+        StrokeKind::Inside,
+    );
+    let label = labels.get(index).copied().unwrap_or("");
+    ui.painter().text(
+        pos2(rect.left() + 8.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        crate::design::ellipsize(label, rect.width() - 34.0, 6.4),
+        theme::ui_font(13.0),
+        theme.text,
+    );
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(
+            pos2(rect.right() - 12.0, rect.center().y),
+            Vec2::splat(12.0),
+        ),
+        Icon::ChevronDown,
+        theme.text_faint,
+        1.1,
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let mut picked = None;
+    if open {
+        let mut list = egui::Rect::NOTHING;
+        egui::Area::new(open_id.with("list"))
+            .order(crate::ui::MODAL_ORDER)
+            .fixed_pos(pos2(rect.left(), rect.bottom() + 2.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(theme.surface_hi)
+                    .stroke(Stroke::new(1.0, theme.border_strong))
+                    .corner_radius(CornerRadius::same(3))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 6],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_black_alpha(80),
+                    })
+                    .inner_margin(egui::Margin::symmetric(0, 4))
+                    .show(ui, |ui| {
+                        ui.set_min_width(rect.width());
+                        for (i, label) in labels.iter().enumerate() {
+                            let (item, item_resp) =
+                                ui.allocate_exact_size(vec2(rect.width(), 24.0), Sense::click());
+                            if item_resp.hovered() {
+                                ui.painter()
+                                    .rect_filled(item, CornerRadius::ZERO, theme.accent);
+                            }
+                            ui.painter().text(
+                                pos2(item.left() + 8.0, item.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                *label,
+                                theme::ui_font(13.0),
+                                if item_resp.hovered() {
+                                    theme::on_accent(theme.accent)
+                                } else if i == index {
+                                    theme.text
+                                } else {
+                                    theme.text_dim
+                                },
+                            );
+                            if i == index {
+                                icons::paint(
+                                    ui.painter(),
+                                    egui::Rect::from_center_size(
+                                        pos2(item.right() - 12.0, item.center().y),
+                                        Vec2::splat(11.0),
+                                    ),
+                                    Icon::Check,
+                                    if item_resp.hovered() {
+                                        theme::on_accent(theme.accent)
+                                    } else {
+                                        theme.text_faint
+                                    },
+                                    1.2,
+                                );
+                            }
+                            if item_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if item_resp.clicked() {
+                                picked = Some(i);
+                            }
+                        }
+                    });
+                list = ui.min_rect();
+            });
+        let clicked_out = !just_opened
+            && ui.ctx().input(|i| {
+                i.pointer.any_click()
+                    && i.pointer
+                        .interact_pos()
+                        .map(|p| !list.expand(6.0).contains(p))
+                        .unwrap_or(false)
+            });
+        if picked.is_some() || clicked_out || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    picked
+}
+
+/// A number box that edits a float in place; returns `true` when it changed.
+fn number_field(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    step: f32,
+) -> bool {
+    let buf_id = egui::Id::unique(("settings-number", id));
+    let mut buf = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(buf_id))
+        .unwrap_or_else(|| format_number(*value, step));
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(3),
+        theme.surface_hi,
+        Stroke::new(1.0, theme.border),
+        StrokeKind::Inside,
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(8.0, 0.0)))
+            .layout(Layout::left_to_right(egui::Align::Center)),
+    );
+    let resp = child.add(
+        egui::TextEdit::singleline(&mut buf)
+            .id_salt(buf_id)
+            .frame(egui::Frame::NONE)
+            .desired_width(rect.width() - 16.0)
+            .font(theme::ui_font(13.0))
+            .text_color(theme.text)
+            .align(egui::Align2::LEFT_CENTER),
+    );
+    let mut changed = false;
+    if resp.changed() {
+        if let Ok(parsed) = buf.trim().parse::<f32>() {
+            let clamped = (parsed / step).round() * step;
+            *value = clamped.clamp(min, max);
+            changed = true;
+        }
+    }
+    if resp.lost_focus() {
+        buf = format_number(*value, step);
+        ui.ctx().data_mut(|d| d.insert_temp(buf_id, buf));
+    } else {
+        ui.ctx().data_mut(|d| d.insert_temp(buf_id, buf));
+    }
+    changed
+}
+
+/// Zoom-style field: shows a percentage, edits a percentage.
+fn percent_field(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+) -> bool {
+    let buf_id = egui::Id::unique(("settings-percent", id));
+    let mut buf = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(buf_id))
+        .unwrap_or_else(|| format!("{:.0}%", *value));
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(3),
+        theme.surface_hi,
+        Stroke::new(1.0, theme.border),
+        StrokeKind::Inside,
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(8.0, 0.0)))
+            .layout(Layout::left_to_right(egui::Align::Center)),
+    );
+    let resp = child.add(
+        egui::TextEdit::singleline(&mut buf)
+            .id_salt(buf_id)
+            .frame(egui::Frame::NONE)
+            .desired_width(rect.width() - 16.0)
+            .font(theme::ui_font(13.0))
+            .text_color(theme.text),
+    );
+    let mut changed = false;
+    if resp.changed() {
+        let digits: String = buf.chars().filter(|c| c.is_ascii_digit()).collect();
+        if let Ok(parsed) = digits.parse::<f32>() {
+            *value = parsed.clamp(min, max);
+            changed = true;
+        }
+    }
+    if resp.lost_focus() {
+        buf = format!("{:.0}%", *value);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(buf_id, buf));
+    changed
+}
+
+fn text_field(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: &str,
+    buf: &mut String,
+    width: f32,
+    hint: &str,
+) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(3),
+        theme.surface_hi,
+        Stroke::new(1.0, theme.border),
+        StrokeKind::Inside,
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(8.0, 0.0)))
+            .layout(Layout::left_to_right(egui::Align::Center)),
+    );
+    child
+        .add(
+            egui::TextEdit::singleline(buf)
+                .id_salt(id)
+                .frame(egui::Frame::NONE)
+                .desired_width(rect.width() - 16.0)
+                .font(theme::ui_font(12.5))
+                .text_color(theme.text)
+                .hint_text(RichText::new(hint).size(12.5).color(theme.text_disabled)),
+        )
+        .changed()
+}
+
+// ── Small helpers ───────────────────────────────────────────────────────────
+
+fn format_number(value: f32, step: f32) -> String {
+    if step >= 1.0 {
+        format!("{:.0}", value)
+    } else {
+        format!("{value:.1}")
+    }
 }
 
 fn title_case(text: &str) -> String {
@@ -392,550 +2330,6 @@ fn title_case(text: &str) -> String {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
     }
-}
-
-fn hint(ui: &mut Ui, theme: &Theme, text: &str) {
-    ui.add(
-        egui::Label::new(RichText::new(text).size(10.5).color(theme.text_faint))
-            .wrap_mode(egui::TextWrapMode::Wrap),
-    );
-}
-
-fn toggle(ui: &mut Ui, theme: &Theme, label: &str, description: &str, value: &mut bool) -> bool {
-    let mut changed = false;
-    row(ui, theme, label, |ui| {
-        changed = crate::ui::switch(ui, value, theme).changed();
-    });
-    ui.add_space(2.0);
-    hint(ui, theme, description);
-    ui.add_space(space::M);
-    changed
-}
-
-fn slider(ui: &mut Ui, theme: &Theme, add: impl FnOnce(&mut Ui) -> egui::Response) {
-    ui.scope(|ui| {
-        let widgets = &mut ui.style_mut().visuals.widgets;
-        widgets.inactive.bg_fill = theme.border_strong;
-        widgets.inactive.corner_radius = egui::CornerRadius::same(2);
-        ui.style_mut().spacing.slider_width = 150.0;
-        ui.style_mut().spacing.slider_rail_height = 4.0;
-        let _ = add(ui);
-    });
-}
-
-fn section_divider(ui: &mut Ui, theme: &Theme) {
-    ui.add_space(space::M);
-    crate::ui::hline(ui, theme);
-    ui.add_space(space::M);
-}
-
-fn segmented(ui: &mut Ui, theme: &Theme, labels: &[&str], selected: &mut usize) -> bool {
-    let height = 32.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    let radius = CornerRadius::same(space::RADIUS_M);
-    ui.painter().rect_filled(rect, radius, theme.surface);
-    ui.painter().rect_stroke(
-        rect,
-        radius,
-        Stroke::new(1.0, theme.border),
-        egui::StrokeKind::Inside,
-    );
-    let count = labels.len().max(1);
-    let cell_w = rect.width() / count as f32;
-    let mut changed = false;
-    for (i, label) in labels.iter().enumerate() {
-        let cell = egui::Rect::from_min_size(
-            pos2(rect.left() + cell_w * i as f32 + 3.0, rect.top() + 3.0),
-            vec2(cell_w - 6.0, height - 6.0),
-        );
-        let resp = ui.interact(cell, ui.scope_id().with(("segmented", i)), Sense::click());
-        let active = i == *selected;
-        if active {
-            ui.painter()
-                .rect_filled(cell, CornerRadius::same(space::RADIUS_S), theme.accent);
-        } else if resp.hovered() {
-            ui.painter()
-                .rect_filled(cell, CornerRadius::same(space::RADIUS_S), theme.surface_hi);
-        }
-        let color = if active {
-            theme::on_accent(theme.accent)
-        } else {
-            theme.text_dim
-        };
-        ui.painter().text(
-            cell.center(),
-            egui::Align2::CENTER_CENTER,
-            *label,
-            theme::ui_medium(12.0),
-            color,
-        );
-        if resp.clicked() && !active {
-            *selected = i;
-            changed = true;
-        }
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-    }
-    changed
-}
-
-fn theme_card(
-    ui: &mut Ui,
-    theme: &Theme,
-    accent: theme::Accent,
-    selected: bool,
-    width: f32,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 46.0), Sense::click());
-    let border = if selected {
-        Stroke::new(1.5, theme.accent)
-    } else if resp.hovered() {
-        Stroke::new(1.0, theme.border_strong)
-    } else {
-        Stroke::new(1.0, theme.border)
-    };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(space::RADIUS_M),
-        theme.surface,
-        border,
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().circle_filled(
-        pos2(rect.left() + 20.0, rect.center().y),
-        7.0,
-        accent.swatch(),
-    );
-    ui.painter().text(
-        pos2(rect.left() + 36.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        accent.label(),
-        theme::ui_font(12.0),
-        if selected { theme.text } else { theme.text_dim },
-    );
-    if selected {
-        icons::paint(
-            ui.painter(),
-            egui::Rect::from_center_size(
-                pos2(rect.right() - 16.0, rect.center().y),
-                vec2(12.0, 12.0),
-            ),
-            Icon::Check,
-            theme.accent,
-            1.2,
-        );
-    }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp
-}
-
-fn theme_cards(ui: &mut Ui, theme: &Theme, settings: &mut Settings, action: &mut SettingsAction) {
-    let cols = 3usize;
-    let gap = space::S;
-    let width = ui.available_width();
-    let card_w = (width - gap * (cols as f32 - 1.0)) / cols as f32;
-    let current = settings.accent();
-    let accents = theme::Accent::ALL;
-    for start in (0..accents.len()).step_by(cols) {
-        if start > 0 {
-            ui.add_space(gap);
-        }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for accent in accents.iter().skip(start).take(cols) {
-                let selected = *accent == current;
-                let resp = theme_card(ui, theme, *accent, selected, card_w);
-                if resp.clicked() && !selected {
-                    settings.set_accent(*accent);
-                    action.edited = true;
-                }
-            }
-        });
-    }
-}
-
-fn appearance(ui: &mut Ui, settings: &mut Settings, theme: &Theme, action: &mut SettingsAction) {
-    group(ui, theme, "Mode", |ui| {
-        let labels: Vec<&str> = theme::Mode::ALL.iter().map(|m| m.label()).collect();
-        let mut selected = theme::Mode::ALL
-            .iter()
-            .position(|m| *m == settings.mode())
-            .unwrap_or(0);
-        if segmented(ui, theme, &labels, &mut selected) {
-            settings.set_mode(theme::Mode::ALL[selected]);
-            action.edited = true;
-        }
-        ui.add_space(space::S);
-        hint(ui, theme, settings.mode().blurb());
-    });
-
-    group(ui, theme, "Color Theme", |ui| {
-        theme_cards(ui, theme, settings, action);
-        ui.add_space(space::S);
-        hint(
-            ui,
-            theme,
-            "Tints buttons, focus rings, links and the selection.",
-        );
-    });
-
-    group(ui, theme, "Display", |ui| {
-        row(ui, theme, "UI Scale", |ui| {
-            let before = settings.ui_scale;
-            slider(ui, theme, |ui| {
-                ui.add(
-                    egui::Slider::new(&mut settings.ui_scale, 0.85..=1.35)
-                        .step_by(0.05)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                        .trailing_fill(true),
-                )
-            });
-            if (settings.ui_scale - before).abs() > f32::EPSILON {
-                action.edited = true;
-            }
-        });
-        ui.add_space(space::M);
-
-        row(ui, theme, "Editor Font", |ui| {
-            let before = settings.mono_size;
-            slider(ui, theme, |ui| {
-                ui.add(
-                    egui::Slider::new(&mut settings.mono_size, 10.0..=22.0)
-                        .step_by(0.5)
-                        .custom_formatter(|v, _| format!("{v:.1} pt"))
-                        .trailing_fill(true),
-                )
-            });
-            if (settings.mono_size - before).abs() > f32::EPSILON {
-                action.edited = true;
-            }
-        });
-        ui.add_space(space::S);
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Line Numbers",
-            "Show gutter line numbers in the editor.",
-            &mut settings.show_line_numbers,
-        );
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Open Maximized",
-            "Start OxiCode filling the screen. On by default.",
-            &mut settings.maximized,
-        );
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Word Wrap",
-            "Soft-wrap long lines in the editor. Alt+Z toggles it from anywhere.",
-            &mut settings.word_wrap,
-        );
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Preview Tabs",
-            "Single click opens a reusable tab; double click or editing pins it. Ctrl+\\ splits the editor.",
-            &mut settings.preview_tabs,
-        );
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Open Editors",
-            "Show the OPEN EDITORS list above the folder tree.",
-            &mut settings.open_editors,
-        );
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Split Below",
-            "Stack the second editor pane under the first instead of beside it.",
-            &mut settings.split_below,
-        );
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Show Usage",
-            "Session token and cost totals in the status bar.",
-            &mut settings.show_usage,
-        );
-    });
-}
-
-fn agent(
-    ui: &mut Ui,
-    settings: &mut Settings,
-    model_label: &str,
-    theme: &Theme,
-    action: &mut SettingsAction,
-) {
-    group(ui, theme, "Model", |ui| {
-        row(ui, theme, "Current", |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(title_case(model_label))
-                        .size(12.0)
-                        .color(theme.text),
-                )
-                .truncate(),
-            );
-        });
-        ui.add_space(space::M);
-        row(ui, theme, "Catalog", |ui| {
-            ui.spacing_mut().item_spacing.x = space::M;
-            if crate::ui::secondary_button(ui, "Add Provider", theme).clicked() {
-                action.add_provider = true;
-            }
-            ui.add_space(space::XS);
-            if crate::ui::secondary_button(ui, "Add Model", theme).clicked() {
-                action.add_model = true;
-            }
-        });
-        ui.add_space(space::S);
-        hint(
-            ui,
-            theme,
-            "Providers and models are written to Kilo's own configuration, so the CLI sees them too.",
-        );
-        section_divider(ui, theme);
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Show Only Free Agents",
-            "Hide paid models in the model picker. On by default.",
-            &mut settings.free_agents_only,
-        );
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Full Auto Approvals",
-            "Let the agent run tools without asking. Use with care.",
-            &mut settings.full_auto,
-        );
-    });
-}
-
-fn kilo(
-    ui: &mut Ui,
-    settings: &mut Settings,
-    status: &AgentStatus,
-    profile: Option<&Profile>,
-    theme: &Theme,
-    action: &mut SettingsAction,
-) {
-    group(ui, theme, "Account", |ui| {
-        match profile {
-            Some(profile) => {
-                ui.horizontal(|ui| {
-                    let (avatar, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(avatar.center(), 15.0, theme.surface_hi);
-                    let initial = profile
-                        .display()
-                        .chars()
-                        .next()
-                        .map(|c| c.to_uppercase().to_string())
-                        .unwrap_or_else(|| "K".into());
-                    ui.painter().text(
-                        avatar.center(),
-                        egui::Align2::CENTER_CENTER,
-                        initial,
-                        theme::ui_medium(13.0),
-                        theme.text,
-                    );
-                    ui.add_space(space::M);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(profile.display())
-                                .size(12.5)
-                                .color(theme.text),
-                        );
-                        if !profile.email.is_empty() && profile.email != profile.display() {
-                            ui.label(
-                                RichText::new(&profile.email)
-                                    .size(10.5)
-                                    .color(theme.text_faint),
-                            );
-                        }
-                    });
-                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Only a real account session can be signed out of; a
-                        // bare configured username has nothing to revoke.
-                        if !profile.email.is_empty()
-                            && crate::ui::ghost_button(ui, "Sign out", theme).clicked()
-                        {
-                            action.sign_out = true;
-                        }
-                    });
-                });
-            }
-            None => {
-                row(ui, theme, "Not signed in", |ui| {
-                    if crate::ui::primary_button(ui, "Sign in to Kilo Code", None, theme).clicked()
-                    {
-                        action.sign_in = true;
-                    }
-                });
-                ui.add_space(space::S);
-                hint(
-                    ui,
-                    theme,
-                    "Sign-in opens Kilo's device page and shows a code in the agent panel — no terminal needed.",
-                );
-            }
-        }
-    });
-
-    group(ui, theme, "Kernel", |ui| {
-        let (dot, text) = match status {
-            AgentStatus::Ready { version, .. } => {
-                (theme.green, format!("Kilo Code {version} connected"))
-            }
-            AgentStatus::Starting => (theme.yellow, "Starting the Kilo kernel…".to_string()),
-            AgentStatus::Offline(msg) => (theme.red, msg.clone()),
-        };
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-            ui.painter().circle_filled(rect.center(), 3.5, dot);
-            ui.add(
-                egui::Label::new(RichText::new(text).size(11.5).color(theme.text_dim))
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-            );
-        });
-        ui.add_space(space::M);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = space::M;
-            if crate::ui::secondary_button(ui, "Restart", theme).clicked() {
-                action.restart = true;
-            }
-            if crate::ui::secondary_button(ui, "Refresh Catalog", theme).clicked() {
-                action.refresh = true;
-            }
-        });
-        section_divider(ui, theme);
-        ui.label(
-            RichText::new("Kilo Binary")
-                .size(12.5)
-                .color(theme.text_dim),
-        );
-        ui.add_space(space::S);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = space::M;
-            let mut path = settings.kilo_bin.clone().unwrap_or_default();
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut path)
-                    .hint_text("Auto-detect")
-                    .desired_width((ui.available_width() - 96.0).max(120.0))
-                    .margin(vec2(space::S, 5.0)),
-            );
-            if edit.changed() {
-                settings.kilo_bin = if path.trim().is_empty() {
-                    None
-                } else {
-                    Some(path.trim().to_string())
-                };
-                action.edited = true;
-            }
-            if crate::ui::secondary_button(ui, "Browse", theme).clicked() {
-                if let Some(file) = rfd::FileDialog::new()
-                    .set_title("Select the Kilo Code executable")
-                    .pick_file()
-                {
-                    settings.kilo_bin = Some(file.to_string_lossy().to_string());
-                    action.edited = true;
-                    action.restart = true;
-                }
-            }
-        });
-        ui.add_space(space::XS);
-        hint(
-            ui,
-            theme,
-            "Leave empty to use the bundled CLI, then PATH, npm and bun installs.",
-        );
-    });
-}
-
-fn usage_page(
-    ui: &mut Ui,
-    settings: &mut Settings,
-    usage: Usage,
-    theme: &Theme,
-    action: &mut SettingsAction,
-) {
-    group(ui, theme, "This Session", |ui| {
-        let total = usage.total().max(1) as f32;
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-        let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(3), theme.border);
-        if usage.total() > 0 {
-            let min = 4.0f32.min(rect.width() * 0.4);
-            let mut input_w = (rect.width() * usage.input as f32 / total).max(min);
-            let mut output_w = (rect.width() * usage.output as f32 / total).max(min);
-            let gap = if usage.output > 0 { 2.0 } else { 0.0 };
-            if input_w + output_w + gap > rect.width() {
-                let fit = rect.width() - gap;
-                let scale = fit / (input_w + output_w);
-                input_w *= scale;
-                output_w *= scale;
-            }
-            let split = rect.left() + input_w;
-            painter.rect_filled(
-                egui::Rect::from_min_max(rect.min, pos2(split, rect.bottom())),
-                CornerRadius::same(3),
-                theme.accent,
-            );
-            if usage.output > 0 {
-                painter.rect_filled(
-                    egui::Rect::from_min_max(
-                        pos2(split + gap, rect.top()),
-                        pos2(split + gap + output_w, rect.bottom()),
-                    ),
-                    CornerRadius::same(3),
-                    theme.accent.gamma_multiply(0.45),
-                );
-            }
-        }
-        ui.add_space(space::M);
-        stat_row(ui, theme, "Input", &format_tokens(usage.input));
-        stat_row(ui, theme, "Output", &format_tokens(usage.output));
-        stat_row(ui, theme, "Total", &format_tokens(usage.total()));
-        stat_row(ui, theme, "Cost", &format_cost(usage.cost));
-        ui.add_space(space::S);
-        hint(
-            ui,
-            theme,
-            "Counted from every message in the active session, including tool runs.",
-        );
-    });
-
-    group(ui, theme, "Display", |ui| {
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Status Bar Usage",
-            "Show the session token count and cost in the status bar.",
-            &mut settings.show_usage,
-        );
-    });
-}
-
-fn stat_row(ui: &mut Ui, theme: &Theme, label: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0).color(theme.text_faint));
-        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(value)
-                    .font(theme::mono_font(12.0))
-                    .color(theme.text),
-            );
-        });
-    });
-    ui.add_space(space::XS);
 }
 
 fn format_tokens(n: u64) -> String {
@@ -954,228 +2348,4 @@ fn format_cost(cost: f64) -> String {
     } else {
         "—".to_string()
     }
-}
-
-fn notifications(ui: &mut Ui, settings: &mut Settings, theme: &Theme, action: &mut SettingsAction) {
-    group(ui, theme, "Notifications", |ui| {
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Desktop Notifications",
-            "Show a toast when an agent run finishes or needs approval.",
-            &mut settings.notifications,
-        );
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Notification Sound",
-            "Play the OxiCode chime with each notification.",
-            &mut settings.notification_sound,
-        );
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Only When Unfocused",
-            "Skip toasts and sound while OxiCode is the active window.",
-            &mut settings.notify_only_unfocused,
-        );
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = space::M;
-            if crate::ui::secondary_button(ui, "Test Sound", theme).clicked() {
-                action.test_sound = true;
-            }
-            ui.label(
-                RichText::new("Uses the bundled OxiCode chime.")
-                    .size(10.5)
-                    .color(theme.text_faint),
-            );
-        });
-    });
-}
-
-fn about(
-    ui: &mut Ui,
-    settings: &mut Settings,
-    theme: &Theme,
-    update: &Updater,
-    action: &mut SettingsAction,
-) {
-    group(ui, theme, "About", |ui| {
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-            icons::logo(ui.painter(), rect, theme.text);
-            ui.add_space(space::M);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(format!("OxiCode {}", crate::VERSION))
-                        .font(theme::ui_medium(12.5))
-                        .color(theme.text),
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("Pure Rust · egui · Kilo Code agents")
-                        .size(10.5)
-                        .color(theme.text_faint),
-                );
-            });
-        });
-        ui.add_space(space::M);
-        hint(
-            ui,
-            theme,
-            "Kilo Code ships with OxiCode: the kernel runs from the bundled CLI, so there is nothing to install.",
-        );
-    });
-
-    group(ui, theme, "Updates", |ui| {
-        row(ui, theme, "Current version", |ui| {
-            ui.label(
-                RichText::new(format!("v{}", crate::VERSION))
-                    .font(theme::mono_font(12.0))
-                    .color(theme.text),
-            );
-        });
-        ui.add_space(space::M);
-
-        let (dot_color, status) = match update.phase {
-            Phase::Idle => (theme.text_disabled, "Not checked yet".to_string()),
-            Phase::Checking => (theme.yellow, "Checking GitHub…".to_string()),
-            Phase::UpToDate => (
-                theme.green,
-                if update.note.is_empty() {
-                    format!("Version {} is the latest", crate::VERSION)
-                } else {
-                    update.note.clone()
-                },
-            ),
-            Phase::Available => (
-                theme.accent,
-                format!(
-                    "Version {} is available",
-                    update
-                        .release
-                        .as_ref()
-                        .map(|r| r.version.clone())
-                        .unwrap_or_default()
-                ),
-            ),
-            Phase::Downloading => (
-                theme.accent,
-                format!("Downloading… {:.0}%", update.progress * 100.0),
-            ),
-            Phase::Ready => (theme.green, "Update ready — restart to install".to_string()),
-            Phase::Failed => {
-                let color = if update.note.starts_with("No releases") {
-                    theme.yellow
-                } else {
-                    theme.red
-                };
-                (color, update.note.clone())
-            }
-        };
-        ui.horizontal(|ui| {
-            crate::ui::dot(ui, dot_color, 7.0);
-            ui.add_space(space::XS);
-            ui.label(RichText::new(status).size(11.5).color(theme.text_dim));
-        });
-
-        if update.phase == Phase::Downloading {
-            ui.add_space(space::S);
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(2), theme.border);
-            let filled = rect.width() * update.progress.clamp(0.0, 1.0);
-            ui.painter().rect_filled(
-                egui::Rect::from_min_max(rect.min, pos2(rect.left() + filled, rect.bottom())),
-                CornerRadius::same(2),
-                theme.accent,
-            );
-        }
-
-        if update.update_available() {
-            if let Some(release) = update.release.as_ref() {
-                if !release.notes.is_empty() {
-                    ui.add_space(space::M);
-                    let notes: String =
-                        release.notes.lines().take(8).collect::<Vec<_>>().join("\n");
-                    egui::Frame::new()
-                        .fill(theme.panel_soft)
-                        .stroke(Stroke::new(1.0, theme.border_soft))
-                        .corner_radius(CornerRadius::same(space::RADIUS_M))
-                        .inner_margin(Margin::same(space::S as i8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(notes)
-                                    .font(theme::mono_font(10.5))
-                                    .color(theme.text_dim),
-                            );
-                        });
-                }
-            }
-        }
-
-        ui.add_space(space::M);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = space::M;
-            match update.phase {
-                Phase::Available => {
-                    if crate::ui::primary_button(
-                        ui,
-                        "Download and install",
-                        Some(Icon::Download),
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        action.install_update = true;
-                    }
-                }
-                Phase::Ready => {
-                    if crate::ui::primary_button(
-                        ui,
-                        "Restart and install",
-                        Some(Icon::Refresh),
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        action.install_update = true;
-                    }
-                }
-                Phase::Downloading | Phase::Checking => {}
-                _ => {
-                    if crate::ui::secondary_button_icon(
-                        ui,
-                        "Check for updates",
-                        Icon::Refresh,
-                        theme,
-                    )
-                    .clicked()
-                    {
-                        action.check_updates = true;
-                    }
-                }
-            }
-            if update.release.is_some()
-                && crate::ui::secondary_button(ui, "View release", theme).clicked()
-            {
-                action.open_releases = true;
-            }
-        });
-        ui.add_space(space::S);
-        hint(
-            ui,
-            theme,
-            "OxiCode updates in place: the new build downloads to your local app data, then swaps in when you restart.",
-        );
-        ui.add_space(space::S);
-        action.edited |= toggle(
-            ui,
-            theme,
-            "Check at Startup",
-            "Ask GitHub for a new release once when OxiCode opens.",
-            &mut settings.auto_check_updates,
-        );
-    });
 }
