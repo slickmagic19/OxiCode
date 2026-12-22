@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::design;
 use crate::fs_ops::{self, Entry, SearchHit};
@@ -132,6 +132,15 @@ struct Look<'a> {
     active: Option<&'a Path>,
 }
 
+/// Everything the tree needs beyond its own state: how to draw, which file is
+/// active, and whether the OPEN EDITORS block is enabled.
+#[derive(Clone, Copy)]
+pub struct TreeStyle<'a> {
+    pub theme: &'a Theme,
+    pub active: Option<&'a Path>,
+    pub show_editors: bool,
+}
+
 #[derive(Default)]
 pub struct TreeOutcome {
     pub action: Option<FsAction>,
@@ -142,28 +151,31 @@ pub fn show_tree(
     ui: &mut Ui,
     root: &Path,
     tree: &mut TreeState,
-    theme: &Theme,
-    active: Option<&Path>,
+    style: TreeStyle<'_>,
     editors: &[EditorRef<'_>],
     new: &mut Option<NewEntry>,
 ) -> TreeOutcome {
+    let theme = style.theme;
+    let active = style.active;
     let mut out = TreeOutcome::default();
 
     // Open editors, like VS Code's "OPEN EDITORS" block. The header is always
     // there so the tree below never jumps when the first tab opens.
-    if sidebar::section_title(ui, "Open Editors", tree.open_editors_open, false, theme) {
-        tree.open_editors_open = !tree.open_editors_open;
-    }
-    if tree.open_editors_open {
-        for editor in editors {
-            let mut row = EditorRow {
-                name: editor.name,
-                dirty: editor.dirty,
-                selected: active == Some(editor.path),
-                theme,
-            };
-            if let Some(a) = row.show(ui, editor.path) {
-                out.action = Some(a);
+    if style.show_editors {
+        if sidebar::section_title(ui, "Open Editors", tree.open_editors_open, false, theme) {
+            tree.open_editors_open = !tree.open_editors_open;
+        }
+        if tree.open_editors_open {
+            for editor in editors {
+                let mut row = EditorRow {
+                    name: editor.name,
+                    dirty: editor.dirty,
+                    selected: active == Some(editor.path),
+                    theme,
+                };
+                if let Some(a) = row.show(ui, editor.path) {
+                    out.action = Some(a);
+                }
             }
         }
     }
@@ -328,16 +340,19 @@ fn create_row(
     );
 
     // Let the text field draw its own box so the frame always hugs the text,
-    // then overlay the focus ring.
+    // then overlay the focus ring. The row's interact height is pinned to the
+    // field so the ring can never grow past the box it outlines.
+    const FIELD_H: f32 = 20.0;
     let field_rect = egui::Rect::from_min_max(
-        pos2(left + 28.0, rect.top()),
-        pos2(rect.right() - 8.0, rect.bottom()),
+        pos2(left + 28.0, rect.center().y - FIELD_H / 2.0),
+        pos2(rect.right() - 8.0, rect.center().y + FIELD_H / 2.0),
     );
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(field_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
+    child.spacing_mut().interact_size.y = FIELD_H;
     let typing_from = entry.name.clone();
     let edit = child.add(
         egui::TextEdit::singleline(&mut entry.name)
@@ -353,13 +368,14 @@ fn create_row(
                 .color(theme.text_faint),
             )
             .text_color(theme.text)
-            .margin(vec2(2.0, 0.0))
+            .font(theme::ui_font(12.0))
+            .margin(Vec2::ZERO)
             .frame(
                 egui::Frame::new()
                     .fill(theme.surface)
                     .stroke(Stroke::new(1.0, theme.border))
                     .corner_radius(CornerRadius::same(3))
-                    .inner_margin(egui::Margin::symmetric(6, 2)),
+                    .inner_margin(egui::Margin::symmetric(6, 1)),
             ),
     );
     if entry.focus {

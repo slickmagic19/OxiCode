@@ -30,6 +30,12 @@ pub struct Settings {
     /// Colour theme key (`blue`, `violet`, …).
     pub theme_accent: Option<String>,
     pub show_line_numbers: bool,
+    /// Open files in a reusable preview tab until edited or double-clicked.
+    pub preview_tabs: bool,
+    /// Show the OPEN EDITORS block above the tree.
+    pub open_editors: bool,
+    /// Stack a second editor pane below the first instead of beside it.
+    pub split_below: bool,
     pub agent_open: bool,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
@@ -100,6 +106,9 @@ impl Default for Settings {
             theme_mode: None,
             theme_accent: None,
             show_line_numbers: true,
+            preview_tabs: true,
+            open_editors: true,
+            split_below: false,
             agent_open: true,
             sidebar_open: true,
             sidebar_width: 248.0,

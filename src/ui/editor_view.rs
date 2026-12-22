@@ -300,6 +300,19 @@ fn range_rows(
 pub struct EditorOutput {
     pub save: bool,
     pub zoom: f32,
+    /// Something the editor menu asked for that only the app can carry out.
+    pub command: Option<EditorCommand>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EditorCommand {
+    Palette,
+    Goto,
+    SplitEditor,
+    CloseTab,
+    Revert,
+    CopyPath,
+    ToggleTerminal,
 }
 
 pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle) -> EditorOutput {
@@ -307,6 +320,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
     let mut out = EditorOutput {
         save: false,
         zoom: 0.0,
+        command: None,
     };
     let font = theme::mono_font(style.font_size);
     let (row_h, char_w) = ui
@@ -504,6 +518,145 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 }
             }
         }
+
+        // A right-click drops the caret where the pointer is, unless it landed
+        // inside the current selection, then opens the editor menu.
+        if resp.secondary_clicked() {
+            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                let pos = hit_test(
+                    ui,
+                    p,
+                    text_rect,
+                    view,
+                    buffer,
+                    spans,
+                    theme,
+                    &font,
+                    row_h,
+                    char_w,
+                    wrap.as_ref(),
+                    wrap_w,
+                );
+                let inside_selection = buffer.selection().is_some_and(|(a, b)| {
+                    let (lo, hi) = if (a.line, a.col) <= (b.line, b.col) {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    };
+                    let after = pos.line > lo.line || (pos.line == lo.line && pos.col >= lo.col);
+                    let before = pos.line < hi.line || (pos.line == hi.line && pos.col <= hi.col);
+                    after && before
+                });
+                if !inside_selection {
+                    buffer.set_cursor(pos, false);
+                }
+                ui.memory_mut(|m| m.request_focus(id));
+                view.last_input = now;
+            }
+        }
+        resp.context_menu(|ui| {
+            crate::ui::sidebar::style_menu(ui, theme);
+            ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+            let has_sel = buffer.has_selection();
+            if menu_item(ui, theme, "Undo", "Ctrl+Z", true) {
+                buffer.undo();
+                ui.close();
+            }
+            if menu_item(ui, theme, "Redo", "Ctrl+Y", true) {
+                buffer.redo();
+                ui.close();
+            }
+            menu_gap(ui);
+            if menu_item(ui, theme, "Cut", "Ctrl+X", has_sel) {
+                let text = buffer.selected_text();
+                ui.ctx().copy_text(text);
+                buffer.delete_selection();
+                ui.close();
+            }
+            if menu_item(ui, theme, "Copy", "Ctrl+C", has_sel) {
+                let text = buffer.selected_text();
+                ui.ctx().copy_text(text);
+                ui.close();
+            }
+            if menu_item(ui, theme, "Paste", "Ctrl+V", true) {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ui.close();
+            }
+            if menu_item(ui, theme, "Select All", "Ctrl+A", true) {
+                buffer.select_all();
+                ui.close();
+            }
+            menu_gap(ui);
+            if menu_item(ui, theme, "Toggle Comment", "Ctrl+/", true) {
+                buffer.toggle_comment();
+                ui.close();
+            }
+            if menu_item(ui, theme, "Duplicate Line", "Shift+Alt+Down", true) {
+                buffer.duplicate_line();
+                ui.close();
+            }
+            if menu_item(ui, theme, "Delete Line", "Ctrl+Shift+K", true) {
+                buffer.delete_line();
+                ui.close();
+            }
+            if menu_item(ui, theme, "Move Line Up", "Alt+Up", true) {
+                buffer.move_lines(false);
+                ui.close();
+            }
+            if menu_item(ui, theme, "Move Line Down", "Alt+Down", true) {
+                buffer.move_lines(true);
+                ui.close();
+            }
+            menu_gap(ui);
+            if menu_item(ui, theme, "Find", "Ctrl+F", true) {
+                view.find_open = true;
+                view.replace_open = false;
+                view.find_focus = true;
+                ui.close();
+            }
+            if menu_item(ui, theme, "Replace", "Ctrl+H", true) {
+                view.find_open = true;
+                view.replace_open = true;
+                view.find_focus = true;
+                ui.close();
+            }
+            if menu_item(ui, theme, "Go to Line", "Ctrl+G", true) {
+                out.command = Some(EditorCommand::Goto);
+                ui.close();
+            }
+            menu_gap(ui);
+            if menu_item(ui, theme, "Split Editor", "Ctrl+\\", true) {
+                out.command = Some(EditorCommand::SplitEditor);
+                ui.close();
+            }
+            if menu_item(ui, theme, "Close Editor", "Ctrl+W", true) {
+                out.command = Some(EditorCommand::CloseTab);
+                ui.close();
+            }
+            menu_gap(ui);
+            if menu_item(ui, theme, "Save", "Ctrl+S", true) {
+                out.save = true;
+                ui.close();
+            }
+            if menu_item(ui, theme, "Revert File", "", true) {
+                out.command = Some(EditorCommand::Revert);
+                ui.close();
+            }
+            if menu_item(ui, theme, "Copy Path", "", true) {
+                out.command = Some(EditorCommand::CopyPath);
+                ui.close();
+            }
+            menu_gap(ui);
+            if menu_item(ui, theme, "Toggle Terminal", "Ctrl+J", true) {
+                out.command = Some(EditorCommand::ToggleTerminal);
+                ui.close();
+            }
+            if menu_item(ui, theme, "Command Palette", "Ctrl+Shift+P", true) {
+                out.command = Some(EditorCommand::Palette);
+                ui.close();
+            }
+        });
 
         if focused {
             handle_keys(ui, buffer, view, &mut out, view_h, row_h);
@@ -1158,6 +1311,109 @@ fn hit_test(
     Pos::new(line, best)
 }
 
+/// One row of the editor context menu: label on the left, shortcut on the right.
+fn menu_item(ui: &mut Ui, theme: &Theme, label: &str, shortcut: &str, enabled: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(232.0, 22.0), Sense::click());
+    if enabled && resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), theme.wash(14));
+    }
+    let color = if enabled {
+        theme.text
+    } else {
+        theme.text_disabled
+    };
+    let painter = ui.painter();
+    painter.text(
+        pos2(rect.left() + 9.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        theme::ui_font(11.5),
+        color,
+    );
+    if !shortcut.is_empty() {
+        painter.text(
+            pos2(rect.right() - 9.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            shortcut,
+            theme::ui_font(10.5),
+            theme.text_faint,
+        );
+    }
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    enabled && resp.clicked()
+}
+
+fn menu_gap(ui: &mut Ui) {
+    ui.add_space(5.0);
+    ui.separator();
+    ui.add_space(5.0);
+}
+
+/// Ctrl+D: select the word under the caret, then step to its next occurrence
+/// each time it is pressed again, the way VS Code walks matches.
+fn select_next_occurrence(buffer: &mut Buffer) {
+    let selected = buffer.selection().map(|(a, b)| {
+        if (a.line, a.col) <= (b.line, b.col) {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    });
+    let needle = match selected {
+        Some((start, end)) if start != end => {
+            let text = buffer.selected_text();
+            let from = end;
+            match buffer
+                .find_after(&text, from)
+                .or_else(|| buffer.find_after(&text, Pos::new(0, 0)))
+            {
+                Some(found) => {
+                    buffer.anchor = Some(found);
+                    buffer.cursor = Pos::new(found.line, found.col + text.chars().count());
+                    return;
+                }
+                None => text,
+            }
+        }
+        _ => {
+            let chars = buffer.line_chars(buffer.cursor.line);
+            let mut a = buffer.cursor.col.min(chars.len());
+            let mut b = a;
+            while a > 0 && crate::util::is_word_char(chars[a - 1]) {
+                a -= 1;
+            }
+            while b < chars.len() && crate::util::is_word_char(chars[b]) {
+                b += 1;
+            }
+            if a == b {
+                // Between words: take the one the caret just left, as VS Code does.
+                let mut end = a;
+                while end > 0 && !crate::util::is_word_char(chars[end - 1]) {
+                    end -= 1;
+                }
+                let mut start = end;
+                while start > 0 && crate::util::is_word_char(chars[start - 1]) {
+                    start -= 1;
+                }
+                if start == end {
+                    return;
+                }
+                a = start;
+                b = end;
+            }
+            let text: String = chars[a..b].iter().collect();
+            buffer.set_cursor(Pos::new(buffer.cursor.line, a), false);
+            buffer.anchor = Some(Pos::new(buffer.cursor.line, a));
+            buffer.cursor = Pos::new(buffer.cursor.line, b);
+            text
+        }
+    };
+    let _ = needle;
+}
+
 fn handle_keys(
     ui: &Ui,
     buffer: &mut Buffer,
@@ -1195,13 +1451,30 @@ fn handle_keys(
             } => {
                 let cmd = modifiers.command;
                 let shift = modifiers.shift;
+                let alt = modifiers.alt;
                 match key {
+                    Key::Enter if cmd && shift => {
+                        buffer.insert_line_above();
+                        touched = true;
+                    }
+                    Key::Enter if cmd => {
+                        buffer.insert_line_below();
+                        touched = true;
+                    }
                     Key::Enter => {
                         buffer.newline();
                         touched = true;
                     }
+                    Key::Backspace if cmd => {
+                        buffer.delete_word_back();
+                        touched = true;
+                    }
                     Key::Backspace => {
                         buffer.backspace();
+                        touched = true;
+                    }
+                    Key::Delete if cmd => {
+                        buffer.delete_word_forward();
                         touched = true;
                     }
                     Key::Delete => {
@@ -1224,20 +1497,35 @@ fn handle_keys(
                         buffer.move_cursor(if cmd { Move::WordRight } else { Move::Right }, shift);
                         touched = true;
                     }
+                    Key::ArrowUp if cmd => {
+                        // Ctrl+Up scrolls the view without moving the caret.
+                        view.scroll_y = (view.scroll_y - row_h).max(0.0);
+                    }
+                    Key::ArrowDown if cmd => {
+                        view.scroll_y += row_h;
+                    }
+                    Key::ArrowUp if alt && shift => {
+                        buffer.duplicate_line_up();
+                        touched = true;
+                    }
+                    Key::ArrowUp if alt => {
+                        buffer.move_lines(false);
+                        touched = true;
+                    }
                     Key::ArrowUp => {
-                        if modifiers.alt {
-                            buffer.move_lines(false);
-                        } else {
-                            buffer.move_cursor(Move::Up, shift);
-                        }
+                        buffer.move_cursor(Move::Up, shift);
+                        touched = true;
+                    }
+                    Key::ArrowDown if alt && shift => {
+                        buffer.duplicate_line();
+                        touched = true;
+                    }
+                    Key::ArrowDown if alt => {
+                        buffer.move_lines(true);
                         touched = true;
                     }
                     Key::ArrowDown => {
-                        if modifiers.alt {
-                            buffer.move_lines(true);
-                        } else {
-                            buffer.move_cursor(Move::Down, shift);
-                        }
+                        buffer.move_cursor(Move::Down, shift);
                         touched = true;
                     }
                     Key::Home => {
@@ -1256,23 +1544,45 @@ fn handle_keys(
                         buffer.move_cursor(Move::PageDown(page), shift);
                         touched = true;
                     }
+                    Key::F3 => {
+                        if !view.find_matches.is_empty() {
+                            let n = view.find_matches.len() as i32;
+                            let step = if shift { -1 } else { 1 };
+                            let next = ((view.find_index as i32 + step) % n + n) % n;
+                            view.find_index = next as usize;
+                            let (start, end) = view.find_matches[view.find_index];
+                            buffer.anchor = Some(start);
+                            buffer.cursor = end;
+                            touched = true;
+                        }
+                    }
                     Key::A if cmd => {
                         buffer.select_all();
                         touched = true;
                     }
                     Key::C if cmd => {
-                        let text = buffer.selected_text();
+                        let text = if buffer.has_selection() {
+                            buffer.selected_text()
+                        } else {
+                            format!("{}\n", buffer.line(buffer.cursor.line))
+                        };
                         if !text.is_empty() {
                             ui.ctx().copy_text(text);
                         }
                     }
                     Key::X if cmd => {
-                        let text = buffer.selected_text();
-                        if !text.is_empty() {
-                            ui.ctx().copy_text(text);
-                            buffer.delete_selection();
-                            touched = true;
+                        if buffer.has_selection() {
+                            let text = buffer.selected_text();
+                            if !text.is_empty() {
+                                ui.ctx().copy_text(text);
+                                buffer.delete_selection();
+                            }
+                        } else {
+                            let text = buffer.line(buffer.cursor.line).to_string();
+                            ui.ctx().copy_text(format!("{text}\n"));
+                            buffer.delete_line();
                         }
+                        touched = true;
                     }
                     Key::Z if cmd => {
                         if shift {
@@ -1286,7 +1596,6 @@ fn handle_keys(
                         buffer.redo();
                         touched = true;
                     }
-                    Key::S if cmd => out.save = true,
                     Key::F if cmd => {
                         view.find_open = true;
                         view.replace_open = false;
@@ -1296,12 +1605,32 @@ fn handle_keys(
                         buffer.toggle_comment();
                         touched = true;
                     }
+                    Key::OpenBracket if cmd => {
+                        buffer.outdent();
+                        touched = true;
+                    }
+                    Key::CloseBracket if cmd => {
+                        buffer.indent();
+                        touched = true;
+                    }
+                    Key::Backslash if cmd && shift => {
+                        if let Some((other, _)) =
+                            bracket_pair(buffer, buffer.cursor.line, buffer.cursor.col)
+                        {
+                            buffer.set_cursor(other, false);
+                            touched = true;
+                        }
+                    }
+                    Key::L if cmd => {
+                        buffer.select_line();
+                        touched = true;
+                    }
                     Key::D if cmd && shift => {
                         buffer.duplicate_line();
                         touched = true;
                     }
                     Key::D if cmd => {
-                        buffer.select_word();
+                        select_next_occurrence(buffer);
                         touched = true;
                     }
                     Key::K if cmd && shift => {
@@ -1512,9 +1841,11 @@ fn find_bar(
                             if edit.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                                 replace_one = true;
                             }
+                            ui.add_space(4.0);
                             if crate::ui::secondary_button(ui, "Replace", theme).clicked() {
                                 replace_one = true;
                             }
+                            ui.add_space(4.0);
                             if crate::ui::secondary_button(ui, "All", theme).clicked() {
                                 replace_all = true;
                             }
@@ -1697,6 +2028,26 @@ mod tests {
         place_tab(&mut open, &mut active, tab("b.rs", true));
         assert_eq!(names(&open), ["a.rs", "b.rs"]);
         assert_eq!(active, Some(1));
+    }
+
+    #[test]
+    fn ctrl_d_walks_through_occurrences() {
+        let mut b = Buffer::from_text(None, "let id = id + id;");
+        b.set_cursor(Pos::new(0, 4), false);
+        select_next_occurrence(&mut b);
+        assert_eq!(
+            b.selected_text(),
+            "id",
+            "the word under the caret is picked"
+        );
+        let first = b.selection().unwrap().0;
+        select_next_occurrence(&mut b);
+        assert_eq!(b.selected_text(), "id");
+        let second = b.selection().unwrap().0;
+        assert!(second.col > first.col, "the selection steps forward");
+        select_next_occurrence(&mut b);
+        assert_eq!(b.selected_text(), "id");
+        assert!(b.selection().unwrap().0.col > second.col);
     }
 
     #[test]

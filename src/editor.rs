@@ -62,6 +62,9 @@ pub struct Buffer {
     last_edit_at: f64,
     pub indent_unit: String,
     pub tab_width: usize,
+    /// Column the caret is trying to reach while moving between lines, so a
+    /// run of Up/Down through short lines comes back to the original column.
+    want_col: Option<usize>,
 }
 
 const MAX_UNDO: usize = 120;
@@ -105,6 +108,7 @@ impl Buffer {
             last_edit_at: 0.0,
             indent_unit,
             tab_width,
+            want_col: None,
         }
     }
 
@@ -518,6 +522,99 @@ impl Buffer {
         self.touched();
     }
 
+    /// Ctrl+Enter: open a new line under this one, indented like it.
+    pub fn insert_line_below(&mut self) {
+        let now = now_stamp();
+        self.snapshot(EditKind::Insert, now);
+        let line = self.cursor.line;
+        let indent: String = self.lines[line]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        self.lines.insert(line + 1, indent.clone());
+        self.cursor = Pos::new(line + 1, indent.chars().count());
+        self.anchor = None;
+        self.want_col = None;
+        self.touched();
+    }
+
+    /// Ctrl+Shift+Enter: the same, above the current line.
+    pub fn insert_line_above(&mut self) {
+        let now = now_stamp();
+        self.snapshot(EditKind::Insert, now);
+        let line = self.cursor.line;
+        let indent: String = self.lines[line]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        self.lines.insert(line, indent.clone());
+        self.cursor = Pos::new(line, indent.chars().count());
+        self.anchor = None;
+        self.want_col = None;
+        self.touched();
+    }
+
+    /// Shift+Alt+Up: copy the current line (or block) above itself.
+    pub fn duplicate_line_up(&mut self) {
+        let now = now_stamp();
+        self.snapshot(EditKind::Other, now);
+        let (start, end) = match self.selection() {
+            Some((s, e)) => (s.line, e.line),
+            None => (self.cursor.line, self.cursor.line),
+        };
+        let block: Vec<String> = self.lines[start..=end].to_vec();
+        let count = block.len();
+        for (offset, line) in block.into_iter().enumerate() {
+            self.lines.insert(start + offset, line);
+        }
+        self.cursor.line += count;
+        if let Some(a) = self.anchor.as_mut() {
+            a.line += count;
+        }
+        self.touched();
+    }
+
+    /// Ctrl+K Ctrl+X: drop trailing whitespace from every line touched.
+    pub fn trim_trailing_whitespace(&mut self) {
+        let now = now_stamp();
+        self.snapshot(EditKind::Other, now);
+        let range: Vec<usize> = match self.selection() {
+            Some((s, e)) => (s.line..=e.line).collect(),
+            None => (0..self.lines.len()).collect(),
+        };
+        for idx in range {
+            let trimmed = self.lines[idx].trim_end().to_string();
+            self.lines[idx] = trimmed;
+        }
+        self.cursor = self.clamp_pos(self.cursor);
+        self.anchor = self.anchor.map(|a| self.clamp_pos(a));
+        self.touched();
+    }
+
+    /// Column and row of the first index at or after `from` holding `needle`.
+    pub fn find_after(&self, needle: &str, from: Pos) -> Option<Pos> {
+        if needle.is_empty() {
+            return None;
+        }
+        let chars: Vec<char> = needle.chars().collect();
+        for line in from.line..self.lines.len() {
+            let hay = self.line_chars(line);
+            let start = if line == from.line {
+                from.col.min(hay.len())
+            } else {
+                0
+            };
+            let mut i = start;
+            while i + chars.len() <= hay.len() {
+                if hay[i..i + chars.len()] == chars[..] {
+                    return Some(Pos::new(line, i));
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+
     pub fn duplicate_line(&mut self) {
         let now = now_stamp();
         self.snapshot(EditKind::Other, now);
@@ -638,8 +735,6 @@ impl Buffer {
         if token.is_empty() {
             return;
         }
-        let now = now_stamp();
-        self.snapshot(EditKind::Other, now);
         let (start, end) = match self.selection() {
             Some((s, e)) => (s.line, e.line),
             None => (self.cursor.line, self.cursor.line),
@@ -648,16 +743,36 @@ impl Buffer {
             let t = self.lines[i].trim_start();
             t.is_empty() || t.starts_with(token)
         });
+        self.set_comment(!all_commented);
+    }
+
+    /// Ctrl+K Ctrl+C / Ctrl+K Ctrl+U: add or remove the line comment outright
+    /// instead of flipping whichever state the block is in.
+    pub fn set_comment(&mut self, on: bool) {
+        let token = self.lang.line_comment();
+        if token.is_empty() {
+            return;
+        }
+        let as_removal = !on;
+        let now = now_stamp();
+        self.snapshot(EditKind::Other, now);
+        let (start, end) = match self.selection() {
+            Some((s, e)) => (s.line, e.line),
+            None => (self.cursor.line, self.cursor.line),
+        };
         for line in self.lines.iter_mut().take(end + 1).skip(start) {
-            if all_commented {
-                if let Some(pos) = line.find(token) {
-                    let mut remove = token.len();
-                    if line[pos + remove..].starts_with(' ') {
-                        remove += 1;
+            let commented = line.trim_start().starts_with(token);
+            if as_removal {
+                if commented {
+                    if let Some(pos) = line.find(token) {
+                        let mut remove = token.len();
+                        if line[pos + remove..].starts_with(' ') {
+                            remove += 1;
+                        }
+                        line.replace_range(pos..pos + remove, "");
                     }
-                    line.replace_range(pos..pos + remove, "");
                 }
-            } else if !line.trim().is_empty() {
+            } else if !commented && !line.trim().is_empty() {
                 let indent = line.len() - line.trim_start().len();
                 line.insert_str(indent, &format!("{token} "));
             }
@@ -692,14 +807,14 @@ impl Buffer {
                     Pos::new(line, col)
                 }
             }
-            Move::Up => Pos::new(line.saturating_sub(1), col),
-            Move::Down => {
-                if line + 1 < self.lines.len() {
-                    Pos::new(line + 1, col)
-                } else {
-                    Pos::new(line, col)
-                }
+            Move::Up => {
+                let target = line.saturating_sub(1);
+                Pos::new(target, self.sticky_col(col, target))
             }
+            Move::Down => Pos::new(
+                (line + 1).min(self.lines.len() - 1),
+                self.sticky_col(col, line + 1),
+            ),
             Move::WordLeft => {
                 let chars = self.line_chars(line);
                 let c = prev_word_boundary(&chars, col);
@@ -736,9 +851,22 @@ impl Buffer {
                 let last = self.lines.len() - 1;
                 Pos::new(last, self.len_of_line(last))
             }
-            Move::PageUp(n) => Pos::new(line.saturating_sub(n), col),
-            Move::PageDown(n) => Pos::new((line + n).min(self.lines.len() - 1), col),
+            Move::PageUp(n) => {
+                let target = line.saturating_sub(n);
+                Pos::new(target, self.sticky_col(col, target))
+            }
+            Move::PageDown(n) => {
+                let target = (line + n).min(self.lines.len() - 1);
+                Pos::new(target, self.sticky_col(col, target))
+            }
         };
+        let vertical = matches!(
+            mv,
+            Move::Up | Move::Down | Move::PageUp(_) | Move::PageDown(_)
+        );
+        if !vertical {
+            self.want_col = None;
+        }
         self.cursor = self.clamp_pos(target);
         if extend {
             if self.anchor.is_none() {
@@ -749,7 +877,94 @@ impl Buffer {
         }
     }
 
+    /// Column for a vertical move: the remembered one while it still fits, so
+    /// passing through a short line does not lose the caret's column.
+    fn sticky_col(&mut self, col: usize, target: usize) -> usize {
+        let want = self.want_col.unwrap_or(col);
+        self.want_col = Some(want);
+        want.min(self.len_of_line(target.min(self.lines.len() - 1)))
+    }
+
+    /// Ctrl+Backspace: drop the word behind the caret, or the run of
+    /// punctuation in front of it, the way VS Code splits the two.
+    pub fn delete_word_back(&mut self) {
+        let now = now_stamp();
+        if self.has_selection() {
+            self.snapshot(EditKind::Delete, now);
+            self.delete_selection_inner();
+            return;
+        }
+        if self.cursor.col == 0 {
+            self.backspace();
+            return;
+        }
+        self.snapshot(EditKind::Delete, now);
+        let chars = self.line_chars(self.cursor.line);
+        let mut start = self.cursor.col.min(chars.len());
+        while start > 0 && chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        if start > 0 && crate::util::is_word_char(chars[start - 1]) {
+            while start > 0 && crate::util::is_word_char(chars[start - 1]) {
+                start -= 1;
+            }
+        } else {
+            while start > 0
+                && !chars[start - 1].is_whitespace()
+                && !crate::util::is_word_char(chars[start - 1])
+            {
+                start -= 1;
+            }
+        }
+        let line = &mut self.lines[self.cursor.line];
+        let b0 = byte_of_char(line, start);
+        let b1 = byte_of_char(line, self.cursor.col.min(line.chars().count()));
+        line.replace_range(b0..b1, "");
+        self.cursor.col = start;
+        self.want_col = None;
+        self.touched();
+    }
+
+    /// Ctrl+Delete: the same split, looking ahead instead of behind.
+    pub fn delete_word_forward(&mut self) {
+        let now = now_stamp();
+        if self.has_selection() {
+            self.snapshot(EditKind::Delete, now);
+            self.delete_selection_inner();
+            return;
+        }
+        let chars = self.line_chars(self.cursor.line);
+        if self.cursor.col >= chars.len() {
+            self.delete_forward();
+            return;
+        }
+        self.snapshot(EditKind::Delete, now);
+        let mut end = self.cursor.col;
+        if !crate::util::is_word_char(chars[end]) && !chars[end].is_whitespace() {
+            while end < chars.len()
+                && !crate::util::is_word_char(chars[end])
+                && !chars[end].is_whitespace()
+            {
+                end += 1;
+            }
+        } else {
+            while end < chars.len() && chars[end].is_whitespace() {
+                end += 1;
+            }
+            while end < chars.len() && crate::util::is_word_char(chars[end]) {
+                end += 1;
+            }
+        }
+        let line = &mut self.lines[self.cursor.line];
+        let b0 = byte_of_char(line, self.cursor.col);
+        let b1 = byte_of_char(line, end);
+        line.replace_range(b0..b1, "");
+        self.want_col = None;
+        self.touched();
+    }
+
     pub fn set_cursor(&mut self, pos: Pos, extend: bool) {
+        self.want_col = None;
         let target = self.clamp_pos(pos);
         if extend {
             if self.anchor.is_none() {
@@ -919,6 +1134,108 @@ mod tests {
 
     fn buf(text: &str) -> Buffer {
         Buffer::from_text(Some(PathBuf::from("test.rs")), text)
+    }
+
+    #[test]
+    fn ctrl_enter_opens_an_indented_line_below() {
+        let mut b = buf("    fn go() {\n}");
+        b.set_cursor(Pos::new(0, 12), false);
+        b.insert_line_below();
+        assert_eq!(b.text(), "    fn go() {\n    \n}");
+        assert_eq!(b.cursor, Pos::new(1, 4));
+    }
+
+    #[test]
+    fn ctrl_shift_enter_opens_an_indented_line_above() {
+        let mut b = buf("    fn go() {");
+        b.set_cursor(Pos::new(0, 13), false);
+        b.insert_line_above();
+        assert_eq!(b.text(), "    \n    fn go() {");
+        assert_eq!(b.cursor, Pos::new(0, 4));
+    }
+
+    #[test]
+    fn shift_alt_up_copies_the_line_above_and_keeps_the_caret_on_it() {
+        let mut b = buf("one\ntwo\nthree");
+        b.set_cursor(Pos::new(1, 1), false);
+        b.duplicate_line_up();
+        assert_eq!(b.text(), "one\ntwo\ntwo\nthree");
+        assert_eq!(b.cursor.line, 2);
+    }
+
+    #[test]
+    fn trailing_whitespace_is_trimmed_everywhere() {
+        let mut b = buf("a   \nb \n c");
+        b.trim_trailing_whitespace();
+        assert_eq!(b.text(), "a\nb\n c");
+    }
+
+    #[test]
+    fn set_comment_adds_and_removes_on_demand() {
+        let mut b = buf("let x = 1;");
+        b.set_comment(true);
+        assert_eq!(b.text(), "// let x = 1;");
+        b.set_comment(true);
+        assert_eq!(b.text(), "// let x = 1;", "adding twice does not stack");
+        b.set_comment(false);
+        assert_eq!(b.text(), "let x = 1;");
+    }
+
+    #[test]
+    fn find_after_walks_forward_and_reports_positions() {
+        let mut b = buf("alpha beta alpha");
+        b.set_cursor(Pos::new(0, 0), false);
+        let first = b.find_after("alpha", Pos::new(0, 1)).unwrap();
+        assert_eq!(first, Pos::new(0, 11));
+        assert!(b.find_after("alpha", Pos::new(0, 12)).is_none());
+    }
+
+    #[test]
+    fn vertical_moves_keep_the_column_across_short_lines() {
+        let mut b = buf("long enough line here
+short
+another long enough line");
+        b.set_cursor(Pos::new(0, 16), false);
+        b.move_cursor(Move::Down, false);
+        assert_eq!(b.cursor, Pos::new(1, 5), "clamped to the short line");
+        b.move_cursor(Move::Down, false);
+        assert_eq!(
+            b.cursor,
+            Pos::new(2, 16),
+            "column comes back on the long line"
+        );
+    }
+
+    #[test]
+    fn a_horizontal_move_drops_the_remembered_column() {
+        let mut b = buf("long enough line here
+short");
+        b.set_cursor(Pos::new(0, 10), false);
+        b.move_cursor(Move::Down, false);
+        b.move_cursor(Move::Left, false);
+        b.move_cursor(Move::Up, false);
+        assert_eq!(
+            b.cursor.col, 4,
+            "Up continues from the caret, not the old column"
+        );
+    }
+
+    #[test]
+    fn ctrl_backspace_eats_the_word_behind_the_caret() {
+        let mut b = buf("let value = compute(12);");
+        b.set_cursor(Pos::new(0, 22), false);
+        b.delete_word_back();
+        assert_eq!(b.text(), "let value = compute();");
+        b.delete_word_back();
+        assert_eq!(b.text(), "let value = compute);");
+    }
+
+    #[test]
+    fn ctrl_delete_eats_the_word_ahead_of_the_caret() {
+        let mut b = buf("let value = compute(12);");
+        b.set_cursor(Pos::new(0, 11), false);
+        b.delete_word_forward();
+        assert_eq!(b.text(), "let value =(12);");
     }
 
     #[test]

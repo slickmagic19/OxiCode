@@ -188,6 +188,7 @@ pub fn show(ctx: &egui::Context, state: &mut AddModelState) {
                     ui.add_space(space::L);
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = space::M;
                             let submit_label = if state.provider_mode {
                                 "Add Provider"
                             } else {

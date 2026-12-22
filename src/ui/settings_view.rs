@@ -404,7 +404,7 @@ fn hint(ui: &mut Ui, theme: &Theme, text: &str) {
 fn toggle(ui: &mut Ui, theme: &Theme, label: &str, description: &str, value: &mut bool) -> bool {
     let mut changed = false;
     row(ui, theme, label, |ui| {
-        changed = ui.checkbox(value, "").changed();
+        changed = crate::ui::switch(ui, value, theme).changed();
     });
     ui.add_space(2.0);
     hint(ui, theme, description);
@@ -638,6 +638,27 @@ fn appearance(ui: &mut Ui, settings: &mut Settings, theme: &Theme, action: &mut 
         action.edited |= toggle(
             ui,
             theme,
+            "Preview Tabs",
+            "Single click opens a reusable tab; double click or editing pins it. Ctrl+\\ splits the editor.",
+            &mut settings.preview_tabs,
+        );
+        action.edited |= toggle(
+            ui,
+            theme,
+            "Open Editors",
+            "Show the OPEN EDITORS list above the folder tree.",
+            &mut settings.open_editors,
+        );
+        action.edited |= toggle(
+            ui,
+            theme,
+            "Split Below",
+            "Stack the second editor pane under the first instead of beside it.",
+            &mut settings.split_below,
+        );
+        action.edited |= toggle(
+            ui,
+            theme,
             "Show Usage",
             "Session token and cost totals in the status bar.",
             &mut settings.show_usage,
@@ -665,6 +686,7 @@ fn agent(
         });
         ui.add_space(space::M);
         row(ui, theme, "Catalog", |ui| {
+            ui.spacing_mut().item_spacing.x = space::M;
             if crate::ui::secondary_button(ui, "Add Provider", theme).clicked() {
                 action.add_provider = true;
             }
@@ -786,6 +808,7 @@ fn kilo(
         });
         ui.add_space(space::M);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::M;
             if crate::ui::secondary_button(ui, "Restart", theme).clicked() {
                 action.restart = true;
             }
@@ -801,6 +824,7 @@ fn kilo(
         );
         ui.add_space(space::S);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::M;
             let mut path = settings.kilo_bin.clone().unwrap_or_default();
             let edit = ui.add(
                 egui::TextEdit::singleline(&mut path)
@@ -956,6 +980,7 @@ fn notifications(ui: &mut Ui, settings: &mut Settings, theme: &Theme, action: &m
             &mut settings.notify_only_unfocused,
         );
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::M;
             if crate::ui::secondary_button(ui, "Test Sound", theme).clicked() {
                 action.test_sound = true;
             }
@@ -1092,6 +1117,7 @@ fn about(
 
         ui.add_space(space::M);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::M;
             match update.phase {
                 Phase::Available => {
                     if crate::ui::primary_button(

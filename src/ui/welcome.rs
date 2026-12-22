@@ -67,6 +67,7 @@ pub fn show(
             ui.horizontal(|ui| {
                 let total_w = 230.0;
                 ui.add_space(((ui.available_width() - total_w) * 0.5).max(0.0));
+                ui.spacing_mut().item_spacing.x = space::M;
                 if crate::ui::ghost_button(ui, "Quick open", theme).clicked() {
                     action = Some(WelcomeAction::OpenPalette);
                 }

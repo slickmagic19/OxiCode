@@ -1,7 +1,7 @@
 use crate::icons::{self, Icon};
 use crate::theme::{self, Theme};
 use crate::util::{fuzzy_indices, fuzzy_score, middle_ellipsis};
-use egui::{pos2, Color32, CornerRadius, Key, Margin, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{pos2, vec2, Color32, CornerRadius, Key, Margin, RichText, Sense, Stroke, Ui, Vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PaletteMode {
@@ -20,6 +20,7 @@ pub enum Command {
     ToggleTerminal,
     ToggleWrap,
     ReplaceInFile,
+    FindInFile,
     CloseTab,
     ToggleSidebar,
     ToggleAgent,
@@ -28,6 +29,14 @@ pub enum Command {
     NewSession,
     RefreshAgent,
     RestartAgent,
+    CloseAllTabs,
+    TrimWhitespace,
+    CommentLines,
+    UncommentLines,
+    SplitEditor,
+    ToggleComment,
+    GoToNextEditor,
+    GoToPreviousEditor,
 }
 
 pub struct PaletteState {
@@ -59,16 +68,33 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
     vec![
         ("Open Folder…", Command::OpenFolder, "Ctrl+O"),
         ("Save File", Command::Save, "Ctrl+S"),
-        ("Save All Files", Command::SaveAll, "Ctrl+Alt+S"),
+        ("Save All Files", Command::SaveAll, "Ctrl+K S"),
         ("Reopen Closed Tab", Command::ReopenTab, "Ctrl+Shift+T"),
-        ("Go to Line…", Command::GotoLine, "Ctrl+G"),
-        ("Show Git Changes", Command::ShowGit, ""),
-        ("Toggle Terminal", Command::ToggleTerminal, "Ctrl+J"),
-        ("Word Wrap", Command::ToggleWrap, "Alt+Z"),
-        ("Replace in File…", Command::ReplaceInFile, "Ctrl+H"),
         ("Close Tab", Command::CloseTab, "Ctrl+W"),
+        ("Close All Editors", Command::CloseAllTabs, "Ctrl+K W"),
+        ("Go to Line…", Command::GotoLine, "Ctrl+G"),
+        ("Find in File…", Command::FindInFile, "Ctrl+F"),
+        ("Replace in File…", Command::ReplaceInFile, "Ctrl+H"),
+        ("Toggle Comment", Command::ToggleComment, "Ctrl+/"),
+        ("Comment Lines", Command::CommentLines, "Ctrl+K Ctrl+C"),
+        ("Uncomment Lines", Command::UncommentLines, "Ctrl+K Ctrl+U"),
+        (
+            "Trim Trailing Whitespace",
+            Command::TrimWhitespace,
+            "Ctrl+K Ctrl+X",
+        ),
+        ("Split Editor", Command::SplitEditor, "Ctrl+\\"),
+        ("Next Editor", Command::GoToNextEditor, "Ctrl+Tab"),
+        (
+            "Previous Editor",
+            Command::GoToPreviousEditor,
+            "Ctrl+Shift+Tab",
+        ),
+        ("Show Git Changes", Command::ShowGit, "Ctrl+Shift+G"),
+        ("Toggle Terminal", Command::ToggleTerminal, "Ctrl+`"),
+        ("Word Wrap", Command::ToggleWrap, "Alt+Z"),
         ("Toggle Sidebar", Command::ToggleSidebar, "Ctrl+B"),
-        ("Toggle Agent Panel", Command::ToggleAgent, "Ctrl+`"),
+        ("Toggle Agent Panel", Command::ToggleAgent, "Ctrl+J"),
         ("Toggle Full Auto Approvals", Command::ToggleFullAuto, ""),
         ("New Agent Session", Command::NewSession, ""),
         ("Refresh Agent", Command::RefreshAgent, ""),
@@ -198,59 +224,66 @@ pub fn show(
                 })
                 .show(ui, |ui| {
                     ui.set_width(panel_w);
-                    ui.horizontal(|ui| {
-                        ui.add_space(theme::space::L);
-                        let icon = if state.mode == PaletteMode::Files {
-                            Icon::Search
-                        } else {
-                            Icon::Code
-                        };
-                        let (irect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                        icons::paint(ui.painter(), irect, icon, theme.text_faint, 1.3);
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut state.query)
-                                .id_salt("palette-input")
-                                .desired_width(panel_w - 92.0)
-                                .frame(egui::Frame::NONE)
-                                .hint_text(
-                                    RichText::new(if state.mode == PaletteMode::Files {
-                                        "Search files by name…"
-                                    } else {
-                                        "Run a command…"
-                                    })
-                                    .size(14.0)
-                                    .color(theme.text_faint),
-                                )
-                                .font(theme::ui_font(14.0))
-                                .text_color(theme.text)
-                                .margin(Vec2::new(0.0, 14.0)),
-                        );
-                        if state.focus {
-                            edit.request_focus();
-                            state.focus = false;
-                        }
-                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                        let up = ui.input(|i| i.key_pressed(Key::ArrowUp));
-                        let down = ui.input(|i| i.key_pressed(Key::ArrowDown));
-                        let esc = ui.input(|i| i.key_pressed(Key::Escape));
-                        if esc {
-                            close = true;
-                        }
-                        if up && count > 0 {
-                            state.selected = (state.selected + count - 1) % count;
-                        }
-                        if down && count > 0 {
-                            state.selected = (state.selected + 1) % count;
-                        }
-                        if enter && count > 0 {
-                            action = Some(if state.mode == PaletteMode::Files {
-                                PaletteAction::OpenFile(hits[state.selected].path.clone())
+                    // Fixed header band so the field sits centred instead of
+                    // drifting to the top of an over-tall row.
+                    ui.allocate_ui_with_layout(
+                        vec2(panel_w, 52.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add_space(theme::space::L);
+                            let icon = if state.mode == PaletteMode::Files {
+                                Icon::Search
                             } else {
-                                PaletteAction::Command(cmds[state.selected].1)
-                            });
-                            close = true;
-                        }
-                    });
+                                Icon::Code
+                            };
+                            let (irect, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            icons::paint(ui.painter(), irect, icon, theme.text_faint, 1.3);
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut state.query)
+                                    .id_salt("palette-input")
+                                    .desired_width(panel_w - 92.0)
+                                    .frame(egui::Frame::NONE)
+                                    .hint_text(
+                                        RichText::new(if state.mode == PaletteMode::Files {
+                                            "Search files by name…"
+                                        } else {
+                                            "Run a command…"
+                                        })
+                                        .size(14.0)
+                                        .color(theme.text_faint),
+                                    )
+                                    .font(theme::ui_font(14.0))
+                                    .text_color(theme.text)
+                                    .margin(Vec2::new(0.0, 6.0)),
+                            );
+                            if state.focus {
+                                edit.request_focus();
+                                state.focus = false;
+                            }
+                            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                            let up = ui.input(|i| i.key_pressed(Key::ArrowUp));
+                            let down = ui.input(|i| i.key_pressed(Key::ArrowDown));
+                            let esc = ui.input(|i| i.key_pressed(Key::Escape));
+                            if esc {
+                                close = true;
+                            }
+                            if up && count > 0 {
+                                state.selected = (state.selected + count - 1) % count;
+                            }
+                            if down && count > 0 {
+                                state.selected = (state.selected + 1) % count;
+                            }
+                            if enter && count > 0 {
+                                action = Some(if state.mode == PaletteMode::Files {
+                                    PaletteAction::OpenFile(hits[state.selected].path.clone())
+                                } else {
+                                    PaletteAction::Command(cmds[state.selected].1)
+                                });
+                                close = true;
+                            }
+                        },
+                    );
                     crate::ui::hline(ui, theme);
                     ui.add_space(theme::space::XS);
                     crate::ui::vscroll(ui, "palette-results")

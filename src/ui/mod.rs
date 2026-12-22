@@ -70,6 +70,63 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, tip: &str, theme: &Theme)
     }
 }
 
+/// Animated switch used wherever a boolean is set, in place of a checkbox.
+pub fn switch(ui: &mut Ui, on: &mut bool, theme: &Theme) -> Response {
+    const W: f32 = 34.0;
+    const H: f32 = 18.0;
+    const KNOB: f32 = 7.0;
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(W, H), Sense::click());
+    let hovered = resp.hovered();
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(resp.id.with("knob"), *on, 0.14);
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let track = if *on {
+        if resp.is_pointer_button_down_on() {
+            theme.accent_pressed
+        } else if hovered {
+            theme.accent_hover
+        } else {
+            theme.accent
+        }
+    } else if resp.is_pointer_button_down_on() {
+        theme.border_strong
+    } else if hovered {
+        theme.surface_hi.gamma_multiply(1.35)
+    } else {
+        theme.surface_hi
+    };
+    let radius = CornerRadius::same((H / 2.0) as u8);
+    let painter = ui.painter();
+    painter.rect_filled(rect, radius, track);
+    if !*on {
+        let edge = if hovered {
+            theme.text_faint
+        } else {
+            theme.border_strong
+        };
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            radius,
+            Stroke::new(1.0, edge),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let x = egui::lerp((rect.left() + H / 2.0)..=(rect.right() - H / 2.0), t);
+    painter.circle_filled(
+        egui::pos2(x, rect.center().y),
+        KNOB,
+        if *on { Color32::WHITE } else { theme.text_dim },
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 /// Borderless low-emphasis button with a hover surface.
 pub fn ghost_button(ui: &mut Ui, text: &str, theme: &Theme) -> Response {
     button(ui, text, None, theme, ButtonKind::Ghost)

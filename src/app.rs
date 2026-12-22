@@ -6,15 +6,15 @@ use crate::fs_ops::{self, SearchHit};
 use crate::icons::{self, Icon};
 use crate::theme::{self, space};
 use crate::ui::agent_panel::{self, AgentAction, AgentData, AgentUi};
-use crate::ui::editor_view::{self, EditorStyle, OpenFile};
+use crate::ui::editor_view::{self, EditorCommand, EditorStyle, OpenFile};
 use crate::ui::explorer::{
     self, CreateAction, EditorRef, FsAction, NewEntry, SearchState, TreeState,
 };
 use crate::ui::palette::{self, PaletteAction, PaletteMode, PaletteState};
 use crate::ui::{settings_view, welcome};
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, Frame, Id, Label, Layout, Margin, Order, RichText,
-    Sense, Stroke, Ui, ViewportCommand,
+    pos2, vec2, Align, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Order, RichText,
+    Sense, Stroke, Ui, Vec2, ViewportCommand,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -29,6 +29,19 @@ pub struct OxiApp {
     jobs_rx: Receiver<JobResult>,
     open: Vec<OpenFile>,
     active: Option<usize>,
+    /// Second editor pane when the editor is split; its tabs render beside or
+    /// below the focused pane's.
+    second: Option<SecondPane>,
+    split_ratio: f32,
+    /// True when the focused pane (self.open) is drawn on the right, which is
+    /// what keeps panes in place while focus moves between them.
+    open_on_right: bool,
+    /// Set while drawing the unfocused pane so a click there moves focus.
+    want_second_focus: bool,
+    /// Whether each pane has held editors since it was created, so a pane that
+    /// was born empty is not closed before it is used.
+    open_had_tabs: bool,
+    second_had_tabs: bool,
     tree: TreeState,
     sidebar_view: SidebarView,
     search: SearchState,
@@ -74,6 +87,8 @@ pub struct OxiApp {
     updater: crate::update::Updater,
     update_checked: bool,
     saved_toast_at: Option<Instant>,
+    /// When the Ctrl+K chord prefix was pressed, if it is still live.
+    chord_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,10 +105,42 @@ enum JobResult {
 
 use crate::ui::sidebar::{self, View as SidebarView};
 
+/// The non-focused editor pane while the editor is split.
+struct SecondPane {
+    open: Vec<OpenFile>,
+    active: Option<usize>,
+}
+
+/// Split a rect into two panes and the divider between them.
+fn split_rects(rect: egui::Rect, ratio: f32, below: bool) -> (egui::Rect, egui::Rect, egui::Rect) {
+    const DIVIDER: f32 = 6.0;
+    if below {
+        let y = rect.top() + (rect.height() - DIVIDER) * ratio;
+        let first = egui::Rect::from_min_max(rect.min, pos2(rect.right(), y));
+        let divider =
+            egui::Rect::from_min_max(pos2(rect.left(), y), pos2(rect.right(), y + DIVIDER));
+        let second = egui::Rect::from_min_max(pos2(rect.left(), y + DIVIDER), rect.max);
+        (first, divider, second)
+    } else {
+        let x = rect.left() + (rect.width() - DIVIDER) * ratio;
+        let first = egui::Rect::from_min_max(rect.min, pos2(x, rect.bottom()));
+        let divider =
+            egui::Rect::from_min_max(pos2(x, rect.top()), pos2(x + DIVIDER, rect.bottom()));
+        let second = egui::Rect::from_min_max(pos2(x + DIVIDER, rect.top()), rect.max);
+        (first, divider, second)
+    }
+}
+
 struct Toast {
     text: String,
     error: bool,
     at: Instant,
+}
+
+impl Toast {
+    fn ttl(&self) -> Duration {
+        Duration::from_secs(if self.error { 8 } else { 4 })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -133,6 +180,7 @@ impl OxiApp {
             updater: crate::update::Updater::new(),
             update_checked: false,
             saved_toast_at: None,
+            chord_at: None,
             applied_font: settings.mono_size,
             applied_scale: settings.ui_scale,
             sidebar_open: settings.sidebar_open,
@@ -147,6 +195,12 @@ impl OxiApp {
             jobs_rx,
             open: Vec::new(),
             active: None,
+            second: None,
+            split_ratio: 0.5,
+            open_on_right: false,
+            want_second_focus: false,
+            open_had_tabs: false,
+            second_had_tabs: false,
             tree: TreeState::default(),
             sidebar_view: SidebarView::default(),
             search: SearchState::default(),
@@ -454,6 +508,15 @@ _Exported from OxiCode_
             let cut: String = text.chars().take(317).collect();
             text = format!("{cut}…");
         }
+        if let Some(last) = self.toasts.last_mut() {
+            if last.text == text
+                && last.error == error
+                && last.at.elapsed() < Duration::from_millis(400)
+            {
+                last.at = Instant::now();
+                return;
+            }
+        }
         self.toasts.push(Toast {
             text,
             error,
@@ -540,6 +603,7 @@ _Exported from OxiCode_
         col: Option<usize>,
         preview: bool,
     ) {
+        let preview = preview && self.settings.preview_tabs;
         if let Some(idx) = self
             .open
             .iter()
@@ -672,6 +736,73 @@ _Exported from OxiCode_
                 false
             }
         }
+    }
+
+    /// Throw away the buffer and re-read the file, the way the editor menu's
+    /// "Revert File" does.
+    fn revert_tab(&mut self, idx: usize) {
+        let Some(file) = self.open.get_mut(idx) else {
+            return;
+        };
+        let Some(path) = file.buffer.path.clone() else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                file.buffer.reload(&text);
+                file.buffer.dirty = false;
+                file.buffer.mark_saved();
+                file.disk_mtime = std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                file.preview = false;
+                self.toast("Reverted file", false);
+            }
+            Err(e) => self.toast(format!("Revert failed: {e}"), true),
+        }
+    }
+
+    /// Run the command a live Ctrl+K chord resolved to.
+    fn run_chord(&mut self, key: egui::Key, cmd: bool) {
+        match key {
+            egui::Key::X if cmd => self.trim_active(),
+            egui::Key::C if cmd => self.comment_active(true),
+            egui::Key::U if cmd => self.comment_active(false),
+            egui::Key::S => self.save_all(),
+            egui::Key::W => self.close_all_tabs(),
+            _ => {}
+        }
+    }
+
+    /// Ctrl+K Ctrl+X: trim trailing whitespace in the focused editor.
+    fn trim_active(&mut self) {
+        if let Some(idx) = self.active {
+            self.open[idx].buffer.trim_trailing_whitespace();
+            self.open[idx].preview = false;
+        }
+    }
+
+    /// Ctrl+K Ctrl+C / Ctrl+K Ctrl+U: comment or uncomment the focused lines.
+    fn comment_active(&mut self, on: bool) {
+        if let Some(idx) = self.active {
+            self.open[idx].buffer.set_comment(on);
+            self.open[idx].preview = false;
+        }
+    }
+
+    /// Ctrl+K W: clear every editor group, the way VS Code's close-all does.
+    fn close_all_tabs(&mut self) {
+        if self.open.iter().any(|f| f.buffer.dirty) {
+            self.toast("Save your changes before closing all editors", true);
+            return;
+        }
+        self.open.clear();
+        self.active = None;
+        if let Some(pane) = self.second.as_mut() {
+            pane.open.clear();
+            pane.active = None;
+        }
+        self.remember_open_files();
     }
 
     fn save_active(&mut self) {
@@ -1346,7 +1477,49 @@ _Exported from OxiCode_
         let (cmd, shift, alt) =
             ctx.input(|i| (i.modifiers.command, i.modifiers.shift, i.modifiers.alt));
         let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
-        if cmd && shift && pressed(egui::Key::P) {
+
+        // VS Code's two-key chords: Ctrl+K arms the sequence, and whatever is
+        // pressed next is consumed here so it cannot fire its own shortcut.
+        // Both half-sequences can land in one frame when typing fast.
+        let chord_key = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if *key != egui::Key::K => Some((*key, modifiers.command)),
+                _ => None,
+            })
+        });
+        if cmd && !shift && !alt && pressed(egui::Key::K) {
+            match chord_key {
+                Some((key, key_cmd)) => {
+                    self.run_chord(key, key_cmd);
+                }
+                None => self.chord_at = Some(std::time::Instant::now()),
+            }
+            return;
+        }
+        if let Some(at) = self.chord_at {
+            let expired = at.elapsed() > Duration::from_millis(5000);
+            let any_key = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+            });
+            if !expired && any_key {
+                if let Some((key, key_cmd)) = chord_key {
+                    self.chord_at = None;
+                    self.run_chord(key, key_cmd);
+                    return;
+                }
+            }
+            if expired || any_key {
+                self.chord_at = None;
+            }
+        }
+        if (cmd && shift && pressed(egui::Key::P)) || pressed(egui::Key::F1) {
             self.open_palette(PaletteMode::Commands);
         } else if cmd && pressed(egui::Key::P) {
             self.open_palette(PaletteMode::Files);
@@ -1364,6 +1537,15 @@ _Exported from OxiCode_
             self.sidebar_open = true;
             self.set_sidebar_view(SidebarView::Git);
         }
+        if cmd && pressed(egui::Key::Backslash) {
+            self.toggle_split();
+        }
+        if cmd && pressed(egui::Key::Num1) && self.second.is_some() && self.open_on_right {
+            self.focus_second();
+        }
+        if cmd && pressed(egui::Key::Num2) && self.second.is_some() && !self.open_on_right {
+            self.focus_second();
+        }
         if cmd && shift && pressed(egui::Key::T) {
             self.reopen_closed();
         }
@@ -1380,6 +1562,9 @@ _Exported from OxiCode_
             self.sidebar_open = !self.sidebar_open;
         }
         if cmd && pressed(egui::Key::Backtick) {
+            self.toggle_terminal();
+        }
+        if cmd && pressed(egui::Key::J) {
             self.agent_open = !self.agent_open;
         }
         if cmd && pressed(egui::Key::Comma) {
@@ -1387,9 +1572,6 @@ _Exported from OxiCode_
         }
         if alt && !cmd && pressed(egui::Key::Z) {
             self.toggle_word_wrap();
-        }
-        if cmd && pressed(egui::Key::J) {
-            self.toggle_terminal();
         }
         if cmd && pressed(egui::Key::W) && self.active.is_some() {
             if let Some(idx) = self.active {
@@ -1405,7 +1587,18 @@ _Exported from OxiCode_
         }
         if cmd && pressed(egui::Key::Tab) && self.open.len() > 1 {
             if let Some(idx) = self.active {
+                let step = if shift { self.open.len() - 1 } else { 1 };
+                self.active = Some((idx + step) % self.open.len());
+            }
+        }
+        if cmd && pressed(egui::Key::PageDown) && self.open.len() > 1 {
+            if let Some(idx) = self.active {
                 self.active = Some((idx + 1) % self.open.len());
+            }
+        }
+        if cmd && pressed(egui::Key::PageUp) && self.open.len() > 1 {
+            if let Some(idx) = self.active {
+                self.active = Some((idx + self.open.len() - 1) % self.open.len());
             }
         }
     }
@@ -1437,11 +1630,43 @@ _Exported from OxiCode_
             C::SaveAll => self.save_all(),
             C::ReopenTab => self.reopen_closed(),
             C::GotoLine => self.goto = Some(String::new()),
+            C::FindInFile => {
+                if let Some(idx) = self.active {
+                    self.open[idx].view.find_open = true;
+                    self.open[idx].view.replace_open = false;
+                    self.open[idx].view.find_focus = true;
+                }
+            }
             C::ReplaceInFile => {
                 if let Some(idx) = self.active {
                     self.open[idx].view.find_open = true;
                     self.open[idx].view.replace_open = true;
                     self.open[idx].view.find_focus = true;
+                }
+            }
+            C::CloseAllTabs => self.close_all_tabs(),
+            C::TrimWhitespace => self.trim_active(),
+            C::CommentLines => self.comment_active(true),
+            C::UncommentLines => self.comment_active(false),
+            C::ToggleComment => {
+                if let Some(idx) = self.active {
+                    self.open[idx].buffer.toggle_comment();
+                    self.open[idx].preview = false;
+                }
+            }
+            C::SplitEditor => self.toggle_split(),
+            C::GoToNextEditor => {
+                if self.open.len() > 1 {
+                    if let Some(idx) = self.active {
+                        self.active = Some((idx + 1) % self.open.len());
+                    }
+                }
+            }
+            C::GoToPreviousEditor => {
+                if self.open.len() > 1 {
+                    if let Some(idx) = self.active {
+                        self.active = Some((idx + self.open.len() - 1) % self.open.len());
+                    }
                 }
             }
             C::CloseTab => {
@@ -1845,8 +2070,11 @@ _Exported from OxiCode_
                         ui,
                         &root,
                         &mut self.tree,
-                        theme::active(),
-                        active.as_deref(),
+                        explorer::TreeStyle {
+                            theme: theme::active(),
+                            active: active.as_deref(),
+                            show_editors: self.settings.open_editors,
+                        },
                         &editors,
                         &mut creating,
                     );
@@ -2023,6 +2251,8 @@ _Exported from OxiCode_
                     let mut close: Option<usize> = None;
                     let mut close_others: Option<usize> = None;
                     let mut pin: Option<usize> = None;
+                    let mut move_other: Option<usize> = None;
+                    let mut split = false;
                     for (idx, file) in self.open.iter().enumerate() {
                         let active = self.active == Some(idx);
                         let name = file
@@ -2078,6 +2308,15 @@ _Exported from OxiCode_
                             }
                             if ui.button("Close Others").clicked() {
                                 close_others = Some(idx);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Split Editor").clicked() {
+                                split = true;
+                                ui.close();
+                            }
+                            if ui.button("Move to Other Pane").clicked() {
+                                move_other = Some(idx);
                                 ui.close();
                             }
                         });
@@ -2173,7 +2412,7 @@ _Exported from OxiCode_
                         if !dirty || resp.hovered() {
                             let close_resp = ui.interact(
                                 close_rect,
-                                Id::unique(("tab-close", idx)),
+                                ui.scope_id().with(("tab-close", idx)),
                                 Sense::click(),
                             );
                             if close_resp.hovered() && !dirty {
@@ -2211,6 +2450,12 @@ _Exported from OxiCode_
                             self.active = Some(idx);
                         }
                     }
+                    if split {
+                        self.toggle_split();
+                    }
+                    if let Some(idx) = move_other {
+                        self.move_tab_to_other(idx);
+                    }
                     if let Some(idx) = pin {
                         if let Some(file) = self.open.get_mut(idx) {
                             file.preview = false;
@@ -2239,8 +2484,43 @@ _Exported from OxiCode_
             });
     }
 
-    fn editor_area(&mut self, ui: &mut Ui) {
+    /// Closing a pane's last editor collapses that pane, as VS Code does. A
+    /// pane created empty stays until it has held editors.
+    fn collapse_empty_panes(&mut self) {
         if self.open.is_empty() {
+            if self.open_had_tabs {
+                let has_other = self.second.as_ref().is_some_and(|p| !p.open.is_empty());
+                if has_other {
+                    self.focus_second();
+                    self.second = None;
+                    self.open_on_right = false;
+                    self.open_had_tabs = true;
+                    self.second_had_tabs = false;
+                    return;
+                }
+                self.open_had_tabs = false;
+            }
+        } else {
+            self.open_had_tabs = true;
+        }
+
+        match self.second.as_ref() {
+            Some(other) if other.open.is_empty() => {
+                if self.second_had_tabs {
+                    self.second = None;
+                    self.open_on_right = false;
+                    self.second_had_tabs = false;
+                }
+            }
+            Some(_) => self.second_had_tabs = true,
+            None => self.second_had_tabs = false,
+        }
+    }
+
+    fn editor_area(&mut self, ui: &mut Ui) {
+        self.collapse_empty_panes();
+        let second_empty = self.second.as_ref().is_none_or(|p| p.open.is_empty());
+        if self.open.is_empty() && second_empty {
             let action = welcome::show(
                 ui,
                 &self.settings,
@@ -2255,6 +2535,66 @@ _Exported from OxiCode_
                     welcome::WelcomeAction::OpenPalette => self.open_palette(PaletteMode::Files),
                 }
             }
+            return;
+        }
+
+        let Some(mut other) = self.second.take() else {
+            let rect = ui.available_rect_before_wrap();
+            self.editor_pane(ui, rect, true);
+            return;
+        };
+
+        let rect = ui.available_rect_before_wrap();
+        let below = self.settings.split_below;
+        let ratio = self.split_ratio.clamp(0.2, 0.8);
+        let (left, divider, right) = split_rects(rect, ratio, below);
+        let focus_left = !self.open_on_right;
+        self.editor_pane(ui, if focus_left { left } else { right }, true);
+        // The unfocused pane renders through the same code by swapping state in
+        // and out, so every tab and editor action works on it unchanged.
+        std::mem::swap(&mut self.open, &mut other.open);
+        std::mem::swap(&mut self.active, &mut other.active);
+        self.editor_pane(ui, if focus_left { right } else { left }, false);
+        std::mem::swap(&mut self.open, &mut other.open);
+        std::mem::swap(&mut self.active, &mut other.active);
+        self.second = Some(other);
+        self.split_divider(ui, divider, below, rect);
+        if std::mem::take(&mut self.want_second_focus) {
+            self.focus_second();
+        }
+    }
+
+    /// One pane: its tab strip, hairline and editor.
+    fn editor_pane(&mut self, ui: &mut Ui, rect: egui::Rect, focused: bool) {
+        // Each pane gets its own id scope, or the two tab strips and editors
+        // clash on ScrollArea ids.
+        let mut pane_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .id_salt(if focused {
+                    "editor-pane-main"
+                } else {
+                    "editor-pane-side"
+                })
+                .layout(Layout::top_down(Align::Min)),
+        );
+        let ui = &mut pane_ui;
+        if self.open.is_empty() {
+            ui.painter().rect_filled(rect, 0.0, theme::active().panel);
+            ui.add_space(space::XL);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("This pane is empty")
+                        .size(11.5)
+                        .color(theme::active().text_faint),
+                );
+                ui.add_space(space::XS);
+                ui.label(
+                    RichText::new("Click a file to open it here · Ctrl+\\ merges the split")
+                        .size(10.5)
+                        .color(theme::active().text_disabled),
+                );
+            });
             return;
         }
         let frame = Frame::new()
@@ -2290,6 +2630,25 @@ _Exported from OxiCode_
             if out.save {
                 self.save_tab(idx);
             }
+            if let Some(cmd) = out.command {
+                // Menu picks that need more than the buffer: they run here so
+                // the editor stays ignorant of panels, tabs and the disk.
+                match cmd {
+                    EditorCommand::Palette => self.open_palette(PaletteMode::Commands),
+                    EditorCommand::Goto => self.goto = Some(String::new()),
+                    EditorCommand::SplitEditor => self.toggle_split(),
+                    EditorCommand::CloseTab => self.request_close(idx),
+                    EditorCommand::Revert => self.revert_tab(idx),
+                    EditorCommand::CopyPath => {
+                        if let Some(path) = self.open[idx].buffer.path.clone() {
+                            let text = path.display().to_string();
+                            ui.ctx().copy_text(text);
+                            self.toast("Copied path", false);
+                        }
+                    }
+                    EditorCommand::ToggleTerminal => self.toggle_terminal(),
+                }
+            }
             if out.zoom != 0.0 {
                 let next = if out.zoom <= -1000.0 {
                     12.5
@@ -2302,6 +2661,150 @@ _Exported from OxiCode_
                 }
             }
         });
+        if !focused {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                if ui.input(|i| i.pointer.any_pressed()) && rect.contains(pos) {
+                    self.want_second_focus = true;
+                }
+            }
+        }
+    }
+
+    fn split_divider(&mut self, ui: &mut Ui, rect: egui::Rect, below: bool, whole: egui::Rect) {
+        let resp = ui.interact(rect, Id::unique("editor-split-divider"), Sense::drag());
+        let hot = resp.hovered() || resp.dragged();
+        ui.painter().rect_filled(
+            rect,
+            0.0,
+            if hot {
+                theme::active().accent
+            } else {
+                theme::active().border
+            },
+        );
+        if hot {
+            ui.ctx().set_cursor_icon(if below {
+                egui::CursorIcon::ResizeVertical
+            } else {
+                egui::CursorIcon::ResizeHorizontal
+            });
+        }
+        if resp.dragged() {
+            let delta = if below {
+                ui.input(|i| i.pointer.delta().y)
+            } else {
+                ui.input(|i| i.pointer.delta().x)
+            };
+            let span = if below { whole.height() } else { whole.width() };
+            if span > 1.0 {
+                self.split_ratio = (self.split_ratio + delta / span).clamp(0.2, 0.8);
+            }
+        }
+        if resp.double_clicked() {
+            self.split_ratio = 0.5;
+        }
+    }
+
+    /// Split the editor, or fold the split back into a single pane.
+    fn toggle_split(&mut self) {
+        if let Some(mut other) = self.second.take() {
+            for tab in other.open.drain(..) {
+                let duplicate = self
+                    .open
+                    .iter()
+                    .any(|f| f.buffer.path.is_some() && f.buffer.path == tab.buffer.path);
+                if !duplicate {
+                    self.open.push(tab);
+                }
+            }
+            if self.active.is_none() && !self.open.is_empty() {
+                self.active = Some(self.open.len() - 1);
+            }
+            self.open_had_tabs = !self.open.is_empty();
+            self.second_had_tabs = false;
+            self.open_on_right = false;
+            self.remember_open_files();
+            return;
+        }
+        if self.open.is_empty() {
+            return;
+        }
+        if self.open.len() == 1 {
+            // Nothing to move across: keep the editor and open a bare pane
+            // beside it, focused, so the next file lands there.
+            self.second = Some(SecondPane {
+                open: Vec::new(),
+                active: None,
+            });
+            self.focus_second();
+            self.open_had_tabs = false;
+            self.second_had_tabs = true;
+            return;
+        }
+        let mut moved = Vec::new();
+        if let Some(idx) = self.active {
+            if idx < self.open.len() {
+                moved.push(self.open.remove(idx));
+                self.active = if self.open.is_empty() {
+                    None
+                } else {
+                    Some(idx.min(self.open.len() - 1))
+                };
+            }
+        }
+        let active = if moved.is_empty() { None } else { Some(0) };
+        self.second = Some(SecondPane {
+            open: moved,
+            active,
+        });
+        self.focus_second();
+        self.open_had_tabs = true;
+        self.second_had_tabs = true;
+    }
+
+    /// Move the focused pane's state into the second slot, and vice versa.
+    fn focus_second(&mut self) {
+        let Some(mut other) = self.second.take() else {
+            return;
+        };
+        std::mem::swap(&mut self.open, &mut other.open);
+        std::mem::swap(&mut self.active, &mut other.active);
+        self.second = Some(other);
+        self.open_on_right = !self.open_on_right;
+        self.remember_open_files();
+    }
+
+    /// Send one tab to the other pane, splitting first if needed.
+    fn move_tab_to_other(&mut self, idx: usize) {
+        if self.second.is_none() {
+            if let Some(i) = self.active {
+                if i != idx {
+                    self.active = Some(idx);
+                }
+            }
+            self.toggle_split();
+            return;
+        }
+        if idx >= self.open.len() {
+            return;
+        }
+        let tab = self.open.remove(idx);
+        if self.active == Some(idx) {
+            self.active = if self.open.is_empty() {
+                None
+            } else {
+                Some(idx.min(self.open.len() - 1))
+            };
+        } else if let Some(a) = self.active {
+            if a > idx {
+                self.active = Some(a - 1);
+            }
+        }
+        if let Some(other) = self.second.as_mut() {
+            other.active = Some(other.open.len());
+            other.open.push(tab);
+        }
+        self.remember_open_files();
     }
 
     fn reindex_workspace(&mut self) {
@@ -3480,6 +3983,7 @@ _Exported from OxiCode_
                             );
                             ui.add_space(space::XL);
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = space::M;
                                 if crate::ui::primary_button(ui, "Save", None, theme::active())
                                     .clicked()
                                 {
@@ -3516,87 +4020,107 @@ _Exported from OxiCode_
     }
 
     fn toasts(&mut self, ctx: &egui::Context) {
-        self.toasts
-            .retain(|t| t.at.elapsed() < Duration::from_secs(6));
+        self.toasts.retain(|t| t.at.elapsed() < t.ttl());
         if self.toasts.is_empty() {
             return;
         }
+        const WIDTH: f32 = 340.0;
+        const PAD: f32 = 12.0;
+        const CLOSE: f32 = 20.0;
+        let theme = *theme::active();
         let mut dismiss: Option<usize> = None;
-        egui::Area::new(Id::unique("toasts"))
+        let mut hovered: Option<usize> = None;
+        let area = egui::Area::new(Id::unique("toasts"))
             .order(crate::ui::MODAL_ORDER)
             .anchor(
                 egui::Align2::RIGHT_BOTTOM,
-                vec2(
-                    -space::L,
-                    -(space::STATUSBAR + design::COMPOSER_HEIGHT + space::M),
-                ),
+                vec2(-space::XL, -(space::STATUSBAR + space::M)),
             )
             .show(ctx, |ui| {
-                for (i, toast) in self.toasts.iter().enumerate().rev() {
-                    Frame::new()
-                        .fill(theme::active().surface_hi)
-                        .stroke(Stroke::new(
-                            1.0,
-                            if toast.error {
-                                theme::active().red.gamma_multiply(0.55)
-                            } else {
-                                theme::active().border_strong
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(space::RADIUS_M))
-                        .inner_margin(Margin::symmetric(space::M as i8, space::S as i8))
-                        .shadow(egui::epaint::Shadow {
+                ui.spacing_mut().item_spacing.y = space::S;
+                for (i, toast) in self.toasts.iter().enumerate() {
+                    let age = toast.at.elapsed().as_secs_f32();
+                    let fade_in = (age / 0.15).clamp(0.0, 1.0);
+                    let fade_out = ((toast.ttl().as_secs_f32() - age) / 0.25).clamp(0.0, 1.0);
+                    ui.set_opacity((fade_in * fade_out).clamp(0.0, 1.0));
+                    let color = if toast.error { theme.red } else { theme.text };
+                    let galley = ui.painter().layout(
+                        toast.text.clone(),
+                        FontId::proportional(12.0),
+                        color,
+                        WIDTH - PAD * 2.0 - CLOSE - space::S,
+                    );
+                    let height = (galley.size().y + PAD * 2.0).max(40.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(WIDTH, height), Sense::hover());
+                    let radius = CornerRadius::same(space::RADIUS_M + 2);
+                    let painter = ui.painter();
+                    painter.add(
+                        egui::epaint::Shadow {
                             offset: [0, 8],
                             blur: 24,
                             spread: 0,
-                            color: Color32::from_black_alpha(140),
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(300.0);
-                            ui.horizontal(|ui| {
-                                let (dot, _) =
-                                    ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                                ui.painter().circle_filled(
-                                    dot.center(),
-                                    3.5,
-                                    if toast.error {
-                                        theme::active().red
-                                    } else {
-                                        theme::active().accent
-                                    },
-                                );
-                                ui.add_space(space::XS);
-                                ui.add(
-                                    Label::new(RichText::new(&toast.text).size(11.5).color(
-                                        if toast.error {
-                                            theme::active().red
-                                        } else {
-                                            theme::active().text
-                                        },
-                                    ))
-                                    .wrap_mode(egui::TextWrapMode::Wrap),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Min),
-                                    |ui| {
-                                        if crate::ui::icon_button(
-                                            ui,
-                                            crate::icons::Icon::Close,
-                                            18.0,
-                                            "Dismiss",
-                                            theme::active(),
-                                        )
-                                        .clicked()
-                                        {
-                                            dismiss = Some(i);
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    ui.add_space(space::S);
+                            color: Color32::from_black_alpha(150),
+                        }
+                        .as_shape(rect, radius),
+                    );
+                    painter.rect(
+                        rect,
+                        radius,
+                        theme.surface_hi,
+                        Stroke::new(
+                            1.0,
+                            if toast.error {
+                                theme.red.gamma_multiply(0.7)
+                            } else {
+                                theme.border_strong
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        egui::pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0),
+                        galley,
+                        color,
+                    );
+                    let close_rect = egui::Rect::from_center_size(
+                        egui::pos2(rect.right() - PAD - CLOSE / 2.0 + 4.0, rect.center().y),
+                        Vec2::splat(CLOSE),
+                    );
+                    let close =
+                        ui.interact(close_rect, Id::unique(("toast-close", i)), Sense::click());
+                    let close_color = if close.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        ui.painter().rect_filled(
+                            close_rect,
+                            CornerRadius::same(space::RADIUS_S),
+                            Color32::from_white_alpha(12),
+                        );
+                        theme.text
+                    } else {
+                        theme.text_dim
+                    };
+                    crate::icons::paint(
+                        ui.painter(),
+                        close_rect.shrink(5.0),
+                        crate::icons::Icon::Close,
+                        close_color,
+                        1.4,
+                    );
+                    if close.clicked() {
+                        dismiss = Some(i);
+                    }
+                    if ui.rect_contains_pointer(rect) {
+                        hovered = Some(i);
+                    }
                 }
             });
+        ctx.move_to_top(area.response.layer_id);
+        if let Some(i) = hovered.filter(|_| dismiss.is_none()) {
+            if let Some(toast) = self.toasts.get_mut(i) {
+                toast.at = Instant::now();
+            }
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
         if let Some(i) = dismiss {
             if i < self.toasts.len() {
                 self.toasts.remove(i);
