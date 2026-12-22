@@ -558,101 +558,101 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             crate::ui::sidebar::style_menu(ui, theme);
             ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
             let has_sel = buffer.has_selection();
-            if menu_item(ui, theme, "Undo", "Ctrl+Z", true) {
+            if crate::ui::menu_item(ui, theme, "Undo", "Ctrl+Z", true) {
                 buffer.undo();
                 ui.close();
             }
-            if menu_item(ui, theme, "Redo", "Ctrl+Y", true) {
+            if crate::ui::menu_item(ui, theme, "Redo", "Ctrl+Y", true) {
                 buffer.redo();
                 ui.close();
             }
-            menu_gap(ui);
-            if menu_item(ui, theme, "Cut", "Ctrl+X", has_sel) {
+            crate::ui::menu_gap(ui);
+            if crate::ui::menu_item(ui, theme, "Cut", "Ctrl+X", has_sel) {
                 let text = buffer.selected_text();
                 ui.ctx().copy_text(text);
                 buffer.delete_selection();
                 ui.close();
             }
-            if menu_item(ui, theme, "Copy", "Ctrl+C", has_sel) {
+            if crate::ui::menu_item(ui, theme, "Copy", "Ctrl+C", has_sel) {
                 let text = buffer.selected_text();
                 ui.ctx().copy_text(text);
                 ui.close();
             }
-            if menu_item(ui, theme, "Paste", "Ctrl+V", true) {
+            if crate::ui::menu_item(ui, theme, "Paste", "Ctrl+V", true) {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                 ui.close();
             }
-            if menu_item(ui, theme, "Select All", "Ctrl+A", true) {
+            if crate::ui::menu_item(ui, theme, "Select All", "Ctrl+A", true) {
                 buffer.select_all();
                 ui.close();
             }
-            menu_gap(ui);
-            if menu_item(ui, theme, "Toggle Comment", "Ctrl+/", true) {
+            crate::ui::menu_gap(ui);
+            if crate::ui::menu_item(ui, theme, "Toggle Comment", "Ctrl+/", true) {
                 buffer.toggle_comment();
                 ui.close();
             }
-            if menu_item(ui, theme, "Duplicate Line", "Shift+Alt+Down", true) {
+            if crate::ui::menu_item(ui, theme, "Duplicate Line", "Shift+Alt+Down", true) {
                 buffer.duplicate_line();
                 ui.close();
             }
-            if menu_item(ui, theme, "Delete Line", "Ctrl+Shift+K", true) {
+            if crate::ui::menu_item(ui, theme, "Delete Line", "Ctrl+Shift+K", true) {
                 buffer.delete_line();
                 ui.close();
             }
-            if menu_item(ui, theme, "Move Line Up", "Alt+Up", true) {
+            if crate::ui::menu_item(ui, theme, "Move Line Up", "Alt+Up", true) {
                 buffer.move_lines(false);
                 ui.close();
             }
-            if menu_item(ui, theme, "Move Line Down", "Alt+Down", true) {
+            if crate::ui::menu_item(ui, theme, "Move Line Down", "Alt+Down", true) {
                 buffer.move_lines(true);
                 ui.close();
             }
-            menu_gap(ui);
-            if menu_item(ui, theme, "Find", "Ctrl+F", true) {
+            crate::ui::menu_gap(ui);
+            if crate::ui::menu_item(ui, theme, "Find", "Ctrl+F", true) {
                 view.find_open = true;
                 view.replace_open = false;
                 view.find_focus = true;
                 ui.close();
             }
-            if menu_item(ui, theme, "Replace", "Ctrl+H", true) {
+            if crate::ui::menu_item(ui, theme, "Replace", "Ctrl+H", true) {
                 view.find_open = true;
                 view.replace_open = true;
                 view.find_focus = true;
                 ui.close();
             }
-            if menu_item(ui, theme, "Go to Line", "Ctrl+G", true) {
+            if crate::ui::menu_item(ui, theme, "Go to Line", "Ctrl+G", true) {
                 out.command = Some(EditorCommand::Goto);
                 ui.close();
             }
-            menu_gap(ui);
-            if menu_item(ui, theme, "Split Editor", "Ctrl+\\", true) {
+            crate::ui::menu_gap(ui);
+            if crate::ui::menu_item(ui, theme, "Split Editor", "Ctrl+\\", true) {
                 out.command = Some(EditorCommand::SplitEditor);
                 ui.close();
             }
-            if menu_item(ui, theme, "Close Editor", "Ctrl+W", true) {
+            if crate::ui::menu_item(ui, theme, "Close Editor", "Ctrl+W", true) {
                 out.command = Some(EditorCommand::CloseTab);
                 ui.close();
             }
-            menu_gap(ui);
-            if menu_item(ui, theme, "Save", "Ctrl+S", true) {
+            crate::ui::menu_gap(ui);
+            if crate::ui::menu_item(ui, theme, "Save", "Ctrl+S", true) {
                 out.save = true;
                 ui.close();
             }
-            if menu_item(ui, theme, "Revert File", "", true) {
+            if crate::ui::menu_item(ui, theme, "Revert File", "", true) {
                 out.command = Some(EditorCommand::Revert);
                 ui.close();
             }
-            if menu_item(ui, theme, "Copy Path", "", true) {
+            if crate::ui::menu_item(ui, theme, "Copy Path", "", true) {
                 out.command = Some(EditorCommand::CopyPath);
                 ui.close();
             }
-            menu_gap(ui);
-            if menu_item(ui, theme, "Toggle Terminal", "Ctrl+J", true) {
+            crate::ui::menu_gap(ui);
+            if crate::ui::menu_item(ui, theme, "Toggle Terminal", "Ctrl+J", true) {
                 out.command = Some(EditorCommand::ToggleTerminal);
                 ui.close();
             }
-            if menu_item(ui, theme, "Command Palette", "Ctrl+Shift+P", true) {
+            if crate::ui::menu_item(ui, theme, "Command Palette", "Ctrl+Shift+P", true) {
                 out.command = Some(EditorCommand::Palette);
                 ui.close();
             }
@@ -1311,50 +1311,9 @@ fn hit_test(
     Pos::new(line, best)
 }
 
-/// One row of the editor context menu: label on the left, shortcut on the right.
-fn menu_item(ui: &mut Ui, theme: &Theme, label: &str, shortcut: &str, enabled: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(232.0, 22.0), Sense::click());
-    if enabled && resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), theme.wash(14));
-    }
-    let color = if enabled {
-        theme.text
-    } else {
-        theme.text_disabled
-    };
-    let painter = ui.painter();
-    painter.text(
-        pos2(rect.left() + 9.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        theme::ui_font(11.5),
-        color,
-    );
-    if !shortcut.is_empty() {
-        painter.text(
-            pos2(rect.right() - 9.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            shortcut,
-            theme::ui_font(10.5),
-            theme.text_faint,
-        );
-    }
-    if enabled && resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    enabled && resp.clicked()
-}
-
-fn menu_gap(ui: &mut Ui) {
-    ui.add_space(5.0);
-    ui.separator();
-    ui.add_space(5.0);
-}
-
-/// Ctrl+D: select the word under the caret, then step to its next occurrence
-/// each time it is pressed again, the way VS Code walks matches.
-fn select_next_occurrence(buffer: &mut Buffer) {
+/// Ctrl+D / Add Next Occurrence: select the word under the caret, then step to
+/// its next occurrence each time it is called again.
+pub(crate) fn select_next_occurrence(buffer: &mut Buffer) {
     let selected = buffer.selection().map(|(a, b)| {
         if (a.line, a.col) <= (b.line, b.col) {
             (a, b)
@@ -1362,20 +1321,15 @@ fn select_next_occurrence(buffer: &mut Buffer) {
             (b, a)
         }
     });
-    let needle = match selected {
+    match selected {
         Some((start, end)) if start != end => {
             let text = buffer.selected_text();
-            let from = end;
-            match buffer
-                .find_after(&text, from)
+            if let Some(found) = buffer
+                .find_after(&text, end)
                 .or_else(|| buffer.find_after(&text, Pos::new(0, 0)))
             {
-                Some(found) => {
-                    buffer.anchor = Some(found);
-                    buffer.cursor = Pos::new(found.line, found.col + text.chars().count());
-                    return;
-                }
-                None => text,
+                buffer.anchor = Some(found);
+                buffer.cursor = Pos::new(found.line, found.col + text.chars().count());
             }
         }
         _ => {
@@ -1404,14 +1358,11 @@ fn select_next_occurrence(buffer: &mut Buffer) {
                 a = start;
                 b = end;
             }
-            let text: String = chars[a..b].iter().collect();
             buffer.set_cursor(Pos::new(buffer.cursor.line, a), false);
             buffer.anchor = Some(Pos::new(buffer.cursor.line, a));
             buffer.cursor = Pos::new(buffer.cursor.line, b);
-            text
         }
-    };
-    let _ = needle;
+    }
 }
 
 fn handle_keys(

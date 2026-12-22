@@ -15,6 +15,52 @@ use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};
 use egui::{vec2, Color32, CornerRadius, Order, Response, RichText, Sense, Stroke, Ui, Vec2};
 
+/// Width every dropdown row shares, so shortcuts line up in a column.
+pub const MENU_W: f32 = 250.0;
+
+/// One row of a dropdown menu: label left, shortcut right, dimmed when the
+/// action is not available here.
+pub fn menu_item(ui: &mut Ui, theme: &Theme, label: &str, shortcut: &str, enabled: bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(MENU_W, 22.0), Sense::click());
+    if enabled && resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), theme.wash(14));
+    }
+    let color = if enabled {
+        theme.text
+    } else {
+        theme.text_disabled
+    };
+    let painter = ui.painter();
+    painter.text(
+        egui::pos2(rect.left() + 9.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        theme::ui_font(11.5),
+        color,
+    );
+    if !shortcut.is_empty() {
+        painter.text(
+            egui::pos2(rect.right() - 9.0, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            shortcut,
+            theme::ui_font(10.5),
+            theme.text_faint,
+        );
+    }
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    enabled && resp.clicked()
+}
+
+/// Separator between groups inside a dropdown menu.
+pub fn menu_gap(ui: &mut Ui) {
+    ui.add_space(5.0);
+    ui.separator();
+    ui.add_space(5.0);
+}
+
 /// Thin scrollbar that only thickens while the pointer is on the bar itself.
 ///
 /// Scrims sit above the app, dialogs above their scrim.

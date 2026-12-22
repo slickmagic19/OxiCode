@@ -36,6 +36,8 @@ pub struct Settings {
     pub open_editors: bool,
     /// Stack a second editor pane below the first instead of beside it.
     pub split_below: bool,
+    /// Write dirty buffers automatically once typing pauses.
+    pub autosave: bool,
     pub agent_open: bool,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
@@ -109,6 +111,7 @@ impl Default for Settings {
             preview_tabs: true,
             open_editors: true,
             split_below: false,
+            autosave: false,
             agent_open: true,
             sidebar_open: true,
             sidebar_width: 248.0,

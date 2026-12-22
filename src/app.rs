@@ -89,6 +89,14 @@ pub struct OxiApp {
     saved_toast_at: Option<Instant>,
     /// When the Ctrl+K chord prefix was pressed, if it is still live.
     chord_at: Option<Instant>,
+    /// Zen mode hides the chrome; the pair is what it looked like before.
+    zen: bool,
+    zen_saved: (bool, bool),
+    fullscreen: bool,
+    /// Set by a menu pick, sent to the viewport on the next frame.
+    want_fullscreen: Option<bool>,
+    /// First frame a buffer was seen dirty, for Auto Save.
+    autosave_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,6 +189,11 @@ impl OxiApp {
             update_checked: false,
             saved_toast_at: None,
             chord_at: None,
+            zen: false,
+            zen_saved: (true, true),
+            fullscreen: false,
+            want_fullscreen: None,
+            autosave_at: None,
             applied_font: settings.mono_size,
             applied_scale: settings.ui_scale,
             sidebar_open: settings.sidebar_open,
@@ -770,6 +783,10 @@ _Exported from OxiCode_
             egui::Key::U if cmd => self.comment_active(false),
             egui::Key::S => self.save_all(),
             egui::Key::W => self.close_all_tabs(),
+            egui::Key::Z => self.toggle_zen(),
+            egui::Key::F => self.close_folder(),
+            egui::Key::R => self.open_palette(PaletteMode::Commands),
+            egui::Key::O => self.choose_folder(),
             _ => {}
         }
     }
@@ -1558,6 +1575,15 @@ _Exported from OxiCode_
         if cmd && pressed(egui::Key::O) {
             self.choose_folder();
         }
+        if cmd && shift && pressed(egui::Key::S) {
+            self.save_as_active();
+        }
+        if cmd && !shift && pressed(egui::Key::N) {
+            self.new_untitled();
+        }
+        if pressed(egui::Key::F11) {
+            self.toggle_fullscreen();
+        }
         if cmd && pressed(egui::Key::B) {
             self.sidebar_open = !self.sidebar_open;
         }
@@ -1600,6 +1626,677 @@ _Exported from OxiCode_
             if let Some(idx) = self.active {
                 self.active = Some((idx + self.open.len() - 1) % self.open.len());
             }
+        }
+    }
+
+    fn menu_popup<R>(
+        ui: &mut Ui,
+        theme: &crate::theme::Theme,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> R {
+        crate::ui::sidebar::style_menu(ui, theme);
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
+        add(ui)
+    }
+
+    // ---------------------------------------------------------------- menus
+    /// VS Code's menu bar: the same menus, in the same order, with the same
+    /// items wherever OxiCode can act on them.
+    fn menu_bar(&mut self, ui: &mut Ui) {
+        let theme = *theme::active();
+        let gap = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+        {
+            let style = ui.style_mut();
+            style.spacing.button_padding = egui::vec2(6.0, 3.0);
+            style
+                .text_styles
+                .insert(egui::TextStyle::Button, theme::ui_font(12.0));
+            style.visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            style.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+            style.visuals.widgets.hovered.weak_bg_fill = theme.wash(12);
+            style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+            style.visuals.widgets.active.weak_bg_fill = theme.wash(18);
+            style.visuals.widgets.active.bg_stroke = Stroke::NONE;
+        }
+        self.menu_file(ui, &theme);
+        self.menu_edit(ui, &theme);
+        self.menu_selection(ui, &theme);
+        self.menu_view(ui, &theme);
+        self.menu_go(ui, &theme);
+        self.menu_run(ui, &theme);
+        self.menu_terminal(ui, &theme);
+        self.menu_help(ui, &theme);
+        ui.spacing_mut().item_spacing = gap;
+    }
+
+    fn menu_file(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
+        ui.menu_button("File", |ui| {
+            Self::menu_popup(ui, theme, |ui| {
+                if crate::ui::menu_item(ui, theme, "New Text File", "Ctrl+N", true) {
+                    self.new_untitled();
+                    ui.close();
+                }
+                let can_create = self.workspace.is_some();
+                if crate::ui::menu_item(ui, theme, "New File…", "", can_create) {
+                    self.start_creation(false);
+                    ui.close();
+                }
+                crate::ui::menu_item(ui, theme, "New Window", "Ctrl+Shift+N", false);
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Open File…", "Ctrl+O", true) {
+                    self.open_file_dialog();
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Open Folder…", "Ctrl+K Ctrl+O", true) {
+                    self.choose_folder();
+                    ui.close();
+                }
+                let recents: Vec<PathBuf> = self
+                    .settings
+                    .recent_folders
+                    .iter()
+                    .take(10)
+                    .map(PathBuf::from)
+                    .collect();
+                ui.menu_button("Open Recent", |ui| {
+                    crate::ui::sidebar::style_menu(ui, theme);
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
+                    if recents.is_empty() {
+                        crate::ui::menu_item(ui, theme, "No recent folders", "", false);
+                    }
+                    for path in recents {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        if crate::ui::menu_item(ui, theme, &name, "", true) {
+                            self.set_workspace(path, true);
+                            ui.close();
+                        }
+                    }
+                });
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Save", "Ctrl+S", self.active.is_some()) {
+                    self.save_active();
+                    ui.close();
+                }
+                if crate::ui::menu_item(
+                    ui,
+                    theme,
+                    "Save As…",
+                    "Ctrl+Shift+S",
+                    self.active.is_some(),
+                ) {
+                    self.save_as_active();
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Save All", "Ctrl+K S", !self.open.is_empty()) {
+                    self.save_all();
+                    ui.close();
+                }
+                let autosave = self.settings.autosave;
+                let label = if autosave {
+                    "Auto Save ✓"
+                } else {
+                    "Auto Save"
+                };
+                if crate::ui::menu_item(ui, theme, label, "", true) {
+                    self.settings.autosave = !autosave;
+                    self.settings.save();
+                    self.toast(
+                        format!("Auto Save {}", if autosave { "off" } else { "on" }),
+                        false,
+                    );
+                    ui.close();
+                }
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Revert File", "", self.active.is_some()) {
+                    if let Some(idx) = self.active {
+                        self.revert_tab(idx);
+                    }
+                    ui.close();
+                }
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Close Editor", "Ctrl+W", self.active.is_some())
+                {
+                    if let Some(idx) = self.active {
+                        self.request_close(idx);
+                    }
+                    ui.close();
+                }
+                let has_folder = self.workspace.is_some();
+                if crate::ui::menu_item(ui, theme, "Close Folder", "Ctrl+K F", has_folder) {
+                    self.close_folder();
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Close Window", "Alt+F4", true) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if crate::ui::menu_item(ui, theme, "Exit", "", true) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+    }
+
+    fn menu_edit(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
+        ui.menu_button("Edit", |ui| {
+            Self::menu_popup(ui, theme, |ui| {
+                let editing = self.active.is_some();
+                if crate::ui::menu_item(ui, theme, "Undo", "Ctrl+Z", editing) {
+                    if let Some(b) = self.active_buffer() {
+                        b.undo();
+                    }
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Redo", "Ctrl+Y", editing) {
+                    if let Some(b) = self.active_buffer() {
+                        b.redo();
+                    }
+                    ui.close();
+                }
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Cut", "Ctrl+X", editing) {
+                    if let Some(b) = self.active_buffer() {
+                        if b.has_selection() {
+                            let text = b.selected_text();
+                            ui.ctx().copy_text(text);
+                            b.delete_selection();
+                        } else {
+                            let text = format!("{}\n", b.line(b.cursor.line));
+                            ui.ctx().copy_text(text);
+                            b.delete_line();
+                        }
+                    }
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Copy", "Ctrl+C", editing) {
+                    if let Some(b) = self.active_buffer() {
+                        let text = if b.has_selection() {
+                            b.selected_text()
+                        } else {
+                            format!("{}\n", b.line(b.cursor.line))
+                        };
+                        ui.ctx().copy_text(text);
+                    }
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Paste", "Ctrl+V", editing) {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    ui.close();
+                }
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Find", "Ctrl+F", editing) {
+                    self.show_find(false);
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Replace", "Ctrl+H", editing) {
+                    self.show_find(true);
+                    ui.close();
+                }
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Find in Files", "Ctrl+Shift+F", true) {
+                    self.sidebar_open = true;
+                    self.set_sidebar_view(SidebarView::Search);
+                    self.search.focus = true;
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Replace in Files", "Ctrl+Shift+H", true) {
+                    self.sidebar_open = true;
+                    self.set_sidebar_view(SidebarView::Search);
+                    self.search.focus = true;
+                    ui.close();
+                }
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Toggle Line Comment", "Ctrl+/", editing) {
+                    self.comment_active_toggle();
+                    ui.close();
+                }
+                crate::ui::menu_item(ui, theme, "Toggle Block Comment", "Shift+Alt+A", false);
+            });
+        });
+    }
+
+    fn menu_selection(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
+        ui.menu_button("Selection", |ui| {
+            Self::menu_popup(ui, theme, |ui| {
+                let editing = self.active.is_some();
+                if crate::ui::menu_item(ui, theme, "Select All", "Ctrl+A", editing) {
+                    if let Some(b) = self.active_buffer() {
+                        b.select_all();
+                    }
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Expand Line Selection", "Ctrl+L", editing) {
+                    if let Some(b) = self.active_buffer() {
+                        b.select_line();
+                    }
+                    ui.close();
+                }
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Copy Line Up", "Shift+Alt+Up", editing) {
+                    if let Some(b) = self.active_buffer() {
+                        b.duplicate_line_up();
+                    }
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Copy Line Down", "Shift+Alt+Down", editing) {
+                    if let Some(b) = self.active_buffer() {
+                        b.duplicate_line();
+                    }
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Move Line Up", "Alt+Up", editing) {
+                    if let Some(b) = self.active_buffer() {
+                        b.move_lines(false);
+                    }
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Move Line Down", "Alt+Down", editing) {
+                    if let Some(b) = self.active_buffer() {
+                        b.move_lines(true);
+                    }
+                    ui.close();
+                }
+                crate::ui::menu_gap(ui);
+                crate::ui::menu_item(ui, theme, "Add Cursor Above", "Ctrl+Alt+Up", false);
+                crate::ui::menu_item(ui, theme, "Add Cursor Below", "Ctrl+Alt+Down", false);
+                if crate::ui::menu_item(ui, theme, "Add Next Occurrence", "Ctrl+D", editing) {
+                    if let Some(b) = self.active_buffer() {
+                        editor_view::select_next_occurrence(b);
+                    }
+                    ui.close();
+                }
+                crate::ui::menu_item(ui, theme, "Select All Occurrences", "Ctrl+Shift+L", false);
+                crate::ui::menu_gap(ui);
+                crate::ui::menu_item(ui, theme, "Column Selection Mode", "", false);
+            });
+        });
+    }
+
+    fn menu_view(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
+        ui.menu_button("View", |ui| {
+            Self::menu_popup(ui, theme, |ui| {
+                if crate::ui::menu_item(ui, theme, "Command Palette…", "Ctrl+Shift+P", true) {
+                    self.open_palette(PaletteMode::Commands);
+                    ui.close();
+                }
+                crate::ui::menu_gap(ui);
+                ui.menu_button("Appearance", |ui| {
+                    crate::ui::sidebar::style_menu(ui, theme);
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
+                    if crate::ui::menu_item(ui, theme, "Full Screen", "F11", true) {
+                        self.toggle_fullscreen();
+                        ui.close();
+                    }
+                    if crate::ui::menu_item(ui, theme, "Zen Mode", "Ctrl+K Z", true) {
+                        self.toggle_zen();
+                        ui.close();
+                    }
+                    let side = self.sidebar_open;
+                    if crate::ui::menu_item(
+                        ui,
+                        theme,
+                        if side { "Side Bar ✓" } else { "Side Bar" },
+                        "Ctrl+B",
+                        true,
+                    ) {
+                        self.sidebar_open = !side;
+                        ui.close();
+                    }
+                    let panel = self.agent_open;
+                    if crate::ui::menu_item(
+                        ui,
+                        theme,
+                        if panel { "Panel ✓" } else { "Panel" },
+                        "Ctrl+J",
+                        true,
+                    ) {
+                        self.agent_open = !panel;
+                        ui.close();
+                    }
+                    ui.menu_button("Editor Layout", |ui| {
+                        crate::ui::sidebar::style_menu(ui, theme);
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 1.0);
+                        let split = self.second.is_some();
+                        if crate::ui::menu_item(
+                            ui,
+                            theme,
+                            if split {
+                                "Split Editor ✓"
+                            } else {
+                                "Split Editor"
+                            },
+                            "Ctrl+\\",
+                            true,
+                        ) {
+                            self.toggle_split();
+                            ui.close();
+                        }
+                        if crate::ui::menu_item(ui, theme, "Single Column", "", split) {
+                            self.toggle_split();
+                            ui.close();
+                        }
+                        let below = self.settings.split_below;
+                        if crate::ui::menu_item(
+                            ui,
+                            theme,
+                            if below {
+                                "Stack Below ✓"
+                            } else {
+                                "Stack Below"
+                            },
+                            "",
+                            true,
+                        ) {
+                            self.settings.split_below = !below;
+                            self.settings.save();
+                            ui.close();
+                        }
+                    });
+                });
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Explorer", "Ctrl+Shift+E", true) {
+                    self.sidebar_open = true;
+                    self.set_sidebar_view(SidebarView::Files);
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Search", "Ctrl+Shift+F", true) {
+                    self.sidebar_open = true;
+                    self.set_sidebar_view(SidebarView::Search);
+                    self.search.focus = true;
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Source Control", "Ctrl+Shift+G", true) {
+                    self.sidebar_open = true;
+                    self.set_sidebar_view(SidebarView::Git);
+                    self.refresh_git();
+                    ui.close();
+                }
+                crate::ui::menu_item(ui, theme, "Run", "Ctrl+Shift+D", false);
+                crate::ui::menu_item(ui, theme, "Extensions", "Ctrl+Shift+X", false);
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Terminal", "Ctrl+`", true) {
+                    self.toggle_terminal();
+                    ui.close();
+                }
+                crate::ui::menu_item(ui, theme, "Problems", "Ctrl+Shift+M", false);
+                crate::ui::menu_item(ui, theme, "Output", "Ctrl+Shift+U", false);
+                crate::ui::menu_item(ui, theme, "Debug Console", "Ctrl+Shift+Y", false);
+                crate::ui::menu_gap(ui);
+                let wrap = self.settings.word_wrap;
+                if crate::ui::menu_item(
+                    ui,
+                    theme,
+                    if wrap { "Word Wrap ✓" } else { "Word Wrap" },
+                    "Alt+Z",
+                    true,
+                ) {
+                    self.toggle_word_wrap();
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn menu_go(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
+        ui.menu_button("Go", |ui| {
+            Self::menu_popup(ui, theme, |ui| {
+                crate::ui::menu_item(ui, theme, "Back", "Alt+Left", false);
+                crate::ui::menu_item(ui, theme, "Forward", "Alt+Right", false);
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Go to File…", "Ctrl+P", true) {
+                    self.open_palette(PaletteMode::Files);
+                    ui.close();
+                }
+                crate::ui::menu_item(ui, theme, "Go to Symbol in Workspace…", "Ctrl+T", false);
+                crate::ui::menu_gap(ui);
+                crate::ui::menu_item(ui, theme, "Go to Symbol in Editor…", "Ctrl+Shift+O", false);
+                crate::ui::menu_item(ui, theme, "Go to Definition", "F12", false);
+                crate::ui::menu_item(ui, theme, "Go to References", "Shift+F12", false);
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Go to Line/Column…", "Ctrl+G", true) {
+                    self.goto = Some(String::new());
+                    ui.close();
+                }
+                crate::ui::menu_gap(ui);
+                let many = self.open.len() > 1;
+                if crate::ui::menu_item(ui, theme, "Go to Next Editor", "Ctrl+PageDown", many) {
+                    if let Some(idx) = self.active {
+                        self.active = Some((idx + 1) % self.open.len());
+                    }
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Go to Previous Editor", "Ctrl+PageUp", many) {
+                    if let Some(idx) = self.active {
+                        self.active = Some((idx + self.open.len() - 1) % self.open.len());
+                    }
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn menu_run(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
+        ui.menu_button("Run", |ui| {
+            Self::menu_popup(ui, theme, |ui| {
+                crate::ui::menu_item(ui, theme, "Start Debugging", "F5", false);
+                crate::ui::menu_item(ui, theme, "Run Without Debugging", "Ctrl+F5", false);
+                crate::ui::menu_item(ui, theme, "Stop Debugging", "Shift+F5", false);
+                crate::ui::menu_gap(ui);
+                crate::ui::menu_item(ui, theme, "Open Configurations", "", false);
+                crate::ui::menu_item(ui, theme, "Add Configuration…", "", false);
+                crate::ui::menu_gap(ui);
+                crate::ui::menu_item(ui, theme, "Toggle Breakpoint", "F9", false);
+                crate::ui::menu_item(ui, theme, "New Breakpoint", "", false);
+            });
+        });
+    }
+
+    fn menu_terminal(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
+        ui.menu_button("Terminal", |ui| {
+            Self::menu_popup(ui, theme, |ui| {
+                if crate::ui::menu_item(ui, theme, "New Terminal", "Ctrl+Shift+`", true) {
+                    if !self.terminal.visible {
+                        self.toggle_terminal();
+                    }
+                    ui.close();
+                }
+                crate::ui::menu_item(ui, theme, "Split Terminal", "Ctrl+Shift+5", false);
+                crate::ui::menu_gap(ui);
+                crate::ui::menu_item(ui, theme, "Run Task…", "", false);
+                crate::ui::menu_item(ui, theme, "Run Build Task…", "", false);
+                crate::ui::menu_item(ui, theme, "Show Running Terminals and Tasks", "", false);
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Toggle Terminal", "Ctrl+`", true) {
+                    self.toggle_terminal();
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn menu_help(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
+        ui.menu_button("Help", |ui| {
+            Self::menu_popup(ui, theme, |ui| {
+                if crate::ui::menu_item(ui, theme, "Welcome", "", true) {
+                    self.close_all_tabs();
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Documentation", "", true) {
+                    crate::update::open_url("https://github.com/slickmagic19/OxiCode#readme");
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Release Notes", "", true) {
+                    crate::update::open_url(&crate::update::releases_page(crate::update::REPO));
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Keyboard Shortcuts", "Ctrl+K Ctrl+R", true) {
+                    self.open_palette(PaletteMode::Commands);
+                    ui.close();
+                }
+                crate::ui::menu_gap(ui);
+                if crate::ui::menu_item(ui, theme, "Check for Updates", "", true) {
+                    self.updater.check();
+                    self.toast("Checking for updates…", false);
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "About OxiCode", "", true) {
+                    self.settings_open = true;
+                    self.settings_page = settings_view::Page::About;
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    /// The focused editor's buffer, when there is one.
+    fn active_buffer(&mut self) -> Option<&mut crate::editor::Buffer> {
+        let idx = self.active?;
+        self.open.get_mut(idx).map(|f| &mut f.buffer)
+    }
+
+    fn show_find(&mut self, replace: bool) {
+        if let Some(idx) = self.active {
+            let view = &mut self.open[idx].view;
+            view.find_open = true;
+            view.replace_open = replace;
+            view.find_focus = true;
+        }
+    }
+
+    fn comment_active_toggle(&mut self) {
+        if let Some(idx) = self.active {
+            self.open[idx].buffer.toggle_comment();
+            self.open[idx].preview = false;
+        }
+    }
+
+    /// Ctrl+N: an empty buffer that asks where to save when it is saved first.
+    fn new_untitled(&mut self) {
+        let file = OpenFile::new(crate::editor::Buffer::empty());
+        editor_view::place_tab(&mut self.open, &mut self.active, file);
+        self.toast("New file — save it to pick a location", false);
+    }
+
+    /// Save As: always asks for a path, and names the tab from it.
+    fn save_as_active(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let suggested = self.open[idx]
+            .buffer
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "untitled".to_string());
+        let start_dir = self.open[idx]
+            .buffer
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .or_else(|| self.workspace.clone())
+            .unwrap_or_default();
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Save file")
+            .set_file_name(&suggested)
+            .set_directory(start_dir)
+            .save_file()
+        else {
+            return;
+        };
+        self.open[idx].buffer.path = Some(path.clone());
+        self.open[idx].preview = false;
+        if self.save_tab(idx) {
+            self.tree.invalidate();
+            if let Some(root) = self.workspace.clone() {
+                if path.starts_with(&root) {
+                    self.ensure_index();
+                }
+            }
+        }
+    }
+
+    fn open_file_dialog(&mut self) {
+        let start = self.workspace.clone().unwrap_or_default();
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Open file in OxiCode")
+            .set_directory(start)
+            .pick_file()
+        {
+            self.open_file(path, None, None);
+        }
+    }
+
+    fn close_folder(&mut self) {
+        if self.open.iter().any(|f| f.buffer.dirty) {
+            self.toast("Save your changes before closing the folder", true);
+            return;
+        }
+        self.open.clear();
+        self.active = None;
+        if let Some(pane) = self.second.as_mut() {
+            pane.open.clear();
+            pane.active = None;
+        }
+        self.workspace = None;
+        self.index.clear();
+        self.tree = crate::ui::explorer::TreeState::default();
+        self.remember_open_files();
+        self.ensure_title(&egui::Context::default());
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+        // The viewport command needs the live context; handle_shortcuts has it,
+        // the menu does not, so queue it and send it from the next frame.
+        self.want_fullscreen = Some(self.fullscreen);
+    }
+
+    /// Zen mode hides the chrome and puts it back the way it was.
+    fn toggle_zen(&mut self) {
+        self.zen = !self.zen;
+        if self.zen {
+            self.zen_saved = (self.sidebar_open, self.agent_open);
+            self.sidebar_open = false;
+            self.agent_open = false;
+        } else {
+            self.sidebar_open = self.zen_saved.0;
+            self.agent_open = self.zen_saved.1;
+        }
+    }
+
+    /// Auto Save: write dirty buffers once typing pauses.
+    fn autosave_tick(&mut self) {
+        if !self.settings.autosave {
+            self.autosave_at = None;
+            return;
+        }
+        let any_dirty = self
+            .open
+            .iter()
+            .any(|f| f.buffer.dirty && f.buffer.path.is_some());
+        if !any_dirty {
+            self.autosave_at = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        let since = *self.autosave_at.get_or_insert(now);
+        if now.duration_since(since) > Duration::from_millis(1200) {
+            let dirty: Vec<usize> = self
+                .open
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.buffer.dirty && f.buffer.path.is_some())
+                .map(|(i, _)| i)
+                .collect();
+            for idx in dirty {
+                self.save_tab(idx);
+            }
+            self.autosave_at = None;
         }
     }
 
@@ -1772,7 +2469,7 @@ _Exported from OxiCode_
             galley,
             theme::active().text,
         );
-        x += title_w + space::S;
+        x += title_w + space::M;
 
         // Right-hand controls.
         let icon = 28.0;
@@ -1822,6 +2519,37 @@ _Exported from OxiCode_
                 0.0
             };
 
+        // Menu bar first (File … Help), then the quick-open field takes the
+        // rest of the editor pane's width, so the bar is never clipped.
+        let left_edge = pane_left + space::L;
+        let right_edge = (pane_right - space::L).max(left_edge);
+        const MENU_NEED: f32 = 366.0;
+        let span = right_edge - left_edge;
+        let mut search_left = left_edge;
+        if span > MENU_NEED + 150.0 {
+            let menu_rect = egui::Rect::from_min_size(pos2(x, cy - 12.0), vec2(MENU_NEED, 24.0));
+            let mut menu_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(menu_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            self.menu_bar(&mut menu_ui);
+            x = menu_ui.min_rect().right() + space::M;
+            search_left = (menu_ui.min_rect().right() + space::M * 2.0).max(left_edge);
+        }
+        let sw = ((right_edge - search_left) * 0.85).clamp(150.0, 420.0);
+        let search_rect = if right_edge - search_left > sw + 8.0 {
+            Some(egui::Rect::from_min_size(
+                pos2(
+                    search_left + (right_edge - search_left - sw) * 0.5,
+                    cy - 14.0,
+                ),
+                vec2(sw, 28.0),
+            ))
+        } else {
+            None
+        };
+
         // Workspace breadcrumb (skip when it repeats the app name).
         let show_crumb = self
             .workspace
@@ -1858,15 +2586,7 @@ _Exported from OxiCode_
             }
         }
 
-        // Centered search affordance, centered over the editor pane.
-        let left_edge = pane_left + space::L;
-        let right_edge = (pane_right - space::L).max(left_edge);
-        let sw = ((right_edge - left_edge) * 0.62).clamp(180.0, 420.0);
-        if right_edge - left_edge > sw + 24.0 {
-            let srect = egui::Rect::from_min_size(
-                pos2(left_edge + (right_edge - left_edge - sw) * 0.5, cy - 14.0),
-                vec2(sw, 28.0),
-            );
+        if let Some(srect) = search_rect {
             let hovered = ui.rect_contains_pointer(srect);
             ui.painter().rect_filled(
                 srect,
@@ -4305,35 +5025,48 @@ impl eframe::App for OxiApp {
         if !self.settings_open && !self.palette.open && self.fs_prompt.is_none() {
             self.handle_shortcuts(&ctx);
         }
+        if let Some(on) = self.want_fullscreen.take() {
+            self.fullscreen = on;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        }
+        self.autosave_tick();
         self.handle_drops(&ctx);
         self.handle_panel_drag(&ctx);
         self.ensure_title(&ctx);
 
-        egui::Panel::top("titlebar")
-            .exact_size(space::TITLEBAR)
-            .frame(
-                Frame::new()
-                    .fill(theme::active().panel)
-                    .inner_margin(Margin::ZERO),
-            )
-            .show(ui, |ui| self.titlebar(ui));
+        if self.zen {
+            self.sidebar_open = false;
+            self.agent_open = false;
+        }
+        if !self.zen {
+            egui::Panel::top("titlebar")
+                .exact_size(space::TITLEBAR)
+                .frame(
+                    Frame::new()
+                        .fill(theme::active().panel)
+                        .inner_margin(Margin::ZERO),
+                )
+                .show(ui, |ui| self.titlebar(ui));
+        }
 
-        egui::Panel::bottom("statusbar")
-            .exact_size(space::STATUSBAR)
-            .frame(
-                Frame::new()
-                    .fill(theme::active().panel)
-                    .inner_margin(Margin::ZERO),
-            )
-            .show(ui, |ui| {
-                ui.painter().line_segment(
-                    [ui.max_rect().left_top(), ui.max_rect().right_top()],
-                    Stroke::new(1.0, theme::active().border_soft),
-                );
-                self.statusbar(ui);
-            });
+        if !self.zen {
+            egui::Panel::bottom("statusbar")
+                .exact_size(space::STATUSBAR)
+                .frame(
+                    Frame::new()
+                        .fill(theme::active().panel)
+                        .inner_margin(Margin::ZERO),
+                )
+                .show(ui, |ui| {
+                    ui.painter().line_segment(
+                        [ui.max_rect().left_top(), ui.max_rect().right_top()],
+                        Stroke::new(1.0, theme::active().border_soft),
+                    );
+                    self.statusbar(ui);
+                });
+        }
 
-        if self.terminal.visible {
+        if self.terminal.visible && !self.zen {
             let term_h = self
                 .terminal
                 .height
