@@ -96,12 +96,12 @@ impl WorkerHandle {
     }
 }
 
-pub fn spawn(ev_tx: Sender<Ev>) -> WorkerHandle {
+pub fn spawn(ev_tx: Sender<Ev>, notices: Sender<crate::notify::Notice>) -> WorkerHandle {
     let (tx, rx) = channel();
     std::thread::Builder::new()
         .name("oxicode-agent".into())
         .spawn(move || {
-            let worker = Worker::new(ev_tx);
+            let worker = Worker::new(ev_tx, notices);
             worker.run(rx);
         })
         .expect("spawn agent worker");
@@ -110,6 +110,9 @@ pub fn spawn(ev_tx: Sender<Ev>) -> WorkerHandle {
 
 struct Worker {
     ev: Sender<Ev>,
+    notices: Sender<crate::notify::Notice>,
+    run_busy: std::cell::Cell<bool>,
+    was_ready: std::cell::Cell<bool>,
     raw_tx: Sender<String>,
     raw_rx: Receiver<String>,
     server: Option<KiloServer>,
@@ -135,10 +138,13 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(ev: Sender<Ev>) -> Self {
+    fn new(ev: Sender<Ev>, notices: Sender<crate::notify::Notice>) -> Self {
         let (raw_tx, raw_rx) = channel();
         Self {
             ev,
+            notices,
+            run_busy: std::cell::Cell::new(false),
+            was_ready: std::cell::Cell::new(false),
             raw_tx,
             raw_rx,
             server: None,
@@ -164,7 +170,42 @@ impl Worker {
         }
     }
 
+    /// Every event that a user should hear about is mirrored to the notifier
+    /// thread at the moment it happens, so a background window still gets its
+    /// toast and sound without waiting for a repaint.
     fn emit(&self, ev: Ev) {
+        match &ev {
+            Ev::Permission(card) => {
+                let what = if card.title.is_empty() {
+                    "Kilo needs your approval".to_string()
+                } else {
+                    format!("Kilo needs approval: {}", card.title)
+                };
+                let _ = self.notices.send(crate::notify::Notice::Approval(what));
+            }
+            Ev::Busy { status, .. } => {
+                let was_busy = self.run_busy.get();
+                self.run_busy.set(*status != RunStatus::Idle);
+                if was_busy && *status == RunStatus::Idle {
+                    let _ = self.notices.send(crate::notify::Notice::Finished);
+                }
+            }
+            Ev::Error(text) => {
+                let _ = self
+                    .notices
+                    .send(crate::notify::Notice::Failure(text.clone()));
+            }
+            Ev::Status(status) => {
+                let ready = matches!(status, AgentStatus::Ready { .. });
+                if self.was_ready.get() && !ready {
+                    let _ = self.notices.send(crate::notify::Notice::Attention(
+                        "The Kilo Code kernel went offline".to_string(),
+                    ));
+                }
+                self.was_ready.set(ready);
+            }
+            _ => {}
+        }
         let _ = self.ev.send(ev);
     }
 

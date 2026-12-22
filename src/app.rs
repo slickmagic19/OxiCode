@@ -24,6 +24,9 @@ pub struct OxiApp {
     /// The settings the app runs with: the user's file, overridden by the
     /// open folder's `.oxicode/settings.json`.
     settings: Settings,
+    /// Turns agent events into a toast and a sound off the UI thread, so a
+    /// background window still notifies.
+    notifier: crate::notify::Notifier,
     /// The user's own settings file, which is what `Settings::save` writes.
     user_settings: Settings,
     /// The open folder's sparse overrides, if any.
@@ -287,7 +290,8 @@ impl OxiApp {
         );
         let (jobs_tx, jobs_rx) = channel();
         let (ev_tx, agent_rx) = channel();
-        let agent_cmd = agent::spawn(ev_tx);
+        let notifier = crate::notify::Notifier::spawn();
+        let agent_cmd = agent::spawn(ev_tx, notifier.sender());
         let mut app = Self {
             settings_page: settings_view::Page::TextEditor,
             updater: crate::update::Updater::new(),
@@ -308,6 +312,7 @@ impl OxiApp {
             sidebar_width: design::clamp_sidebar_width(settings.sidebar_width),
             agent_width: design::clamp_agent_width(settings.agent_width),
             settings,
+            notifier,
             user_settings,
             workspace_settings,
             settings_scope: settings_view::Scope::default(),
@@ -626,24 +631,24 @@ _Exported from OxiCode_
             && (!self.settings.notify_only_unfocused || !self.window_focused)
     }
 
+    /// Hand the notifier thread the current choices and focus state.
+    fn sync_notifications(&self) {
+        self.notifier.set(crate::notify::Prefs {
+            enabled: self.settings.notifications,
+            sounds: self.settings.notification_sound,
+            only_unfocused: self.settings.notify_only_unfocused,
+            focused: self.window_focused,
+            volume: self.sound_volume(),
+            complete: self.settings.sound_complete.clone(),
+            approval: self.settings.sound_approval.clone(),
+            error: self.settings.sound_error.clone(),
+            alert: self.settings.sound_alert.clone(),
+        });
+    }
+
     /// The volume each notification is played at, or the default 80 %.
     fn sound_volume(&self) -> f32 {
         self.settings.sound_volume.unwrap_or(0.8).clamp(0.0, 1.0)
-    }
-
-    /// Play the sound configured for a notification kind, unless sounds are
-    /// switched off.
-    fn play_sound(&mut self, kind: crate::notify::Kind) {
-        if !self.settings.notification_sound {
-            return;
-        }
-        let pick = match kind {
-            crate::notify::Kind::Complete => self.settings.sound_complete.as_deref(),
-            crate::notify::Kind::Approval => self.settings.sound_approval.as_deref(),
-            crate::notify::Kind::Error => self.settings.sound_error.as_deref(),
-            crate::notify::Kind::Alert => self.settings.sound_alert.as_deref(),
-        };
-        crate::notify::play_kind(kind, pick, self.sound_volume());
     }
 
     fn ping_window(&mut self) {
@@ -1333,12 +1338,6 @@ _Exported from OxiCode_
             match ev {
                 Ev::Status(status) => {
                     let was_ready = self.agent.ready();
-                    if was_ready && !matches!(status, crate::agent::AgentStatus::Ready { .. }) {
-                        // The kernel dropped out from under an open session.
-                        if self.wants_notification() {
-                            self.play_sound(crate::notify::Kind::Alert);
-                        }
-                    }
                     self.agent.status = status;
                     if !was_ready && self.agent.ready() {
                         if self.settings.model.is_none() {
@@ -1485,9 +1484,7 @@ _Exported from OxiCode_
                             } else {
                                 format!("Kilo needs approval: {}", card.title)
                             };
-                            self.toast(what.clone(), false);
-                            crate::notify::toast("OxiCode", &what);
-                            self.play_sound(crate::notify::Kind::Approval);
+                            self.toast(what, false);
                             self.ping_window();
                         }
                         self.agent.permissions.push(card);
@@ -1509,8 +1506,6 @@ _Exported from OxiCode_
                         self.agent.run = status;
                         if finished && self.wants_notification() {
                             self.toast("Agent run finished".to_string(), false);
-                            crate::notify::toast("OxiCode", "Agent run finished");
-                            self.play_sound(crate::notify::Kind::Complete);
                             self.ping_window();
                         }
                     }
@@ -1523,9 +1518,8 @@ _Exported from OxiCode_
                 }
                 Ev::Error(err) => {
                     self.agent.error = Some(err.clone());
-                    self.toast(err.clone(), true);
+                    self.toast(err, true);
                     if self.wants_notification() {
-                        self.play_sound(crate::notify::Kind::Error);
                         self.ping_window();
                     }
                 }
@@ -5879,6 +5873,7 @@ impl eframe::App for OxiApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        self.sync_notifications();
         if !self.fitted_window {
             if self.settings.maximized {
                 self.fitted_window = true;

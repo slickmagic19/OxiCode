@@ -204,6 +204,125 @@ fn play_file(path: &std::path::Path) {
     }
 }
 
+/// Events the agent worker reports, without waiting for the UI to draw a
+/// frame: notifications have to fire while the window is in the background.
+#[derive(Clone, Debug)]
+pub enum Notice {
+    Approval(String),
+    Finished,
+    Failure(String),
+    Attention(String),
+}
+
+/// What the notifier needs to know about the user's choices. Pushed from the
+/// UI whenever settings or focus change.
+#[derive(Clone)]
+pub struct Prefs {
+    pub enabled: bool,
+    pub sounds: bool,
+    pub only_unfocused: bool,
+    pub focused: bool,
+    pub volume: f32,
+    pub complete: Option<String>,
+    pub approval: Option<String>,
+    pub error: Option<String>,
+    pub alert: Option<String>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sounds: true,
+            only_unfocused: true,
+            focused: true,
+            volume: 0.8,
+            complete: None,
+            approval: None,
+            error: None,
+            alert: None,
+        }
+    }
+}
+
+/// The background notifier: one thread that turns agent notices into a system
+/// toast and a sound, whatever the editor window is doing.
+pub struct Notifier {
+    tx: std::sync::mpsc::Sender<Notice>,
+    prefs: std::sync::Arc<Mutex<Prefs>>,
+}
+
+impl Notifier {
+    pub fn spawn() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Notice>();
+        let prefs = std::sync::Arc::new(Mutex::new(Prefs::default()));
+        let shared = prefs.clone();
+        let _ = std::thread::Builder::new()
+            .name("oxicode-notify".into())
+            .spawn(move || {
+                for notice in rx {
+                    let p = shared.lock().map(|p| p.clone()).unwrap_or_default();
+                    if !p.enabled {
+                        continue;
+                    }
+                    let focused = app_is_focused().unwrap_or(p.focused);
+                    if p.only_unfocused && focused {
+                        continue;
+                    }
+                    let (body, kind, pick) = match &notice {
+                        Notice::Approval(text) => (text.clone(), Kind::Approval, &p.approval),
+                        Notice::Finished => (
+                            "Agent run finished".to_string(),
+                            Kind::Complete,
+                            &p.complete,
+                        ),
+                        Notice::Failure(text) => (text.clone(), Kind::Error, &p.error),
+                        Notice::Attention(text) => (text.clone(), Kind::Alert, &p.alert),
+                    };
+                    toast("OxiCode", &body);
+                    if p.sounds {
+                        play_kind(kind, pick.as_deref(), p.volume);
+                    }
+                }
+            });
+        Self { tx, prefs }
+    }
+
+    pub fn sender(&self) -> std::sync::mpsc::Sender<Notice> {
+        self.tx.clone()
+    }
+
+    pub fn set(&self, prefs: Prefs) {
+        if let Ok(mut shared) = self.prefs.lock() {
+            *shared = prefs;
+        }
+    }
+}
+
+/// Whether this process owns the foreground window, asked of Windows directly
+/// so the answer stays right while the editor is not repainting.
+#[cfg(windows)]
+fn app_is_focused() -> Option<bool> {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(window: *mut c_void, pid: *mut u32) -> u32;
+    }
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    Some(pid != 0 && pid == std::process::id())
+}
+
+#[cfg(not(windows))]
+fn app_is_focused() -> Option<bool> {
+    None
+}
+
 /// Native Windows notification (Action Center balloon) so alerts still show
 /// when the window is behind another app or minimised.
 pub fn toast(title: &str, body: &str) {
