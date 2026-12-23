@@ -223,15 +223,31 @@ pub fn stop_child(child: &mut Child) {
         return;
     }
     #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &child.id().to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    kill_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Kills a process and its children without flashing a console window.
+#[cfg(windows)]
+fn kill_tree(pid: u32) {
+    let _ = hidden_command("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .status();
+}
+
+/// Starts a console program with no window and no inherited handles, so
+/// cleanup during exit never paints a console over the desktop.
+#[cfg(windows)]
+fn hidden_command(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd
 }
 
 /// Where the pids of the servers we spawn are remembered across runs.
@@ -372,13 +388,7 @@ fn now_secs() -> u64 {
 
 fn kill_pid(pid: u32) {
     #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    kill_tree(pid);
     #[cfg(not(windows))]
     {
         let _ = pid;
@@ -479,21 +489,26 @@ pub fn spawn_exit_sweep(root: Option<PathBuf>) {
         if std::fs::write(&path, script).is_err() {
             return;
         }
-        let cim = format!(
-            "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\"'}} | Out-Null",
-            path.display().to_string().replace('\'', "''")
-        );
+        // Spawned directly instead of through WMI: a Win32_Process.Create child
+        // gets no creation flags, so its window was painted before PowerShell
+        // could hide it — the console flash seen when closing the app. Its own
+        // hidden console is what lets the sweep outlive this process.
         let _ = Command::new("powershell")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-WindowStyle",
                 "Hidden",
-                "-Command",
-                &cim,
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
             ])
+            .arg(&path)
             .creation_flags(CREATE_NO_WINDOW)
-            .status();
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     }
     #[cfg(not(windows))]
     {

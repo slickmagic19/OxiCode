@@ -174,11 +174,17 @@ fn format_source(path: &std::path::Path, text: &str) -> Result<String, String> {
         _ => return Err("No formatter for this language".into()),
     };
 
-    let mut child = Command::new(program)
-        .args(&args)
+    let mut cmd = Command::new(program);
+    cmd.args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|_| format!("{program} is not on PATH"))?;
     if let Some(mut stdin) = child.stdin.take() {
