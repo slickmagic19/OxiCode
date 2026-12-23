@@ -458,7 +458,7 @@ pub mod space {
     pub const XL: f32 = 24.0;
     pub const XXL: f32 = 32.0;
 
-    pub const TITLEBAR: f32 = 44.0;
+    pub const TITLEBAR: f32 = 36.0;
     pub const STATUSBAR: f32 = 28.0;
     pub const TAB: f32 = 36.0;
     pub const ROW: f32 = 28.0;
@@ -690,20 +690,6 @@ pub fn on_accent(fill: Color32) -> Color32 {
         Color32::from_rgb(0x0c, 0x0c, 0x0e)
     } else {
         Color32::WHITE
-    }
-}
-
-/// A soft glow behind hero surfaces, drawn as concentric circles.
-pub fn soft_glow(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32) {
-    for i in (1..=6).rev() {
-        let r = radius * i as f32 / 6.0;
-        let c = Color32::from_rgba_unmultiplied(
-            color.r(),
-            color.g(),
-            color.b(),
-            (color.a() as f32 * 0.10) as u8,
-        );
-        painter.circle_filled(center, r, c);
     }
 }
 

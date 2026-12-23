@@ -9,7 +9,6 @@ pub mod palette;
 pub mod settings_view;
 pub mod sidebar;
 pub mod terminal_view;
-pub mod welcome;
 
 use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};

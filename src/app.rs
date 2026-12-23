@@ -11,7 +11,7 @@ use crate::ui::explorer::{
     self, CreateAction, EditorRef, FsAction, NewEntry, SearchState, TreeState,
 };
 use crate::ui::palette::{self, PaletteAction, PaletteMode, PaletteState};
-use crate::ui::{settings_view, welcome};
+use crate::ui::settings_view;
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Order, RichText,
     Sense, Stroke, Ui, Vec2, ViewportCommand,
@@ -95,6 +95,12 @@ pub struct OxiApp {
     pending_session_focus: bool,
     fitted_window: bool,
     drag_edge: Option<DragEdge>,
+    /// Where the header's back and forward arrows walk, in visit order.
+    history: NavHistory,
+    /// Set while a back/forward jump opens a file, so it does not record itself.
+    nav_moving: bool,
+    /// Set when a drag starts on a maximised window: restore, then keep dragging.
+    restore_drag: bool,
     last_agent_rect: egui::Rect,
     last_sidebar_rect: egui::Rect,
     last_terminal_rect: egui::Rect,
@@ -131,6 +137,48 @@ enum JobResult {
 }
 
 use crate::ui::sidebar::{self, View as SidebarView};
+
+/// The files walked by the header's back and forward arrows.
+///
+/// Opening a file after stepping back drops whatever sat ahead of it, the way a
+/// browser does, and the list is trimmed so a long session cannot grow forever.
+#[derive(Default)]
+struct NavHistory {
+    entries: Vec<std::path::PathBuf>,
+    pos: usize,
+}
+
+impl NavHistory {
+    const LIMIT: usize = 80;
+
+    fn record(&mut self, path: std::path::PathBuf) {
+        if self.entries.get(self.pos) == Some(&path) {
+            return;
+        }
+        self.entries.truncate(self.pos + 1);
+        self.entries.push(path);
+        if self.entries.len() > Self::LIMIT {
+            self.entries.remove(0);
+        }
+        self.pos = self.entries.len().saturating_sub(1);
+    }
+
+    fn can(&self, forward: bool) -> bool {
+        if forward {
+            self.pos + 1 < self.entries.len()
+        } else {
+            self.pos > 0
+        }
+    }
+
+    fn step(&mut self, forward: bool) -> Option<std::path::PathBuf> {
+        if !self.can(forward) {
+            return None;
+        }
+        self.pos = if forward { self.pos + 1 } else { self.pos - 1 };
+        self.entries.get(self.pos).cloned()
+    }
+}
 
 /// The non-focused editor pane while the editor is split.
 struct SecondPane {
@@ -369,6 +417,9 @@ impl OxiApp {
             pending_session_focus: false,
             fitted_window: false,
             drag_edge: None,
+            history: NavHistory::default(),
+            nav_moving: false,
+            restore_drag: false,
             last_agent_rect: egui::Rect::NOTHING,
             last_sidebar_rect: egui::Rect::NOTHING,
             last_terminal_rect: egui::Rect::NOTHING,
@@ -877,12 +928,14 @@ _Exported from OxiCode_
             if let Some(line) = line {
                 self.goto(idx, line, col.unwrap_or(1));
             }
+            self.record_nav(path);
             return;
         }
         if crate::ui::image_view::is_image(&path) {
-            let mut tab = OpenFile::from_image(path);
+            let mut tab = OpenFile::from_image(path.clone());
             tab.preview = preview;
             self.place_tab(tab);
+            self.record_nav(path);
             return;
         }
         match fs_ops::read_text(&path) {
@@ -900,6 +953,7 @@ _Exported from OxiCode_
                 tab.preview = preview;
                 self.restore_folds(&mut tab);
                 self.place_tab(tab);
+                self.record_nav(path.clone());
                 if let Some(idx) = self.active {
                     if let Some(line) = line {
                         self.goto(idx, line, col.unwrap_or(1));
@@ -908,6 +962,26 @@ _Exported from OxiCode_
             }
             Err(e) => self.toast(e, true),
         }
+    }
+
+    /// Remember a visit for the header's back and forward arrows.
+    fn record_nav(&mut self, path: PathBuf) {
+        if !self.nav_moving {
+            self.history.record(path);
+        }
+    }
+
+    fn can_nav(&self, forward: bool) -> bool {
+        self.history.can(forward)
+    }
+
+    fn nav_history(&mut self, forward: bool) {
+        let Some(path) = self.history.step(forward) else {
+            return;
+        };
+        self.nav_moving = true;
+        self.open_file(path, None, None);
+        self.nav_moving = false;
     }
 
     fn place_tab(&mut self, tab: OpenFile) {
@@ -1912,6 +1986,14 @@ _Exported from OxiCode_
                 _ => None,
             })
         });
+        if alt && !cmd && pressed(egui::Key::ArrowLeft) {
+            self.nav_history(false);
+            return;
+        }
+        if alt && !cmd && pressed(egui::Key::ArrowRight) {
+            self.nav_history(true);
+            return;
+        }
         if cmd && !shift && !alt && pressed(egui::Key::K) {
             match chord_key {
                 Some((key, key_cmd)) => {
@@ -2487,8 +2569,16 @@ _Exported from OxiCode_
     fn menu_go(&mut self, ui: &mut Ui, theme: &crate::theme::Theme) {
         ui.menu_button("Go", |ui| {
             Self::menu_popup(ui, theme, |ui| {
-                crate::ui::menu_item(ui, theme, "Back", "Alt+Left", false);
-                crate::ui::menu_item(ui, theme, "Forward", "Alt+Right", false);
+                let back = self.can_nav(false);
+                let forward = self.can_nav(true);
+                if crate::ui::menu_item(ui, theme, "Back", "Alt+Left", back) {
+                    self.nav_history(false);
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Forward", "Alt+Right", forward) {
+                    self.nav_history(true);
+                    ui.close();
+                }
                 crate::ui::menu_gap(ui);
                 if crate::ui::menu_item(ui, theme, "Go to File…", "Ctrl+P", true) {
                     self.open_palette(PaletteMode::Files);
@@ -3053,27 +3143,73 @@ _Exported from OxiCode_
         offered.then_some(want)
     }
 
+    /// The chrome row, shaped like VS Code's custom title bar: brand mark,
+    /// menus, back and forward, the command centre, the layout toggles and the
+    /// window buttons. Dragging anywhere on it moves the window.
     fn titlebar(&mut self, ui: &mut Ui) {
+        let theme = *theme::active();
         let rect = ui.max_rect();
         let cy = rect.center().y;
+        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
 
-        // The OS title already names the app, so the bar opens straight on the
-        // menu.
-        let mut x = rect.left() + space::L;
+        // The row itself carries the window; controls added after it win the
+        // pointer, so dragging from a button still moves the window.
+        let bg = ui.interact(rect, Id::unique("titlebar-drag"), Sense::click_and_drag());
+        if bg.drag_started() {
+            if maximized {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                self.restore_drag = true;
+            } else {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        } else if self.restore_drag && bg.dragged() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            self.restore_drag = false;
+        } else if !bg.dragged() {
+            self.restore_drag = false;
+        }
+        if bg.double_clicked() {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
 
-        // Right-hand controls.
-        let icon = 28.0;
-        let mut rx = rect.right() - space::L - icon;
-        let settings_resp = chrome_icon(
-            ui,
-            egui::Rect::from_min_size(pos2(rx, cy - icon / 2.0), vec2(icon, icon)),
-            Icon::Sliders,
-            "Settings (Ctrl+,)",
+        // Window buttons, flush in the corner.
+        let mut right = rect.right();
+        if window_button(ui, rect, &mut right, WinButton::Close, &theme) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if window_button(ui, rect, &mut right, WinButton::Maximize(maximized), &theme) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+        if window_button(ui, rect, &mut right, WinButton::Minimize, &theme) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        ui.painter().line_segment(
+            [
+                pos2(right - space::XS, cy - 8.0),
+                pos2(right - space::XS, cy + 8.0),
+            ],
+            Stroke::new(1.0, theme.border_soft),
         );
-        rx -= icon + space::XS;
-        let agent_resp = chrome_icon(
+
+        // Layout toggles, right to left.
+        let icon = 26.0;
+        let mut rx = right - space::M;
+        let mut toggle = |ui: &mut Ui, icon_kind: Icon, tip: &str| {
+            rx -= icon;
+            chrome_icon(
+                ui,
+                egui::Rect::from_min_size(pos2(rx, cy - icon / 2.0), vec2(icon, icon)),
+                icon_kind,
+                tip,
+            )
+        };
+        let settings_resp = toggle(ui, Icon::Sliders, "Settings (Ctrl+,)");
+        let agent_resp = toggle(
             ui,
-            egui::Rect::from_min_size(pos2(rx, cy - icon / 2.0), vec2(icon, icon)),
             Icon::PanelRight,
             if self.agent_open {
                 "Hide agent (Ctrl+`)"
@@ -3081,153 +3217,162 @@ _Exported from OxiCode_
                 "Show agent (Ctrl+`)"
             },
         );
-        if self.agent.ready() {
+        if self.agent.ready() && self.agent_open {
             ui.painter().circle_filled(
-                agent_resp.rect.right_top() + vec2(-5.0, 5.0),
+                agent_resp.rect.right_top() + vec2(-4.0, 4.0),
                 2.6,
-                theme::active().accent,
+                theme.accent,
             );
         }
-        rx -= icon + space::XS;
-        let sidebar_resp = chrome_icon(
+        let sidebar_resp = toggle(
             ui,
-            egui::Rect::from_min_size(pos2(rx, cy - icon / 2.0), vec2(icon, icon)),
             Icon::PanelLeft,
-            "Toggle sidebar (Ctrl+B)",
+            if self.sidebar_open {
+                "Hide sidebar (Ctrl+B)"
+            } else {
+                "Show sidebar (Ctrl+B)"
+            },
         );
+        let cluster_left = rx;
 
-        let pane_left = rect.left()
-            + if self.sidebar_open {
-                self.sidebar_width
-            } else {
-                0.0
-            };
-        let pane_right = rect.right()
-            - if self.agent_open {
-                self.agent_width
-            } else {
-                0.0
-            };
+        // Brand mark, then the menus.
+        let mark = 18.0;
+        let mark_rect = egui::Rect::from_min_size(
+            pos2(rect.left() + space::S, cy - mark / 2.0),
+            vec2(mark, mark),
+        );
+        icons::logo(ui.painter(), mark_rect, theme.text);
 
-        // Menu bar first (File … Help), then the quick-open field takes the
-        // rest of the editor pane's width, so the bar is never clipped.
-        let left_edge = pane_left + space::L;
-        let right_edge = (pane_right - space::L).max(left_edge);
-        const MENU_NEED: f32 = 366.0;
-        let span = right_edge - left_edge;
-        let mut search_left = left_edge;
-        if span > MENU_NEED + 150.0 {
-            let menu_rect = egui::Rect::from_min_size(pos2(x, cy - 12.0), vec2(MENU_NEED, 24.0));
-            let mut menu_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(menu_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
+        let menu_rect = egui::Rect::from_min_size(
+            pos2(mark_rect.right() + space::M, cy - 12.0),
+            vec2(360.0, 24.0),
+        );
+        let mut menu_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(menu_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        self.menu_bar(&mut menu_ui);
+        let menu_right = menu_ui.min_rect().right();
+
+        // Back and forward share one pill.
+        let nav_w = 46.0;
+        let nav_rect =
+            egui::Rect::from_min_size(pos2(menu_right + space::S, cy - 11.0), vec2(nav_w, 22.0));
+        ui.painter().rect_filled(
+            nav_rect,
+            egui::CornerRadius::same(space::RADIUS_S),
+            theme.surface,
+        );
+        let back_ok = self.can_nav(false);
+        let forward_ok = self.can_nav(true);
+        let arrow = |ui: &mut Ui, forward: bool, enabled: bool| {
+            let left = if forward {
+                nav_rect.center().x
+            } else {
+                nav_rect.left()
+            };
+            let r = egui::Rect::from_min_size(
+                pos2(left, nav_rect.top()),
+                vec2(nav_rect.width() / 2.0, nav_rect.height()),
             );
-            self.menu_bar(&mut menu_ui);
-            x = menu_ui.min_rect().right() + space::M;
-            search_left = (menu_ui.min_rect().right() + space::M * 2.0).max(left_edge);
-        }
-        let sw = ((right_edge - search_left) * 0.85).clamp(150.0, 420.0);
-        let search_rect = if right_edge - search_left > sw + 8.0 {
-            Some(egui::Rect::from_min_size(
-                pos2(
-                    search_left + (right_edge - search_left - sw) * 0.5,
-                    cy - 14.0,
-                ),
-                vec2(sw, 28.0),
-            ))
-        } else {
-            None
+            let resp = ui.interact(
+                r,
+                Id::unique(if forward { "nav-forward" } else { "nav-back" }),
+                Sense::click(),
+            );
+            let color = if !enabled {
+                theme.text_disabled
+            } else if resp.hovered() {
+                theme.text
+            } else {
+                theme.text_dim
+            };
+            icons::paint(
+                ui.painter(),
+                egui::Rect::from_center_size(r.center(), vec2(14.0, 14.0)),
+                if forward {
+                    Icon::ChevronRight
+                } else {
+                    Icon::ChevronLeft
+                },
+                color,
+                1.2,
+            );
+            let tip = if forward {
+                "Forward (Alt+Right)"
+            } else {
+                "Back (Alt+Left)"
+            };
+            let resp = resp.on_hover_text(RichText::new(tip).size(11.0).color(theme.text_dim));
+            resp.clicked() && enabled
         };
-
-        // Workspace breadcrumb (skip when it repeats the app name).
-        let show_crumb = self
-            .workspace
-            .as_ref()
-            .map(|p| {
-                p.file_name()
-                    .map(|n| !n.to_string_lossy().eq_ignore_ascii_case("oxicode"))
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        if show_crumb {
-            let sep = ui.painter().layout_no_wrap(
-                "/".to_owned(),
-                theme::ui_font(12.0),
-                theme::active().text_disabled,
-            );
-            let sep_w = sep.size().x;
-            let name_left = x + sep_w + space::S;
-            let budget = (pane_left - space::M - name_left).max(0.0);
-            if budget > 24.0 {
-                ui.painter().galley(
-                    pos2(x, cy - sep.size().y * 0.5),
-                    sep,
-                    theme::active().text_disabled,
-                );
-                let name = design::ellipsize(&self.workspace_name(), budget, 6.4);
-                ui.painter().text(
-                    pos2(name_left, cy),
-                    egui::Align2::LEFT_CENTER,
-                    name,
-                    theme::ui_font(12.0),
-                    theme::active().text_dim,
-                );
-            }
+        if arrow(ui, false, back_ok) {
+            self.nav_history(false);
+        }
+        if arrow(ui, true, forward_ok) {
+            self.nav_history(true);
         }
 
-        if let Some(srect) = search_rect {
-            let hovered = ui.rect_contains_pointer(srect);
+        // Command centre: the active file, else the folder, centred on the
+        // window between the menus and the toggles.
+        let left_limit = nav_rect.right() + space::M;
+        let right_limit = cluster_left - space::M;
+        let middle = rect.center().x;
+        let half_room = (middle - left_limit).min(right_limit - middle);
+        if half_room > 70.0 {
+            let w = (half_room * 2.0).min(600.0);
+            let pill = egui::Rect::from_min_size(pos2(middle - w / 2.0, cy - 11.0), vec2(w, 22.0));
+            let hovered = ui.rect_contains_pointer(pill);
             ui.painter().rect_filled(
-                srect,
+                pill,
                 egui::CornerRadius::same(space::RADIUS_S),
                 if hovered {
-                    theme::active().surface_hi
+                    theme.surface_hi
                 } else {
-                    theme::active().surface
+                    theme.surface
                 },
             );
             ui.painter().rect_stroke(
-                srect,
+                pill,
                 egui::CornerRadius::same(space::RADIUS_S),
                 Stroke::new(
                     1.0,
                     if hovered {
-                        theme::active().border_strong
+                        theme.border_strong
                     } else {
-                        theme::active().border
+                        theme.border
                     },
                 ),
                 egui::StrokeKind::Inside,
             );
+            // The magnifier and the label travel together in the middle of the
+            // pill, the way VS Code's command centre reads.
+            let label = self.command_center_label();
+            let budget = (pill.width() - 40.0).max(0.0);
+            let text = design::ellipsize(&label, budget, 6.2);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(text, theme::ui_font(12.0), theme.text_faint);
+            let group = galley.size().x + 18.0;
+            let start = pill.center().x - group / 2.0;
             icons::paint(
                 ui.painter(),
-                egui::Rect::from_min_size(srect.min + vec2(9.0, 8.0), vec2(13.0, 13.0)),
+                egui::Rect::from_min_size(pos2(start, cy - 6.0), vec2(12.0, 12.0)),
                 Icon::Search,
-                theme::active().text_faint,
+                theme.text_faint,
                 1.3,
             );
-            ui.painter().text(
-                pos2(srect.left() + 29.0, cy),
-                egui::Align2::LEFT_CENTER,
-                "Search files",
-                theme::ui_font(12.0),
-                theme::active().text_faint,
-            );
-            let key = ui.painter().layout_no_wrap(
-                "Ctrl P".to_owned(),
-                theme::ui_font(10.0),
-                theme::active().text_disabled,
-            );
             ui.painter().galley(
-                pos2(
-                    srect.right() - key.size().x - space::M,
-                    cy - key.size().y * 0.5,
-                ),
-                key,
-                theme::active().text_disabled,
+                pos2(start + 18.0, cy - galley.size().y * 0.5),
+                galley,
+                if hovered {
+                    theme.text_dim
+                } else {
+                    theme.text_faint
+                },
             );
-            let resp = ui.interact(srect, Id::unique("titlebar-search"), Sense::click());
+            let resp = ui.interact(pill, Id::unique("titlebar-search"), Sense::click());
             if resp.clicked() {
                 self.open_palette(PaletteMode::Files);
             }
@@ -3235,7 +3380,7 @@ _Exported from OxiCode_
 
         ui.painter().line_segment(
             [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(1.0, theme::active().border_soft),
+            Stroke::new(1.0, theme.border_soft),
         );
 
         if settings_resp.clicked() {
@@ -3247,6 +3392,128 @@ _Exported from OxiCode_
         if sidebar_resp.clicked() {
             self.sidebar_open = !self.sidebar_open;
         }
+    }
+
+    /// Zen hides the chrome, but a frameless window still needs a way to move
+    /// and close itself, so a strip appears when the pointer reaches the top.
+    fn zen_chrome(&mut self, ctx: &egui::Context) {
+        let screen = ctx.content_rect();
+        let row = egui::Rect::from_min_size(screen.min, vec2(screen.width(), space::TITLEBAR));
+        let near_top = ctx
+            .pointer_latest_pos()
+            .is_some_and(|p| row.expand2(vec2(0.0, 8.0)).contains(p));
+        if !near_top {
+            return;
+        }
+        let theme = *theme::active();
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        egui::Area::new(Id::unique("zen-chrome"))
+            .fixed_pos(row.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_min_size(row.size());
+                let bg = ui.interact(row, Id::unique("zen-drag"), Sense::click_and_drag());
+                if bg.drag_started() {
+                    if maximized {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                    } else {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                }
+                if bg.double_clicked() {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                ui.painter()
+                    .rect_filled(row, egui::CornerRadius::ZERO, theme.panel);
+                let mut right = row.right();
+                if window_button(ui, row, &mut right, WinButton::Close, &theme) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if window_button(ui, row, &mut right, WinButton::Maximize(maximized), &theme) {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                if window_button(ui, row, &mut right, WinButton::Minimize, &theme) {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            });
+    }
+
+    /// A frameless window has no OS resize frame, so the outer few pixels of
+    /// each edge start the same resize the frame used to.
+    fn window_frame_edges(&self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            return;
+        }
+        let Some(p) = ctx.pointer_latest_pos() else {
+            return;
+        };
+        let rect = ctx.content_rect();
+        const EDGE: f32 = 5.0;
+        let left = p.x - rect.left() < EDGE;
+        let right = rect.right() - p.x < EDGE;
+        let top = p.y - rect.top() < EDGE;
+        let bottom = rect.bottom() - p.y < EDGE;
+        let edge = match (left, right, top, bottom) {
+            (true, _, true, _) => Some((
+                egui::ResizeDirection::NorthWest,
+                egui::CursorIcon::ResizeNwSe,
+            )),
+            (_, true, true, _) => Some((
+                egui::ResizeDirection::NorthEast,
+                egui::CursorIcon::ResizeNeSw,
+            )),
+            (true, _, _, true) => Some((
+                egui::ResizeDirection::SouthWest,
+                egui::CursorIcon::ResizeNeSw,
+            )),
+            (_, true, _, true) => Some((
+                egui::ResizeDirection::SouthEast,
+                egui::CursorIcon::ResizeNwSe,
+            )),
+            (true, _, _, _) => Some((
+                egui::ResizeDirection::West,
+                egui::CursorIcon::ResizeHorizontal,
+            )),
+            (_, true, _, _) => Some((
+                egui::ResizeDirection::East,
+                egui::CursorIcon::ResizeHorizontal,
+            )),
+            (_, _, true, _) => Some((
+                egui::ResizeDirection::North,
+                egui::CursorIcon::ResizeVertical,
+            )),
+            (_, _, _, true) => Some((
+                egui::ResizeDirection::South,
+                egui::CursorIcon::ResizeVertical,
+            )),
+            _ => None,
+        };
+        if let Some((direction, cursor)) = edge {
+            ctx.set_cursor_icon(cursor);
+            if ctx.input(|i| i.pointer.any_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+            }
+        }
+    }
+
+    /// What the command centre reads: the active tab, else the open folder.
+    fn command_center_label(&self) -> String {
+        self.active
+            .and_then(|idx| self.open.get(idx))
+            .and_then(|file| file.buffer.path.as_ref())
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().to_string())
+            .or_else(|| {
+                self.workspace
+                    .as_ref()
+                    .and_then(|root| root.file_name())
+                    .map(|name| name.to_string_lossy().to_string())
+            })
+            .unwrap_or_else(|| "Search files".to_string())
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
@@ -3885,7 +4152,6 @@ _Exported from OxiCode_
         self.collapse_empty_panes();
         let second_empty = self.second.as_ref().is_none_or(|p| p.open.is_empty());
         if self.open.is_empty() && second_empty {
-            welcome::show(ui, theme::active());
             return;
         }
 
@@ -6212,6 +6478,10 @@ impl eframe::App for OxiApp {
         self.diff_modal(&ctx);
         self.fs_prompt(&ctx);
         self.toasts(&ctx);
+        if self.zen {
+            self.zen_chrome(&ctx);
+        }
+        self.window_frame_edges(&ctx);
 
         self.settings.sidebar_open = self.sidebar_open;
         self.settings.agent_open = self.agent_open;
@@ -6359,6 +6629,90 @@ impl Drop for OxiApp {
     }
 }
 
+/// One of the three window buttons on the right of the chrome row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinButton {
+    Minimize,
+    Maximize(bool),
+    Close,
+}
+
+/// Draws a window button flush with the row's right edge and returns whether it
+/// was clicked. Close turns red under the pointer, as it does on Windows.
+fn window_button(
+    ui: &mut Ui,
+    row: egui::Rect,
+    right: &mut f32,
+    kind: WinButton,
+    theme: &crate::theme::Theme,
+) -> bool {
+    const W: f32 = 46.0;
+    let rect = egui::Rect::from_min_size(pos2(*right - W, row.top()), vec2(W, row.height()));
+    *right -= W;
+    let id = match kind {
+        WinButton::Minimize => "win-minimize",
+        WinButton::Maximize(_) => "win-maximize",
+        WinButton::Close => "win-close",
+    };
+    let resp = ui.interact(rect, Id::unique(id), Sense::click());
+    if resp.hovered() {
+        let fill = match kind {
+            WinButton::Close => theme.red,
+            _ => theme.wash(18),
+        };
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, fill);
+    }
+    let color = if resp.hovered() && kind == WinButton::Close {
+        Color32::WHITE
+    } else if resp.hovered() {
+        theme.text
+    } else {
+        theme.text_dim
+    };
+    let c = rect.center();
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.0, color);
+    match kind {
+        WinButton::Minimize => {
+            painter.line_segment([pos2(c.x - 5.0, c.y), pos2(c.x + 5.0, c.y)], stroke);
+        }
+        WinButton::Maximize(true) => {
+            painter.rect_stroke(
+                egui::Rect::from_min_size(pos2(c.x - 4.0, c.y - 5.0), vec2(9.0, 9.0)),
+                egui::CornerRadius::ZERO,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_min_size(pos2(c.x - 5.0, c.y - 4.0), vec2(9.0, 9.0)),
+                egui::CornerRadius::ZERO,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        WinButton::Maximize(false) => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(c, vec2(9.0, 9.0)),
+                egui::CornerRadius::ZERO,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        WinButton::Close => {
+            painter.line_segment(
+                [pos2(c.x - 5.0, c.y - 5.0), pos2(c.x + 5.0, c.y + 5.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x + 5.0, c.y - 5.0), pos2(c.x - 5.0, c.y + 5.0)],
+                stroke,
+            );
+        }
+    }
+    resp.clicked()
+}
+
 fn chrome_icon(ui: &mut Ui, rect: egui::Rect, icon: Icon, tip: &str) -> egui::Response {
     let resp = ui.interact(rect, Id::unique(("chrome", tip)), Sense::click());
     if resp.hovered() {
@@ -6388,6 +6742,57 @@ fn chrome_icon(ui: &mut Ui, rect: egui::Rect, icon: Icon, tip: &str) -> egui::Re
 
 #[cfg(test)]
 mod tests {
+    use super::NavHistory;
+    use std::path::PathBuf;
+
+    fn hist(paths: &[&str]) -> NavHistory {
+        let mut h = NavHistory::default();
+        for p in paths {
+            h.record(PathBuf::from(p));
+        }
+        h
+    }
+
+    #[test]
+    fn history_walks_back_and_forward() {
+        let mut h = hist(&["a.rs", "b.rs", "c.rs"]);
+        assert!(h.can(false));
+        assert!(!h.can(true));
+        assert_eq!(h.step(false), Some(PathBuf::from("b.rs")));
+        assert_eq!(h.step(false), Some(PathBuf::from("a.rs")));
+        assert!(!h.can(false));
+        assert_eq!(h.step(false), None);
+        assert_eq!(h.step(true), Some(PathBuf::from("b.rs")));
+    }
+
+    #[test]
+    fn history_drops_the_future_when_a_new_file_opens() {
+        let mut h = hist(&["a.rs", "b.rs", "c.rs"]);
+        h.step(false);
+        h.record(PathBuf::from("d.rs"));
+        assert!(!h.can(true));
+        assert_eq!(h.step(false), Some(PathBuf::from("b.rs")));
+        assert_eq!(h.step(true), Some(PathBuf::from("d.rs")));
+    }
+
+    #[test]
+    fn history_ignores_a_repeat_of_the_current_file() {
+        let h = hist(&["a.rs", "a.rs"]);
+        assert_eq!(h.entries.len(), 1);
+        assert!(!h.can(false));
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut h = NavHistory::default();
+        for i in 0..200 {
+            h.record(PathBuf::from(format!("f{i}.rs")));
+        }
+        assert_eq!(h.entries.len(), NavHistory::LIMIT);
+        assert_eq!(h.entries.last(), Some(&PathBuf::from("f199.rs")));
+        assert!(!h.can(true));
+    }
+
     #[test]
     fn app_name_is_stable() {
         assert_eq!(crate::APP_NAME, "OxiCode");

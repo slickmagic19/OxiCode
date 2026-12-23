@@ -124,7 +124,10 @@ mod tests {
     #[test]
     fn viewport_height_stays_positive() {
         assert_eq!(viewport_height(100.0), 1.0);
-        assert_eq!(viewport_height(200.0), 92.0);
+        assert_eq!(
+            viewport_height(200.0),
+            200.0 - space::TITLEBAR - space::STATUSBAR - space::TAB
+        );
         assert!(viewport_height(800.0) > 600.0);
     }
 

@@ -13,7 +13,7 @@ use oxicode::ui::agent_panel::{self, AgentData, AgentUi};
 use oxicode::ui::editor_view::{self, EditorStyle, OpenFile};
 use oxicode::ui::markdown;
 use oxicode::ui::palette::{self, PaletteMode, PaletteState};
-use oxicode::ui::{settings_view, welcome};
+use oxicode::ui::{settings_view, sidebar};
 
 fn context() -> Context {
     let ctx = Context::default();
@@ -57,10 +57,12 @@ fn assert_inside(output: &egui::FullOutput, size: egui::Vec2) {
 }
 
 #[test]
-fn welcome_renders_at_both_sizes() {
+fn activity_rail_renders_at_both_sizes() {
     let ctx = context();
     for size in [vec2(1280.0, 720.0), vec2(1000.0, 620.0)] {
-        let output = frame(&ctx, size, |ui| welcome::show(ui, &DARK));
+        let output = frame(&ctx, size, |ui| {
+            let _ = sidebar::rail(ui, sidebar::View::Files, &DARK, &[]);
+        });
         assert_inside(&output, size);
     }
 }

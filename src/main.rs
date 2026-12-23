@@ -12,6 +12,9 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("OxiCode")
+            // One chrome row of our own, the way VS Code draws its title bar:
+            // the OS frame only contributed a second row.
+            .with_decorations(false)
             .with_inner_size([w, h])
             .with_maximized(settings.maximized)
             .with_position([70.0, 36.0])

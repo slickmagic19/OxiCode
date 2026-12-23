@@ -62,7 +62,7 @@ pub enum RailEvent {
     OpenRecent(std::path::PathBuf),
 }
 
-/// The activity rail: brand mark, the three views, and the folder control.
+/// The activity rail: the three views and the folder control.
 ///
 /// Returns the view to switch to and, when the folder menu was used, what it
 /// picked.
@@ -86,14 +86,6 @@ pub fn rail(
             .layout(egui::Layout::top_down(egui::Align::Center)),
     );
     child.spacing_mut().item_spacing = vec2(0.0, 2.0);
-    child.add_space(space::S);
-
-    let (mark, _) = child.allocate_exact_size(vec2(RAIL_W, 30.0), Sense::hover());
-    icons::logo(
-        child.painter(),
-        egui::Rect::from_center_size(mark.center(), vec2(20.0, 20.0)),
-        theme.text,
-    );
     child.add_space(space::S);
 
     for view in View::ALL {

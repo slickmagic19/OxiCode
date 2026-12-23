@@ -70,13 +70,13 @@ approximation:
 - **Icons:** one Phosphor (regular) source for every glyph, exposed only
   through `src/icons.rs` at fixed optical sizes (12/14/16/18/20). No emoji or
   one-off SVG paths in widgets.
-- **Spacing:** a 4px grid with fixed chrome (44px title bar, 28px status bar,
+- **Spacing:** a 4px grid with fixed chrome (36px chrome row, 28px status bar,
   36px tabs, 28px rows, 248px explorer, 380px agent panel).
 
 `src/theme.rs` owns every token and contrast test; `src/design.rs` owns the
-layout math used by the surfaces. `tests/ui_render.rs` renders the welcome
-screen, palette, settings modal, editor, agent panel and markdown headlessly
-at 1280×720 and the 1000×620 minimum, failing if any painted shape escapes the
+layout math used by the surfaces. `tests/ui_render.rs` renders the activity
+rail, palette, settings modal, editor, agent panel and markdown headlessly at
+1280×720 and the 1000×620 minimum, failing if any painted shape escapes the
 window. Colors are asserted verbatim, with WCAG contrast checks for text
 (≥ 4.5:1) and code (≥ 3:1).
 
@@ -290,7 +290,6 @@ src/
     explorer.rs      file tree + search view
     palette.rs       command / file palette
     settings_view.rs modal
-    welcome.rs       first-run open-folder screen
 ```
 
 No async runtime: a single `std::thread` owns the Kilo process and API calls,
