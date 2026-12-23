@@ -293,6 +293,95 @@ pub fn switch(ui: &mut Ui, on: &mut bool, theme: &Theme) -> Response {
     resp
 }
 
+/// A progress track with a rounded fill, shared by the update chip and the
+/// settings row so both read the same way.
+pub fn progress_track(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    theme: &Theme,
+    fraction: f32,
+    color: egui::Color32,
+) {
+    let radius = egui::CornerRadius::same((rect.height() * 0.5).clamp(1.0, 9.0) as u8);
+    painter.rect_filled(rect, radius, theme.wash(22));
+    let done = rect.width() * fraction.clamp(0.0, 1.0);
+    if done <= 0.5 {
+        return;
+    }
+    let fill = egui::Rect::from_min_size(rect.min, vec2(done, rect.height()));
+    painter
+        .with_clip_rect(rect.intersect(fill))
+        .rect_filled(rect, radius, color);
+}
+
+/// How the update affordance reads at this moment.
+pub struct UpdateChip {
+    pub label: String,
+    pub tip: String,
+    pub color: egui::Color32,
+    /// `Some` while a build is being fetched or swapped in.
+    pub fraction: Option<f32>,
+    pub clickable: bool,
+}
+
+/// The chip for the updater's current phase, or `None` when there is nothing
+/// to say: one click downloads, installs and restarts, so the label spells out
+/// what the click does at every stage.
+pub fn update_chip(updater: &crate::update::Updater, theme: &Theme) -> Option<UpdateChip> {
+    use crate::update::Phase;
+    let version = updater
+        .release
+        .as_ref()
+        .map(|r| r.version.clone())
+        .unwrap_or_default();
+    let chip = match updater.phase {
+        Phase::Available => UpdateChip {
+            label: format!("Update {version}"),
+            tip: format!("Download OxiCode {version} and restart into it"),
+            color: theme.accent,
+            fraction: None,
+            clickable: true,
+        },
+        Phase::Downloading => {
+            let pct = (updater.progress * 100.0).round() as i32;
+            UpdateChip {
+                label: format!("Updating {pct}%"),
+                tip: format!("Downloading OxiCode {version} — {pct}%"),
+                color: theme.accent,
+                fraction: Some(updater.progress),
+                clickable: false,
+            }
+        }
+        Phase::Installing => UpdateChip {
+            label: "Installing…".to_string(),
+            tip: format!("Swapping in OxiCode {version}; the editor restarts itself"),
+            color: theme.accent,
+            fraction: Some(1.0),
+            clickable: false,
+        },
+        Phase::Ready => UpdateChip {
+            label: format!("Restart to update {version}"),
+            tip: "The new build is staged: restart now to run it".to_string(),
+            color: theme.accent,
+            fraction: None,
+            clickable: true,
+        },
+        Phase::Failed if updater.release.is_some() => UpdateChip {
+            label: "Update failed · retry".to_string(),
+            tip: if updater.note.is_empty() {
+                "The update did not finish".to_string()
+            } else {
+                updater.note.clone()
+            },
+            color: theme.red,
+            fraction: None,
+            clickable: true,
+        },
+        _ => return None,
+    };
+    Some(chip)
+}
+
 /// Borderless low-emphasis button with a hover surface.
 pub fn ghost_button(ui: &mut Ui, text: &str, theme: &Theme) -> Response {
     button(ui, text, None, theme, ButtonKind::Ghost)
@@ -461,6 +550,91 @@ mod tests {
         crate::theme::install_fonts(&ctx);
         crate::theme::apply_style(&ctx, 12.5, 1.0);
         ctx
+    }
+
+    fn release() -> crate::update::Release {
+        crate::update::Release {
+            tag: "v0.1.17".into(),
+            version: "0.1.17".into(),
+            notes: String::new(),
+            page: String::new(),
+            asset_name: Some("OxiCode-0.1.17-windows-x64.exe".into()),
+            asset_url: Some("https://example.com/a.exe".into()),
+            asset_size: 8_000_000,
+        }
+    }
+
+    fn chip_at(phase: crate::update::Phase) -> (crate::update::Updater, Option<UpdateChip>) {
+        let mut updater = crate::update::Updater::new();
+        updater.release = Some(release());
+        updater.phase = phase;
+        let chip = update_chip(&updater, &crate::theme::DARK);
+        (updater, chip)
+    }
+
+    #[test]
+    fn the_chip_offers_the_whole_update_in_one_click() {
+        let (_u, chip) = chip_at(crate::update::Phase::Available);
+        let chip = chip.expect("a chip once a release is known");
+        assert!(chip.clickable, "it must be clickable");
+        assert_eq!(chip.label, "Update 0.1.17");
+        assert!(chip.fraction.is_none(), "no bar until it is working");
+        assert!(
+            chip.tip.contains("restart"),
+            "the tooltip says what happens: {}",
+            chip.tip
+        );
+    }
+
+    #[test]
+    fn the_chip_turns_into_a_bar_while_it_works() {
+        let (mut updater, _) = chip_at(crate::update::Phase::Downloading);
+        updater.progress = 0.37;
+        let chip = update_chip(&updater, &crate::theme::DARK).expect("a chip");
+        assert_eq!(chip.label, "Updating 37%");
+        assert_eq!(chip.fraction, Some(0.37));
+        assert!(!chip.clickable, "clicking again while it runs does nothing");
+
+        updater.phase = crate::update::Phase::Installing;
+        let chip = update_chip(&updater, &crate::theme::DARK).expect("a chip");
+        assert_eq!(chip.label, "Installing…");
+        assert_eq!(chip.fraction, Some(1.0));
+        assert!(!chip.clickable);
+    }
+
+    #[test]
+    fn a_staged_build_offers_the_restart_and_a_failure_offers_a_retry() {
+        let (mut updater, _) = chip_at(crate::update::Phase::Ready);
+        let chip = update_chip(&updater, &crate::theme::DARK).expect("a chip");
+        assert_eq!(chip.label, "Restart to update 0.1.17");
+        assert!(chip.clickable);
+
+        updater.phase = crate::update::Phase::Failed;
+        updater.note = "Download failed: timeout".into();
+        let chip = update_chip(&updater, &crate::theme::DARK).expect("a chip");
+        assert_eq!(chip.label, "Update failed · retry");
+        assert!(chip.clickable);
+        assert!(chip.tip.contains("timeout"), "the reason is in the tooltip");
+    }
+
+    #[test]
+    fn nothing_is_shown_when_there_is_nothing_to_do() {
+        let mut updater = crate::update::Updater::new();
+        for phase in [
+            crate::update::Phase::Idle,
+            crate::update::Phase::Checking,
+            crate::update::Phase::UpToDate,
+        ] {
+            updater.phase = phase.clone();
+            assert!(
+                update_chip(&updater, &crate::theme::DARK).is_none(),
+                "{phase:?} must not claim attention"
+            );
+        }
+        // A failure with no release to retry is silent too.
+        updater.phase = crate::update::Phase::Failed;
+        updater.release = None;
+        assert!(update_chip(&updater, &crate::theme::DARK).is_none());
     }
 
     #[test]

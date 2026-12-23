@@ -163,7 +163,11 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, _weight:
         FontId::new(rect.height().min(rect.width()), family()),
         color,
     );
-    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+    // Centre the glyph's ink, not its line box: an icon glyph has no
+    // descender, so centring the box left every icon in the app a couple of
+    // pixels high next to the text it sits beside.
+    let pos = crate::design::ink_centered_pos(&galley, rect.center());
+    painter.galley(pos, galley, color);
 }
 
 /// Allocate a fixed-size icon widget (for inline rows).

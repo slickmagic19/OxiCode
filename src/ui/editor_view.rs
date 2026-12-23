@@ -389,10 +389,14 @@ pub struct ViewState {
     /// Bracket nesting depth at the start of each line, cached per revision.
     depth_rev: u64,
     line_depth: Vec<u16>,
-    /// Column, in cells, the caret is heading for while it moves vertically:
-    /// kept while Up/Down walk through short or wrapped rows, dropped by any
-    /// horizontal move or edit.
+    /// Where the caret is heading while it moves vertically: a column in cells
+    /// without wrap, an offset in points with it. Kept while Up/Down walk
+    /// through short or wrapped rows, dropped by any horizontal move or edit.
     caret_goal: Option<f32>,
+    /// Which stacked row a caret sits on when it lands exactly on a soft wrap
+    /// break: the caret is drawn at the start of the lower row rather than the
+    /// end of the upper one, so the next Up/Down keeps moving.
+    wrap_affinity: bool,
     /// Set when this file becomes the active tab, so the editor takes the
     /// keyboard the way VS Code does and the arrows work without a click.
     pub want_focus: bool,
@@ -428,6 +432,7 @@ impl Default for ViewState {
             depth_rev: u64::MAX,
             line_depth: Vec::new(),
             caret_goal: None,
+            wrap_affinity: false,
             want_focus: false,
             keyboard: false,
         }
@@ -435,6 +440,13 @@ impl Default for ViewState {
 }
 
 impl ViewState {
+    /// Forget the column a vertical move was aiming at, and the row side the
+    /// caret was drawn on at a wrap break.
+    fn drop_goal(&mut self) {
+        self.caret_goal = None;
+        self.wrap_affinity = false;
+    }
+
     /// Refresh the cached bracket depths when the buffer changed.
     fn ensure_depths(&mut self, buffer: &Buffer) {
         if self.depth_rev == buffer.rev && self.line_depth.len() == buffer.line_count() {
@@ -750,6 +762,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             Some(w) => {
                 w.rev != file.buffer.rev
                     || w.folds != file.view.folds.stamp
+                    || w.tops.len() != file.buffer.line_count()
                     || (w.width - wrap_w).abs() > 0.5
                     || w.size != style.font_size
             }
@@ -975,7 +988,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                     );
                     let shift = ui.input(|i| i.modifiers.shift);
                     buffer.set_cursor(pos, shift);
-                    view.caret_goal = None;
+                    view.drop_goal();
                     let dbl = view
                         .last_click
                         .map(|(t, prev)| now - t < 0.35 && prev == pos)
@@ -1167,8 +1180,12 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 KeyMetrics {
                     view_h,
                     row_h,
-                    wrap_w: wrap.is_some().then_some(wrap_w),
-                    char_w,
+                    wrap: wrap.is_some().then(|| WrapRows {
+                        ctx: ui.ctx().clone(),
+                        font: font.clone(),
+                        row_h,
+                        width: wrap_w,
+                    }),
                 },
             );
         }
@@ -1207,13 +1224,33 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             }
         }
         if (focused || view.reveal) && caret_moved && !on_scrollbar && !user_scrolled {
-            let cursor_y = match &wrap {
-                Some(w) => w.tops[buffer.cursor.line.min(w.tops.len().saturating_sub(1))],
-                None => view.folds.row_of(buffer.cursor.line) as f32 * line_h,
-            };
-            let cursor_span = match &wrap {
-                Some(w) => w.heights[buffer.cursor.line.min(w.heights.len().saturating_sub(1))],
-                None => line_h,
+            let caret_line = buffer.cursor.line;
+            // With wrap on, reveal the row the caret is drawn on, not the whole
+            // logical line: a long paragraph taller than the pane would
+            // otherwise leave the caret scrolled out of sight.
+            let (cursor_y, cursor_span) = match &wrap {
+                Some(w) => {
+                    let top = w.tops[caret_line.min(w.tops.len().saturating_sub(1))];
+                    let galley = line_galley(
+                        ui.ctx(),
+                        buffer,
+                        spans,
+                        caret_line,
+                        theme,
+                        &font,
+                        row_h,
+                        wrap_w,
+                    );
+                    let chars = buffer.line_chars(caret_line);
+                    let map = char_map(&chars, 4);
+                    let idx = map[buffer.cursor.col.min(chars.len())];
+                    let row = galley.pos_from_cursor(egui::text::CCursor {
+                        index: idx.into(),
+                        prefer_next_row: view.wrap_affinity,
+                    });
+                    (top + row.min.y, row.height().max(line_h))
+                }
+                None => (view.folds.row_of(caret_line) as f32 * line_h, line_h),
             };
             if view.center {
                 // Jumps from search, go-to-line and the palette land the target
@@ -1857,7 +1894,12 @@ fn paint_wrapped(
     let selection = buffer.selection();
     let caret = buffer.cursor;
     let brackets = bracket_pair(buffer, caret.line, caret.col);
-    let top_of = |line: usize| text_rect.top() + wrap.tops[line] - view.scroll_y;
+    let top_of = |line: usize| {
+        // A cached layout can trail a buffer for one frame (a revert, a tab
+        // swap); clamp rather than index past the rows it knows about.
+        let index = line.min(wrap.tops.len().saturating_sub(1));
+        text_rect.top() + wrap.tops[index] - view.scroll_y
+    };
 
     // Fold chevrons and collapsed badges, on the wrapped layout's own tops.
     for (line, line_height) in wrap.heights.iter().enumerate().take(last).skip(first) {
@@ -1922,7 +1964,7 @@ fn paint_wrapped(
 
     if focused {
         let top = top_of(caret.line);
-        let h = wrap.heights[caret.line];
+        let h = wrap.heights[caret.line.min(wrap.heights.len().saturating_sub(1))];
         painter.rect_filled(
             Rect::from_min_max(pos2(text_rect.left(), top), pos2(rect.right(), top + h)),
             0.0,
@@ -2016,7 +2058,10 @@ fn paint_wrapped(
             if blink {
                 let map = char_map(&chars, 4);
                 let idx = map[caret.col.min(chars.len())];
-                let r = galley.pos_from_cursor(egui::text::CCursor::new(idx));
+                let r = galley.pos_from_cursor(egui::text::CCursor {
+                    index: idx.into(),
+                    prefer_next_row: view.wrap_affinity,
+                });
                 text_painter.rect_filled(
                     Rect::from_min_size(
                         pos2(text_rect.left() + r.min.x, top + r.min.y + 1.0),
@@ -2098,7 +2143,10 @@ fn paint_wrapped(
         if focused && caret_visible(now, view.last_input) {
             let map = char_map(&chars, 4);
             let idx = map[end.col.min(chars.len())];
-            let r = galley.pos_from_cursor(egui::text::CCursor::new(idx));
+            let r = galley.pos_from_cursor(egui::text::CCursor {
+                index: idx.into(),
+                prefer_next_row: view.wrap_affinity,
+            });
             text_painter.rect_filled(
                 Rect::from_min_size(
                     pos2(text_rect.left() + r.min.x, top_of(end.line) + r.min.y + 1.0),
@@ -2314,72 +2362,180 @@ pub(crate) fn select_next_occurrence(buffer: &mut Buffer) {
 }
 
 /// One row of vertical movement: with word wrap on, an arrow walks the rows
-/// the line is drawn as, the way the mouse hit test picks a column. Without
+/// the line is painted as, the way the mouse hit test picks a column. Without
 /// wrap it is the neighbouring line at the same column.
 fn vertical_move(
     buffer: &mut Buffer,
     view: &mut ViewState,
-    wrap_w: Option<f32>,
-    char_w: f32,
+    wrap: Option<&WrapRows>,
+    down: bool,
+    extend: bool,
+) {
+    if let Some(rows) = wrap {
+        wrapped_move(buffer, view, rows, down, extend);
+        return;
+    }
+    let line = buffer.cursor.line;
+    let chars = buffer.line_chars(line);
+    let map = char_map(&chars, 4);
+    let caret = map
+        .get(buffer.cursor.col.min(chars.len()))
+        .copied()
+        .unwrap_or(0) as f32;
+    let goal = *view.caret_goal.get_or_insert(caret);
+    // The next line that is actually on screen, at the same column.
+    let Some(line) = visible_line(buffer, view, line, down) else {
+        // No line that way: keep the caret where it is but remember the column.
+        return;
+    };
+    let chars = buffer.line_chars(line);
+    let map = char_map(&chars, 4);
+    let exp_len = map.last().copied().unwrap_or(0) as f32;
+    let col = col_of_exp(&map, goal.max(0.0).min(exp_len));
+    buffer.set_cursor(Pos::new(line, col), extend);
+}
+
+/// Word-wrapped vertical movement. The caret's row and its offset inside that
+/// row come from the line's own galley, so a line that breaks at a word lands
+/// the arrow on the row below it instead of a fixed character count further
+/// on. Leaving a line lands on its last row going up and its first row going
+/// down, as VS Code does, and the offset is remembered in points so passing
+/// through short lines does not pull the caret left.
+fn wrapped_move(
+    buffer: &mut Buffer,
+    view: &mut ViewState,
+    rows: &WrapRows,
     down: bool,
     extend: bool,
 ) {
     let line = buffer.cursor.line;
     let chars = buffer.line_chars(line);
     let map = char_map(&chars, 4);
-    let exp_len = map.last().copied().unwrap_or(0) as f32;
-    let cells = wrap_w
-        .map(|w| (w / char_w.max(1.0)).floor().max(1.0))
-        .unwrap_or(f32::INFINITY);
+    let galley = rows.galley(&chars);
     let caret = map
         .get(buffer.cursor.col.min(chars.len()))
         .copied()
-        .unwrap_or(0) as f32;
-    let goal = *view.caret_goal.get_or_insert(caret);
-    let x = goal.min(cells - 1.0).max(0.0);
-    let row = (caret / cells).floor();
+        .unwrap_or(0);
+    let (row, x) = caret_row(&galley, caret, view.wrap_affinity);
+    let goal = *view.caret_goal.get_or_insert(x);
 
-    // Same line, one row over: only possible while there is a row of text
-    // left below or above the caret inside this line. A line that fills its
-    // last row exactly has no phantom row to step into.
-    let rows = if exp_len <= 0.0 {
-        1.0
-    } else {
-        ((exp_len - 1.0) / cells).floor() + 1.0
+    let step = if down { 1 } else { -1 };
+    let target = row as isize + step;
+    if target >= 0 && (target as usize) < galley.rows.len().max(1) {
+        let target = target as usize;
+        let exp = col_in_row(&galley, target, goal);
+        // Landing on the very start of a row puts the caret on the lower side
+        // of the wrap break, so the next Down steps off that row again.
+        view.wrap_affinity = exp == row_start(&galley, target);
+        buffer.set_cursor(Pos::new(line, col_of_exp(&map, exp as f32)), extend);
+        return;
+    }
+
+    let Some(line) = visible_line(buffer, view, line, down) else {
+        return;
     };
-    let row_target = if down { row + 1.0 } else { row - 1.0 };
-    if row_target >= 0.0 && row_target < rows {
-        let target = row_target * cells + x;
-        let col = col_of_exp(&map, target.min(exp_len));
-        buffer.set_cursor(Pos::new(line, col), extend);
-        return;
-    }
-
-    // Otherwise step to the next line that is actually on screen, and land on
-    // the row nearest the caret's column there.
-    let mut next = line as isize + if down { 1 } else { -1 };
-    while next >= 0 && (next as usize) < buffer.line_count() {
-        if !view.folds.hidden(next as usize) {
-            break;
-        }
-        next += if down { 1 } else { -1 };
-    }
-    if next < 0 || next as usize >= buffer.line_count() {
-        // No line that way: keep the caret where it is but remember the column.
-        return;
-    }
-    let line = next as usize;
     let chars = buffer.line_chars(line);
     let map = char_map(&chars, 4);
-    let exp_len = map.last().copied().unwrap_or(0) as f32;
-    let rows = if exp_len <= 0.0 {
-        1.0
+    let galley = rows.galley(&chars);
+    let row = if down {
+        0
     } else {
-        ((exp_len - 1.0) / cells).floor() + 1.0
+        galley.rows.len().saturating_sub(1)
     };
-    let target = if down { x } else { (rows - 1.0) * cells + x };
-    let col = col_of_exp(&map, target.min(exp_len));
-    buffer.set_cursor(Pos::new(line, col), extend);
+    let exp = col_in_row(&galley, row, goal);
+    view.wrap_affinity = exp == row_start(&galley, row);
+    buffer.set_cursor(Pos::new(line, col_of_exp(&map, exp as f32)), extend);
+}
+
+/// The next line on screen in that direction, skipping folded ones.
+fn visible_line(buffer: &Buffer, view: &ViewState, line: usize, down: bool) -> Option<usize> {
+    let step = if down { 1 } else { -1 };
+    let mut next = line as isize + step;
+    while next >= 0 && (next as usize) < buffer.line_count() {
+        if !view.folds.hidden(next as usize) {
+            return Some(next as usize);
+        }
+        next += step;
+    }
+    None
+}
+
+/// The visual row a caret column sits on, and the x it holds inside that row.
+/// `prefer_next_row` decides which row a caret exactly on a wrap break belongs
+/// to, matching the way it is painted.
+fn caret_row(galley: &egui::Galley, col: usize, prefer_next_row: bool) -> (usize, f32) {
+    let cursor = egui::text::CCursor {
+        index: col.into(),
+        prefer_next_row,
+    };
+    let rect = galley.pos_from_cursor(cursor);
+    let row = galley
+        .rows
+        .iter()
+        .position(|row| rect.center().y <= row.max_y())
+        .unwrap_or(galley.rows.len().saturating_sub(1));
+    let offset = galley.rows.get(row).map(|r| r.pos.x).unwrap_or(0.0);
+    (row, (rect.min.x - offset).max(0.0))
+}
+
+/// The first column of one visual row.
+fn row_start(galley: &egui::Galley, row: usize) -> usize {
+    galley
+        .rows
+        .iter()
+        .take(row)
+        .map(|r| usize::from(r.char_count_including_newline()))
+        .sum()
+}
+
+/// The column `x` points at inside one visual row.
+fn col_in_row(galley: &egui::Galley, row: usize, x: f32) -> usize {
+    let Some(placed) = galley.rows.get(row) else {
+        return 0;
+    };
+    let y = (placed.min_y() + placed.max_y()) * 0.5;
+    let cursor = galley.cursor_from_pos(vec2(x + placed.pos.x, y));
+    cursor.index.into()
+}
+
+/// Home and End inside a wrapped line walk the visual rows first: the edge of
+/// the row the caret is on, then the edge of the line. `None` means the caller
+/// should use the plain line-start/line-end move.
+fn row_edge(buffer: &Buffer, rows: &WrapRows, home: bool, prefer_next_row: bool) -> Option<usize> {
+    let line = buffer.cursor.line;
+    let chars = buffer.line_chars(line);
+    let map = char_map(&chars, 4);
+    let galley = rows.galley(&chars);
+    if galley.rows.len() < 2 {
+        return None;
+    }
+    let caret = map
+        .get(buffer.cursor.col.min(chars.len()))
+        .copied()
+        .unwrap_or(0);
+    let (row, _) = caret_row(&galley, caret, prefer_next_row);
+    let last = galley.rows.len() - 1;
+    let col = if home {
+        if row == 0 {
+            return None;
+        }
+        let exp = col_in_row(&galley, row, 0.0);
+        if caret <= exp {
+            // Already at this row's start: go on to the line's own start.
+            chars
+                .iter()
+                .take_while(|c| **c == ' ' || **c == '\t')
+                .count()
+        } else {
+            col_of_exp(&map, exp as f32)
+        }
+    } else {
+        if row == last {
+            return None;
+        }
+        col_of_exp(&map, col_in_row(&galley, row, f32::INFINITY) as f32)
+    };
+    Some(col)
 }
 
 /// The character column whose cell is at most `target`, in expanded cells.
@@ -2425,14 +2581,44 @@ fn caret_hold(now: f64, last_input: f64) -> f64 {
     }
 }
 
+/// The word-wrapped rows a line is painted as, laid out in the editor font so
+/// the keys land where the eye sees them. Painting, hit-testing and the arrows
+/// all go through this, which is what keeps them agreeing at a word break.
+#[derive(Clone)]
+struct WrapRows {
+    ctx: egui::Context,
+    font: FontId,
+    row_h: f32,
+    width: f32,
+}
+
+impl WrapRows {
+    fn galley(&self, chars: &[char]) -> std::sync::Arc<egui::Galley> {
+        let text = expand_tabs(chars, 4);
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = self.width;
+        job.first_row_min_height = self.row_h;
+        job.append(
+            &text,
+            0.0,
+            egui::TextFormat {
+                font_id: self.font.clone(),
+                color: Color32::WHITE,
+                line_height: Some(self.row_h),
+                ..Default::default()
+            },
+        );
+        self.ctx.fonts_mut(|f| f.layout_job(job))
+    }
+}
+
 /// How the editor is drawn this frame: key handling needs the row height for
-/// paging and the wrap width to know where the visual rows break.
-#[derive(Clone, Copy)]
+/// paging and the wrapped rows to know where the visual lines break.
+#[derive(Clone)]
 struct KeyMetrics {
     view_h: f32,
     row_h: f32,
-    wrap_w: Option<f32>,
-    char_w: f32,
+    wrap: Option<WrapRows>,
 }
 
 fn handle_keys(
@@ -2445,8 +2631,7 @@ fn handle_keys(
     let KeyMetrics {
         view_h,
         row_h,
-        wrap_w,
-        char_w,
+        wrap,
     } = metrics;
     let events = ui.input(|i| i.events.clone());
     let page = ((view_h / row_h) as usize).saturating_sub(1).max(1);
@@ -2455,7 +2640,7 @@ fn handle_keys(
         match ev {
             Event::Text(text) => {
                 if !text.is_empty() {
-                    view.caret_goal = None;
+                    view.drop_goal();
                     if buffer.multi() {
                         buffer.insert_all(&text);
                     } else {
@@ -2471,7 +2656,7 @@ fn handle_keys(
                 }
             }
             Event::Paste(text) => {
-                view.caret_goal = None;
+                view.drop_goal();
                 if buffer.multi() {
                     buffer.insert_all(&text);
                 } else {
@@ -2491,7 +2676,7 @@ fn handle_keys(
                 // Only a plain Up/Down keeps aiming at a column; every other
                 // key either moves horizontally or changes the text.
                 if !matches!(key, Key::ArrowUp | Key::ArrowDown) || cmd || alt {
-                    view.caret_goal = None;
+                    view.drop_goal();
                 }
                 // Any plain movement drops back to a single caret, as VS Code
                 // does; Ctrl+Alt+arrows are how you stack more of them.
@@ -2597,7 +2782,7 @@ fn handle_keys(
                         touched = true;
                     }
                     Key::ArrowUp => {
-                        vertical_move(buffer, view, wrap_w, char_w, false, shift);
+                        vertical_move(buffer, view, wrap.as_ref(), false, shift);
                         touched = true;
                     }
                     Key::ArrowDown if alt && shift => {
@@ -2609,23 +2794,58 @@ fn handle_keys(
                         touched = true;
                     }
                     Key::ArrowDown => {
-                        vertical_move(buffer, view, wrap_w, char_w, true, shift);
+                        vertical_move(buffer, view, wrap.as_ref(), true, shift);
                         touched = true;
                     }
                     Key::Home => {
-                        buffer.move_cursor(if cmd { Move::DocStart } else { Move::Home }, shift);
+                        if cmd {
+                            buffer.move_cursor(Move::DocStart, shift);
+                        } else if let Some(col) = wrap
+                            .as_ref()
+                            .and_then(|rows| row_edge(buffer, rows, true, view.wrap_affinity))
+                        {
+                            view.wrap_affinity = true;
+                            buffer.set_cursor(Pos::new(buffer.cursor.line, col), shift);
+                        } else {
+                            view.wrap_affinity = false;
+                            buffer.move_cursor(Move::Home, shift);
+                        }
                         touched = true;
                     }
                     Key::End => {
-                        buffer.move_cursor(if cmd { Move::DocEnd } else { Move::End }, shift);
+                        if cmd {
+                            buffer.move_cursor(Move::DocEnd, shift);
+                        } else if let Some(col) = wrap
+                            .as_ref()
+                            .and_then(|rows| row_edge(buffer, rows, false, view.wrap_affinity))
+                        {
+                            view.wrap_affinity = false;
+                            buffer.set_cursor(Pos::new(buffer.cursor.line, col), shift);
+                        } else {
+                            view.wrap_affinity = false;
+                            buffer.move_cursor(Move::End, shift);
+                        }
                         touched = true;
                     }
-                    Key::PageUp => {
-                        buffer.move_cursor(Move::PageUp(page), shift);
-                        touched = true;
-                    }
-                    Key::PageDown => {
-                        buffer.move_cursor(Move::PageDown(page), shift);
+                    Key::PageUp | Key::PageDown => {
+                        // Wrapped text pages by painted rows, so a long
+                        // paragraph scrolls one screen the way plain text does.
+                        let down = key == Key::PageDown;
+                        match &wrap {
+                            Some(rows) => {
+                                for _ in 0..page {
+                                    wrapped_move(buffer, view, rows, down, shift);
+                                }
+                            }
+                            None => buffer.move_cursor(
+                                if down {
+                                    Move::PageDown(page)
+                                } else {
+                                    Move::PageUp(page)
+                                },
+                                shift,
+                            ),
+                        }
                         touched = true;
                     }
                     Key::F3 => {
@@ -3092,9 +3312,78 @@ mod tests {
         Buffer::from_text(Some(std::path::PathBuf::from("nav.txt")), text)
     }
 
+    /// Wrapped-row geometry with room for exactly `cells` characters per row.
+    fn wrap_rows(cells: f32) -> WrapRows {
+        let ctx = context();
+        let font = crate::theme::mono_font(12.5);
+        let advance = ctx
+            .fonts_mut(|f| f.layout_no_wrap("x".to_owned(), font.clone(), Color32::WHITE))
+            .size()
+            .x;
+        WrapRows {
+            ctx,
+            font,
+            row_h: 18.0,
+            width: advance * cells + 0.5,
+        }
+    }
+
+    /// The visual row the caret is painted on, from the line's own galley.
+    fn painted_row(buffer: &Buffer, view: &ViewState, rows: &WrapRows) -> usize {
+        let chars = buffer.line_chars(buffer.cursor.line);
+        let map = char_map(&chars, 4);
+        let galley = rows.galley(&chars);
+        caret_row(
+            &galley,
+            map[buffer.cursor.col.min(chars.len())],
+            view.wrap_affinity,
+        )
+        .0
+    }
+
+    #[test]
+    fn arrows_do_not_stall_on_a_wrap_break() {
+        // A caret that lands exactly on a wrap break belongs to the row below
+        // it; otherwise the next Down lands on the same column again and the
+        // arrow looks dead.
+        let rows = wrap_rows(10.0);
+        let mut buffer = nav_buffer(
+            "abcdefghijklmnopqrstuvwxyz
+tail",
+        );
+        let mut view = ViewState::default();
+        buffer.set_cursor(Pos::new(0, 0), false);
+        view.drop_goal();
+
+        let mut seen = vec![buffer.cursor];
+        for _ in 0..3 {
+            vertical_move(&mut buffer, &mut view, Some(&rows), true, false);
+            assert!(
+                !seen.contains(&buffer.cursor),
+                "the arrow went back to where it was: {:?}",
+                buffer.cursor
+            );
+            seen.push(buffer.cursor);
+        }
+        assert_eq!(seen[1], Pos::new(0, 10), "start of the second row");
+        assert_eq!(seen[2], Pos::new(0, 20), "start of the third row");
+        assert_eq!(seen[3], Pos::new(1, 0), "the next line");
+
+        let mut rows_seen = Vec::new();
+        buffer.set_cursor(Pos::new(0, 0), false);
+        view.drop_goal();
+        for _ in 0..3 {
+            rows_seen.push(painted_row(&buffer, &view, &rows));
+            vertical_move(&mut buffer, &mut view, Some(&rows), true, false);
+        }
+        assert_eq!(rows_seen, vec![0, 1, 2], "one painted row at a time");
+    }
+
     #[test]
     fn arrows_walk_wrapped_rows_not_logical_lines() {
-        // 10 cells per row, so "abcdefghij" is one row and "klmnopqrst" the next.
+        // Room for ten characters per row, so the first line paints as
+        // "abcdefghij" over "klmnopqrst".
+        let rows = wrap_rows(10.0);
         let mut buffer = nav_buffer(
             "abcdefghijklmnopqrst
 uvwxyzabcdef
@@ -3104,18 +3393,184 @@ last",
 
         buffer.set_cursor(Pos::new(0, 8), false);
         view.caret_goal = None;
-        vertical_move(&mut buffer, &mut view, Some(10.0), 1.0, true, false);
-        // Down keeps the column but moves to the next row of the same line.
+        vertical_move(&mut buffer, &mut view, Some(&rows), true, false);
         assert_eq!(buffer.cursor, Pos::new(0, 18), "row two of the same line");
 
-        vertical_move(&mut buffer, &mut view, Some(10.0), 1.0, true, false);
-        assert_eq!(buffer.cursor, Pos::new(1, 8), "next line, same column");
+        vertical_move(&mut buffer, &mut view, Some(&rows), true, false);
+        assert_eq!(buffer.cursor, Pos::new(1, 8), "next line, same offset");
 
-        vertical_move(&mut buffer, &mut view, Some(10.0), 1.0, false, false);
+        vertical_move(&mut buffer, &mut view, Some(&rows), false, false);
+        assert_eq!(buffer.cursor, Pos::new(0, 18), "up onto the row above");
+    }
+
+    #[test]
+    fn arrows_follow_a_row_that_breaks_at_a_word() {
+        // Word wrap, not a character grid: the first row ends at the space
+        // after "two", so the caret below it is nowhere near column eleven.
+        let rows = wrap_rows(11.0);
+        let mut buffer = nav_buffer(
+            "one two three four
+tail",
+        );
+        let mut view = ViewState::default();
+        let chars = buffer.line_chars(0);
+        let galley = rows.galley(&chars);
+        assert!(galley.rows.len() > 1, "the line wraps");
+        let first_row_cols: usize = galley.rows[0].char_count_excluding_newline().into();
+        assert!(
+            first_row_cols < 11,
+            "it breaks at the space, not at the edge"
+        );
+
+        buffer.set_cursor(Pos::new(0, 1), false);
+        view.caret_goal = None;
+        vertical_move(&mut buffer, &mut view, Some(&rows), true, false);
+        assert_eq!(buffer.cursor.line, 0, "still the same logical line");
         assert_eq!(
-            buffer.cursor,
-            Pos::new(0, 18),
-            "back up onto the wrapped row"
+            painted_row(&buffer, &view, &rows),
+            1,
+            "one painted row down"
+        );
+        assert!(
+            buffer.cursor.col.abs_diff(first_row_cols) <= 1,
+            "caret sits at the top of the next row, not a fixed grid column: {}",
+            buffer.cursor.col
+        );
+    }
+
+    #[test]
+    fn arrows_land_on_the_first_and_last_row_of_a_neighbour() {
+        let rows = wrap_rows(10.0);
+        let mut buffer = nav_buffer(
+            "abcdefghijklmnopqrst
+second
+abcdefghijklmnopqrst",
+        );
+        let mut view = ViewState::default();
+        // Down off the last row of a line lands on the next line's first row;
+        // up off its first row lands on the previous line's last row.
+        buffer.set_cursor(Pos::new(0, 18), false);
+        view.caret_goal = None;
+        vertical_move(&mut buffer, &mut view, Some(&rows), true, false);
+        assert_eq!(buffer.cursor, Pos::new(1, 6), "next line clamps to its end");
+        vertical_move(&mut buffer, &mut view, Some(&rows), true, false);
+        assert_eq!(buffer.cursor, Pos::new(2, 8), "first row of the next line");
+        vertical_move(&mut buffer, &mut view, Some(&rows), false, false);
+        assert_eq!(buffer.cursor, Pos::new(1, 6), "back onto its only row");
+    }
+
+    #[test]
+    fn home_and_end_walk_wrapped_rows() {
+        let rows = wrap_rows(10.0);
+        let mut buffer = nav_buffer(
+            "abcdefghijklmnopqrst
+    short",
+        );
+        let mut view = ViewState::default();
+        let _ = &mut view;
+        // Where each painted row of the first line begins.
+        let starts: Vec<usize> = {
+            let mut starts = vec![0usize];
+            let mut cum = 0usize;
+            for row in &rows.galley(&buffer.line_chars(0)).rows {
+                let n: usize = row.char_count_including_newline().into();
+                if n > 0 {
+                    cum += n;
+                    starts.push(cum);
+                }
+            }
+            starts
+        };
+        assert_eq!(starts.len(), 3, "two painted rows plus the line end");
+
+        buffer.set_cursor(Pos::new(0, 3), false);
+        assert_eq!(
+            row_edge(&buffer, &rows, false, false),
+            Some(starts[1]),
+            "End stops at the end of the row the caret is on"
+        );
+        assert_eq!(
+            row_edge(&buffer, &rows, true, false),
+            None,
+            "Home on the first row falls back to the line start"
+        );
+
+        buffer.set_cursor(Pos::new(0, starts[1] + 3), false);
+        assert_eq!(
+            row_edge(&buffer, &rows, true, false),
+            Some(starts[1]),
+            "Home stops at the start of the wrapped row"
+        );
+        assert_eq!(
+            row_edge(&buffer, &rows, false, false),
+            None,
+            "End on the last row falls back to the line end"
+        );
+
+        // A caret at the row break belongs to the row above it, so Home there
+        // walks on to the line's own start.
+        buffer.set_cursor(Pos::new(0, starts[1]), false);
+        assert_eq!(row_edge(&buffer, &rows, true, false), None);
+
+        buffer.set_cursor(Pos::new(1, 8), false);
+        assert_eq!(
+            row_edge(&buffer, &rows, true, false),
+            None,
+            "a line that fits gets plain Home"
+        );
+        assert_eq!(
+            row_edge(&buffer, &rows, false, false),
+            None,
+            "and plain End"
+        );
+    }
+
+    #[test]
+    fn paging_walks_wrapped_rows() {
+        let rows = wrap_rows(10.0);
+        // One logical line, long enough to paint as many rows.
+        let text: String = (0..250).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+        let mut buffer = nav_buffer(&text);
+        let mut view = ViewState::default();
+        buffer.set_cursor(Pos::new(0, 5), false);
+
+        // A 400px pane of 18px rows pages 21 painted rows.
+        run_keys_with(
+            &mut buffer,
+            &mut view,
+            vec![key_event(egui::Key::PageDown, false)],
+            Some(rows.clone()),
+        );
+        assert_eq!(
+            buffer.cursor.line, 0,
+            "paging stays inside the wrapped line"
+        );
+        assert_eq!(
+            painted_row(&buffer, &view, &rows),
+            21,
+            "one screen of rows down"
+        );
+        assert!(
+            (210..=216).contains(&buffer.cursor.col),
+            "kept the offset, moved by rows: {}",
+            buffer.cursor.col
+        );
+
+        run_keys_with(
+            &mut buffer,
+            &mut view,
+            vec![key_event(egui::Key::PageUp, false)],
+            Some(rows.clone()),
+        );
+        assert_eq!(
+            painted_row(&buffer, &view, &rows),
+            0,
+            "back to the first row"
+        );
+        assert!(
+            (5..=11).contains(&buffer.cursor.col),
+            "offset remembered on the way back: {}",
+            buffer.cursor.col
         );
     }
 
@@ -3129,10 +3584,14 @@ target column",
         let mut view = ViewState::default();
         buffer.set_cursor(Pos::new(0, 12), false);
         view.caret_goal = None;
-        vertical_move(&mut buffer, &mut view, None, 8.0, true, false);
+        vertical_move(&mut buffer, &mut view, None, true, false);
         assert_eq!(buffer.cursor, Pos::new(1, 1), "clamped to the short line");
-        vertical_move(&mut buffer, &mut view, None, 8.0, true, false);
+        vertical_move(&mut buffer, &mut view, None, true, false);
         assert_eq!(buffer.cursor, Pos::new(2, 12), "column is remembered");
+        vertical_move(&mut buffer, &mut view, None, false, false);
+        assert_eq!(buffer.cursor, Pos::new(1, 1), "up clamps the same way");
+        vertical_move(&mut buffer, &mut view, None, false, false);
+        assert_eq!(buffer.cursor, Pos::new(0, 12), "up keeps the column too");
     }
 
     #[test]
@@ -3141,9 +3600,9 @@ target column",
         let mut view = ViewState::default();
         buffer.set_cursor(Pos::new(0, 3), false);
         view.caret_goal = None;
-        vertical_move(&mut buffer, &mut view, None, 8.0, true, false);
+        vertical_move(&mut buffer, &mut view, None, true, false);
         assert_eq!(buffer.cursor, Pos::new(0, 3));
-        vertical_move(&mut buffer, &mut view, None, 8.0, false, false);
+        vertical_move(&mut buffer, &mut view, None, false, false);
         assert_eq!(buffer.cursor, Pos::new(0, 3));
     }
 
@@ -3175,6 +3634,15 @@ target column",
 
     /// Feed key events straight into the editor's key handler.
     fn run_keys(buffer: &mut Buffer, view: &mut ViewState, events: Vec<egui::Event>) {
+        run_keys_with(buffer, view, events, None);
+    }
+
+    fn run_keys_with(
+        buffer: &mut Buffer,
+        view: &mut ViewState,
+        events: Vec<egui::Event>,
+        wrap: Option<WrapRows>,
+    ) {
         let ctx = context();
         let mut out = EditorOutput {
             save: false,
@@ -3190,8 +3658,7 @@ target column",
                 KeyMetrics {
                     view_h: 400.0,
                     row_h: 18.0,
-                    wrap_w: None,
-                    char_w: 8.0,
+                    wrap: wrap.clone(),
                 },
             );
         });

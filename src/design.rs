@@ -29,6 +29,36 @@ pub fn ellipsize(text: &str, max_px: f32, char_px: f32) -> String {
     out
 }
 
+/// The ink a laid-out run of text actually paints, relative to its top left.
+/// A galley box carries the font's full ascent and descent, so centring boxes
+/// leaves digits (which have no descenders) and icon glyphs sitting a couple
+/// of pixels high; this rect is what the eye reads as the mark.
+pub fn ink_bounds(galley: &egui::Galley) -> Option<egui::Rect> {
+    let mut bounds: Option<egui::Rect> = None;
+    for row in &galley.rows {
+        for glyph in &row.glyphs {
+            if glyph.chr.is_whitespace() || glyph.uv_rect.size.x <= 0.0 {
+                continue;
+            }
+            let ink =
+                egui::Rect::from_min_size(glyph.pos + glyph.uv_rect.offset, glyph.uv_rect.size);
+            bounds = Some(match bounds {
+                Some(b) => b.union(ink),
+                None => ink,
+            });
+        }
+    }
+    bounds
+}
+
+/// Where to place `galley` so the ink it paints is centred on `center`.
+pub fn ink_centered_pos(galley: &egui::Galley, center: egui::Pos2) -> egui::Pos2 {
+    match ink_bounds(galley) {
+        Some(ink) => center - ink.center().to_vec2(),
+        None => center - galley.size() * 0.5,
+    }
+}
+
 /// Bounds for the agent panel: wide enough for tool output, narrow enough to
 /// leave the editor usable next to the sidebar at the minimum window width.
 pub fn clamp_agent_width(width: f32) -> f32 {

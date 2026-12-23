@@ -354,7 +354,13 @@ impl OxiApp {
         let agent_cmd = agent::spawn(ev_tx, notifier.sender());
         let mut app = Self {
             settings_page: settings_view::Page::TextEditor,
-            updater: crate::update::Updater::new(),
+            updater: {
+                let mut updater = crate::update::Updater::new();
+                // A build left staged by the last session is ready to swap in:
+                // offer the restart instead of fetching it all again.
+                updater.adopt_staged();
+                updater
+            },
             update_checked: false,
             saved_toast_at: None,
             chord_at: None,
@@ -3157,7 +3163,10 @@ _Exported from OxiCode_
     fn titlebar(&mut self, ui: &mut Ui) {
         let theme = *theme::active();
         let rect = ui.max_rect();
-        let cy = rect.center().y;
+        // The strip's own centre, not the panel's inner rect: the panel insets
+        // a few pixels at the top, which put the menus and the mark on
+        // different lines.
+        let cy = rect.bottom() - space::TITLEBAR * 0.5;
         let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
 
         // The row itself carries the window; controls added after it win the
@@ -3251,8 +3260,10 @@ _Exported from OxiCode_
         );
         icons::logo(ui.painter(), mark_rect, theme.text);
 
+        // A menu button carries a little padding under its label, so the row
+        // sits a pixel low unless it is nudged back onto the optical line.
         let menu_rect = egui::Rect::from_min_size(
-            pos2(mark_rect.right() + space::M, cy - 12.0),
+            pos2(mark_rect.right() + space::M, cy - 13.0),
             vec2(360.0, 24.0),
         );
         let mut menu_ui = ui.new_child(
@@ -4693,8 +4704,8 @@ _Exported from OxiCode_
     }
 
     fn statusbar(&mut self, ui: &mut Ui) {
-        let mut open_updates = false;
         let mut sign_in = false;
+        let mut start_update = false;
         ui.horizontal_centered(|ui| {
             ui.add_space(space::L);
             let mut shown_path = false;
@@ -4738,7 +4749,7 @@ _Exported from OxiCode_
                         ui.add_space(space::L);
                         self.agent_badge(ui);
                         sign_in |= self.account_badge(ui);
-                        open_updates |= self.update_badge(ui);
+                        start_update |= self.update_chip(ui);
                         self.usage_badge(ui);
                         ui.add_space(space::M);
                         ui.label(
@@ -4803,13 +4814,15 @@ _Exported from OxiCode_
                     ui.add_space(space::L);
                     self.agent_badge(ui);
                     sign_in |= self.account_badge(ui);
-                    open_updates |= self.update_badge(ui);
+                    start_update |= self.update_chip(ui);
                 });
             }
         });
-        if open_updates {
-            self.settings_page = settings_view::Page::Application;
-            self.settings_open = true;
+        if start_update {
+            // A click has to land the new build in this session, not the next
+            // launch: the poll loop installs and closes once it is staged.
+            self.updater.start();
+            ui.ctx().request_repaint();
         }
         if sign_in {
             self.agent_open = true;
@@ -4898,29 +4911,54 @@ _Exported from OxiCode_
         false
     }
 
-    fn update_badge(&self, ui: &mut Ui) -> bool {
-        if !self.updater.update_available() {
-            return false;
-        }
-        let Some(version) = self.updater.release.as_ref().map(|r| r.version.clone()) else {
+    /// The update chip at the foot of the window. One click downloads the new
+    /// build, swaps it in and restarts this editor; while that runs the chip
+    /// turns into a progress bar so the wait is visible from anywhere.
+    fn update_chip(&self, ui: &mut Ui) -> bool {
+        let t = theme::active();
+        let Some(chip) = crate::ui::update_chip(&self.updater, t) else {
             return false;
         };
-        let t = theme::active();
         ui.add_space(space::M);
-        let resp = ui
-            .add(
-                egui::Label::new(
-                    RichText::new(format!("Update {version}"))
-                        .size(10.5)
-                        .color(t.accent_text),
-                )
-                .sense(egui::Sense::click()),
-            )
-            .on_hover_text("A newer OxiCode is ready to install");
-        if resp.hovered() {
+        let font = theme::ui_medium(10.5);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(chip.label.clone(), font.clone(), t.text);
+        let width = (galley.size().x + 24.0).max(84.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, 19.0), Sense::click());
+        if chip.clickable && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        resp.clicked()
+        let radius = egui::CornerRadius::same((rect.height() * 0.5) as u8);
+        match chip.fraction {
+            Some(fraction) => {
+                crate::ui::progress_track(ui.painter(), rect, t, fraction, chip.color);
+                ui.painter()
+                    .galley(rect.center() - galley.size() * 0.5, galley, t.text);
+            }
+            None => {
+                let fill = if resp.hovered() {
+                    chip.color.gamma_multiply(1.18)
+                } else {
+                    chip.color
+                };
+                ui.painter().rect_filled(rect, radius, fill);
+                // The galley carries its own colour, so the label on the solid
+                // chip is laid out white rather than tinted like a link.
+                let white = ui.painter().layout_no_wrap(
+                    chip.label.clone(),
+                    font.clone(),
+                    egui::Color32::WHITE,
+                );
+                ui.painter().galley(
+                    rect.center() - white.size() * 0.5,
+                    white,
+                    egui::Color32::WHITE,
+                );
+            }
+        }
+        let resp = resp.on_hover_text(RichText::new(chip.tip).size(11.0).color(t.text_dim));
+        chip.clickable && resp.clicked()
     }
 
     fn usage_badge(&self, ui: &mut Ui) {
@@ -5858,16 +5896,7 @@ _Exported from OxiCode_
                 self.updater.check();
             }
             if action.install_update {
-                match self.updater.phase {
-                    crate::update::Phase::Available => self.updater.download(),
-                    crate::update::Phase::Ready => {
-                        let handoff = self.updater.install();
-                        if handoff {
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
-                        }
-                    }
-                    _ => {}
-                }
+                self.updater.start();
             }
             if action.open_releases {
                 let url = self
@@ -6234,6 +6263,11 @@ impl eframe::App for OxiApp {
         let phase_before = self.updater.phase.clone();
         if self.updater.poll() {
             ctx.request_repaint();
+            if self.updater.take_handoff() {
+                // The swap helper is waiting for this process to exit before it
+                // replaces the build and starts it again.
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
             match (&phase_before, &self.updater.phase) {
                 (crate::update::Phase::Checking, crate::update::Phase::Available) => {
                     let version = self
@@ -6514,7 +6548,10 @@ impl eframe::App for OxiApp {
         self.settings.sidebar_width = self.sidebar_width;
         self.settings.agent_width = self.agent_width;
 
-        if self.agent.is_busy()
+        if self.updater.running() {
+            // Keep the update bar moving even when nothing else happens.
+            ctx.request_repaint_after(Duration::from_millis(80));
+        } else if self.agent.is_busy()
             || matches!(self.agent.status, crate::agent::AgentStatus::Starting)
             || !self.toasts.is_empty()
         {

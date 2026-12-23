@@ -1495,7 +1495,7 @@ fn application(
             "Kilo Code: Kernel",
             &kernel_desc,
             false,
-            196.0,
+            210.0,
             26.0,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -1624,17 +1624,39 @@ fn application(
             "Update: Version",
             &update_desc,
             false,
-            196.0,
+            210.0,
             26.0,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 match update.phase {
-                    Phase::Available | Phase::Ready => {
-                        if crate::ui::primary_button(ui, "Install", None, theme).clicked() {
+                    Phase::Available | Phase::Ready | Phase::Failed if update.release.is_some() => {
+                        let label = if update.phase == Phase::Failed {
+                            "Retry"
+                        } else {
+                            "Update now"
+                        };
+                        if crate::ui::primary_button(ui, label, None, theme).clicked() {
                             action.install_update = true;
                         }
                     }
-                    Phase::Downloading | Phase::Checking => {}
+                    Phase::Downloading | Phase::Installing => {
+                        // The bar the status chip shows, in the row that
+                        // explains what is happening.
+                        let (rect, _) = ui.allocate_exact_size(vec2(120.0, 10.0), Sense::hover());
+                        let fraction = if update.phase == Phase::Installing {
+                            1.0
+                        } else {
+                            update.progress
+                        };
+                        crate::ui::progress_track(
+                            ui.painter(),
+                            rect,
+                            theme,
+                            fraction,
+                            theme.accent,
+                        );
+                    }
+                    Phase::Checking => {}
                     _ => {
                         if crate::ui::secondary_button(ui, "Check now", theme).clicked() {
                             action.check_updates = true;
@@ -1702,6 +1724,10 @@ fn update_status(update: &Updater, theme: &Theme) -> (Color32, String) {
         Phase::Downloading => (
             theme.accent,
             format!("Downloading… {:.0}%", update.progress * 100.0),
+        ),
+        Phase::Installing => (
+            theme.accent,
+            "Installing — the editor will restart".to_string(),
         ),
         Phase::Ready => (theme.green, "Ready — restart to install".to_string()),
         Phase::Failed => {

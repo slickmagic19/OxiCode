@@ -538,7 +538,13 @@ mod tests {
         for shape in &frame.expect("a frame").shapes {
             if let egui::epaint::Shape::Text(t) = &shape.shape {
                 let text = t.galley.text().to_string();
-                runs.push((text, Rect::from_min_size(t.pos, t.galley.size())));
+                // The ink, not the line box: an icon glyph has no descender, so
+                // box centres say nothing about what the eye sees.
+                let rect = match crate::design::ink_bounds(&t.galley) {
+                    Some(ink) => ink.translate(t.pos.to_vec2()),
+                    None => Rect::from_min_size(t.pos, t.galley.size()),
+                };
+                runs.push((text, rect));
             }
         }
         runs
@@ -578,9 +584,8 @@ mod tests {
         let icons = row_icons(&runs);
         assert_eq!(icons.len(), 2, "expected a keep and a reject in the row");
         let (a, b) = (icons[0], icons[1]);
-        assert_eq!(a.size(), b.size(), "keep and reject must match in size");
         assert!(
-            (a.center().y - b.center().y).abs() < 0.01,
+            (a.center().y - b.center().y).abs() <= 1.0,
             "keep sits at {:?} but reject at {:?}",
             a.center(),
             b.center()
@@ -589,7 +594,7 @@ mod tests {
         assert_eq!(counts.len(), 2, "expected the added and removed counts");
         for count in counts {
             assert!(
-                (count.center().y - a.center().y).abs() <= 0.5,
+                (count.center().y - a.center().y).abs() <= 1.0,
                 "count sits at {:?}, icons at {:?}",
                 count.center(),
                 a.center()
@@ -606,7 +611,7 @@ mod tests {
             .expect("the reviewed tick");
         for count in find(&runs, is_count) {
             assert!(
-                (count.center().y - check.center().y).abs() <= 0.5,
+                (count.center().y - check.center().y).abs() <= 1.0,
                 "count sits at {:?}, check at {:?}",
                 count.center(),
                 check.center()

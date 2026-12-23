@@ -259,6 +259,7 @@ pub fn install_script(exe: &Path, staged: &Path, pid: u32, ack: &Path) -> String
          }} else {{\r\n\
          \x20 Remove-Item -LiteralPath $staged -Force\r\n\
          }}\r\n\
+         Remove-Item -LiteralPath '{ack}' -Force\r\n\
          Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force\r\n"
     )
 }
@@ -384,6 +385,8 @@ pub enum Phase {
     UpToDate,
     Available,
     Downloading,
+    /// Downloaded and staged; the swap helper is taking over.
+    Installing,
     Ready,
     Failed,
 }
@@ -392,6 +395,7 @@ enum Msg {
     Checked(Result<Option<Release>, String>),
     Progress(f32),
     Downloaded(Result<PathBuf, String>),
+    Installed(Result<(), String>),
 }
 
 /// UI-facing state plus the worker channel behind it.
@@ -403,6 +407,11 @@ pub struct Updater {
     pub progress: f32,
     pub note: String,
     pub staged: Option<PathBuf>,
+    /// Set by [`Updater::start`]: install and restart as soon as the build is
+    /// staged, instead of waiting for a second click.
+    auto_install: bool,
+    /// Set once the swap helper has taken over; the editor must now close.
+    handoff: bool,
 }
 
 impl Default for Updater {
@@ -422,11 +431,100 @@ impl Updater {
             progress: 0.0,
             note: String::new(),
             staged: None,
+            auto_install: false,
+            handoff: false,
         }
     }
 
     pub fn busy(&self) -> bool {
-        matches!(self.phase, Phase::Checking | Phase::Downloading)
+        matches!(
+            self.phase,
+            Phase::Checking | Phase::Downloading | Phase::Installing
+        )
+    }
+
+    /// True while the whole update runs, so the UI shows one bar from the
+    /// first byte to the restart.
+    pub fn running(&self) -> bool {
+        matches!(self.phase, Phase::Downloading | Phase::Installing)
+    }
+
+    /// One click: download if the release is only known, swap it in once it is
+    /// staged, and let the editor restart into the new build.
+    pub fn start(&mut self) {
+        self.auto_install = true;
+        match self.phase {
+            Phase::Checking | Phase::Downloading | Phase::Installing => {}
+            Phase::Ready => self.install(),
+            _ => {
+                if self.release.is_some() {
+                    self.download();
+                } else {
+                    self.check();
+                }
+            }
+        }
+    }
+
+    /// Pick up a build a previous session left staged: quitting before the
+    /// swap should not mean downloading the same release again.
+    pub fn adopt_staged(&mut self) {
+        self.adopt_staged_in(&update_dir());
+    }
+
+    fn adopt_staged_in(&mut self, dir: &Path) {
+        if self.phase != Phase::Idle {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut best: Option<(String, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(version) = name
+                .strip_prefix("OxiCode-")
+                .and_then(|n| n.strip_suffix(".exe"))
+            else {
+                continue;
+            };
+            if !is_newer(version, current_version()) {
+                continue;
+            }
+            let newer = best
+                .as_ref()
+                .map(|(v, _)| is_newer(version, v))
+                .unwrap_or(true);
+            if newer {
+                best = Some((version.to_string(), path));
+            }
+        }
+        if let Some((version, path)) = best {
+            self.staged = Some(path);
+            if self.release.is_none() {
+                self.release = Some(Release {
+                    tag: format!("v{version}"),
+                    version,
+                    ..Default::default()
+                });
+            }
+            self.phase = Phase::Ready;
+            self.progress = 1.0;
+            self.note = "Restart OxiCode to finish installing".into();
+        }
+    }
+
+    /// True once the helper owns the swap and the editor should close.
+    pub fn take_handoff(&mut self) -> bool {
+        std::mem::take(&mut self.handoff)
+    }
+
+    /// Is a downloaded build waiting for the restart?
+    pub fn ready(&self) -> bool {
+        self.phase == Phase::Ready && self.staged.is_some()
     }
 
     pub fn update_available(&self) -> bool {
@@ -477,24 +575,24 @@ impl Updater {
         });
     }
 
-    /// Swap in the staged build; `true` means the editor may now close.
-    pub fn install(&mut self) -> bool {
+    /// Hand the staged build to the swap helper on a worker thread, so the
+    /// window keeps drawing its bar while the helper starts up.
+    pub fn install(&mut self) {
         let Some(staged) = self.staged.clone() else {
             self.phase = Phase::Failed;
             self.note = "Download the update first".into();
-            return false;
+            return;
         };
-        match spawn_install(&staged) {
-            Ok(()) => {
-                self.phase = Phase::Ready;
-                true
-            }
-            Err(err) => {
-                self.phase = Phase::Failed;
-                self.note = err;
-                false
-            }
+        if self.phase == Phase::Installing {
+            return;
         }
+        self.phase = Phase::Installing;
+        self.progress = 1.0;
+        self.note.clear();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Installed(spawn_install(&staged)));
+        });
     }
 
     /// Drain worker messages; returns `true` when something changed.
@@ -527,6 +625,17 @@ impl Updater {
                     self.phase = Phase::Ready;
                     self.progress = 1.0;
                     self.note = "Restart OxiCode to finish installing".into();
+                    if self.auto_install {
+                        self.install();
+                    }
+                }
+                Msg::Installed(Ok(())) => {
+                    self.handoff = true;
+                    self.note = "Restarting into the new build".into();
+                }
+                Msg::Installed(Err(err)) => {
+                    self.phase = Phase::Failed;
+                    self.note = err;
                 }
                 Msg::Downloaded(Err(err)) => {
                     self.phase = Phase::Failed;
@@ -610,6 +719,107 @@ mod tests {
         // A failed swap still relaunches the build the person already had.
         assert!(script.contains("Restart the editor either way"));
         assert!(script.contains("Remove-Item -LiteralPath $staged -Force"));
+    }
+
+    fn ready_to_install() -> Updater {
+        let mut updater = Updater::new();
+        updater.release = Some(parse_release(SAMPLE).expect("release"));
+        updater.phase = Phase::Available;
+        updater
+    }
+
+    #[test]
+    fn one_click_arms_the_install_before_the_download_lands() {
+        let mut updater = ready_to_install();
+        updater.start();
+        assert!(updater.auto_install, "the click asks for the whole update");
+        assert_eq!(updater.phase, Phase::Downloading, "it starts fetching");
+    }
+
+    #[test]
+    fn armed_updates_report_that_they_take_over() {
+        let mut updater = ready_to_install();
+        updater.start();
+        assert!(updater.running(), "the bar shows while it downloads");
+        // Nothing staged yet, so a finished message is what triggers the swap.
+        assert!(!updater.ready());
+        let staged = stage(b"binary", "9.9.9").expect("stages");
+        updater
+            .tx
+            .send(Msg::Downloaded(Ok(staged.clone())))
+            .unwrap();
+        // Do not let poll() spawn the real swap helper for the test binary.
+        updater.auto_install = false;
+        updater.poll();
+        assert!(updater.ready(), "the build is staged and waiting");
+        assert_eq!(updater.progress, 1.0);
+        let _ = std::fs::remove_file(staged);
+    }
+
+    #[test]
+    fn installing_needs_a_staged_build() {
+        let mut updater = ready_to_install();
+        updater.install();
+        assert_eq!(updater.phase, Phase::Failed);
+        assert!(updater.note.contains("Download the update first"));
+        assert!(!updater.take_handoff());
+    }
+
+    #[test]
+    fn a_handoff_asks_the_editor_to_close_once() {
+        let mut updater = Updater::new();
+        updater.tx.send(Msg::Installed(Ok(()))).unwrap();
+        updater.poll();
+        assert!(updater.take_handoff(), "the swap helper owns the install");
+        assert!(
+            !updater.take_handoff(),
+            "the editor only closes for the first report"
+        );
+        updater.tx.send(Msg::Installed(Err("no".into()))).unwrap();
+        updater.poll();
+        assert_eq!(updater.phase, Phase::Failed);
+        assert!(
+            !updater.take_handoff(),
+            "a failed swap keeps the window open"
+        );
+    }
+
+    #[test]
+    fn progress_reports_move_the_bar() {
+        let mut updater = ready_to_install();
+        updater.start();
+        updater.tx.send(Msg::Progress(0.42)).unwrap();
+        updater.poll();
+        assert_eq!(updater.phase, Phase::Downloading);
+        assert!((updater.progress - 0.42).abs() < 0.001);
+        assert!(updater.running());
+    }
+
+    #[test]
+    fn a_build_from_last_session_is_adopted_not_downloaded() {
+        let dir = std::env::temp_dir().join(format!("oxicode-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("OxiCode-9.9.9.exe"), b"newer").expect("write");
+        std::fs::write(dir.join("OxiCode-0.0.1.exe"), b"older").expect("write");
+        std::fs::write(dir.join("notes.txt"), b"junk").expect("write");
+
+        let mut updater = Updater::new();
+        updater.adopt_staged_in(&dir);
+        assert_eq!(updater.phase, Phase::Ready, "ready to swap in");
+        assert!(updater.ready());
+        assert!(updater
+            .staged
+            .as_ref()
+            .expect("staged")
+            .ends_with("OxiCode-9.9.9.exe"));
+        assert_eq!(updater.release.as_ref().expect("release").version, "9.9.9");
+
+        // A finished update is not overwritten by the scan.
+        updater.phase = Phase::UpToDate;
+        updater.adopt_staged_in(&dir);
+        assert_eq!(updater.phase, Phase::UpToDate);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
