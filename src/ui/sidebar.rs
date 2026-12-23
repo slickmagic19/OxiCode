@@ -26,16 +26,20 @@ pub enum View {
     Files,
     Search,
     Git,
+    /// The HTTP client: it takes over the editor area rather than the sidebar,
+    /// the way Thunder Client's panel does.
+    Api,
 }
 
 impl View {
-    const ALL: [View; 3] = [View::Files, View::Search, View::Git];
+    const ALL: [View; 4] = [View::Files, View::Search, View::Git, View::Api];
 
     pub fn title(self) -> &'static str {
         match self {
             View::Files => "Explorer",
             View::Search => "Search",
             View::Git => "Source Control",
+            View::Api => "API Client",
         }
     }
 
@@ -44,6 +48,7 @@ impl View {
             View::Files => Icon::Files,
             View::Search => Icon::Search,
             View::Git => Icon::GitBranch,
+            View::Api => Icon::Send,
         }
     }
 
@@ -52,6 +57,7 @@ impl View {
             View::Files => "Explorer (Ctrl+Shift+E)",
             View::Search => "Search (Ctrl+Shift+F)",
             View::Git => "Source Control (Ctrl+Shift+G)",
+            View::Api => "API Client (Ctrl+Shift+A)",
         }
     }
 }

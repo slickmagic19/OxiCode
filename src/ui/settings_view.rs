@@ -2060,7 +2060,39 @@ fn play_button(ui: &mut Ui, theme: &Theme) -> bool {
 }
 
 fn dropdown(ui: &mut Ui, theme: &Theme, id: &str, labels: &[&str], index: usize) -> Option<usize> {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    dropdown_in(ui, theme, id, labels, index, rect, rect.width())
+}
+
+/// The same picker, placed on a rect the caller already owns (the API client
+/// puts the method and body pickers inline, not in a full-width row).
+pub(crate) fn dropdown_in(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: &str,
+    labels: &[&str],
+    index: usize,
+    rect: egui::Rect,
+    menu_w: f32,
+) -> Option<usize> {
+    dropdown_tinted(ui, theme, id, labels, index, rect, menu_w, theme.text)
+}
+
+/// Same picker with a coloured label, which is how the API client tints the
+/// HTTP verb it is about to send.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dropdown_tinted(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: &str,
+    labels: &[&str],
+    index: usize,
+    rect: egui::Rect,
+    menu_w: f32,
+    label_color: Color32,
+) -> Option<usize> {
+    let resp = ui.interact(rect, ui.scope_id().with(("dropdown", id)), Sense::click());
+    let _ = &resp;
     let open_id = egui::Id::unique(("settings-dropdown", id));
     let mut open = ui
         .ctx()
@@ -2088,7 +2120,7 @@ fn dropdown(ui: &mut Ui, theme: &Theme, id: &str, labels: &[&str], index: usize)
         egui::Align2::LEFT_CENTER,
         crate::design::ellipsize(label, rect.width() - 34.0, 6.4),
         theme::ui_font(13.0),
-        theme.text,
+        label_color,
     );
     icons::paint(
         ui.painter(),
@@ -2123,7 +2155,7 @@ fn dropdown(ui: &mut Ui, theme: &Theme, id: &str, labels: &[&str], index: usize)
                     })
                     .inner_margin(egui::Margin::symmetric(0, 4))
                     .show(ui, |ui| {
-                        ui.set_min_width(rect.width());
+                        ui.set_min_width(menu_w);
                         for (i, label) in labels.iter().enumerate() {
                             let (item, item_resp) =
                                 ui.allocate_exact_size(vec2(rect.width(), 24.0), Sense::click());

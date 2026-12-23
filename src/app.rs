@@ -70,6 +70,9 @@ pub struct OxiApp {
     palette: PaletteState,
     settings_open: bool,
     settings_page: settings_view::Page,
+    /// The HTTP client, open over the editor area like Thunder Client's panel.
+    api_open: bool,
+    api: crate::api::Api,
     window_focused: bool,
     attention: bool,
     closed_tabs: Vec<(std::path::PathBuf, crate::editor::Pos)>,
@@ -410,6 +413,8 @@ impl OxiApp {
             agent_rx,
             palette: PaletteState::default(),
             settings_open: false,
+            api_open: false,
+            api: crate::api::Api::new(crate::api::store_path(None)),
             window_focused: true,
             attention: false,
             closed_tabs: Vec::new(),
@@ -929,6 +934,7 @@ _Exported from OxiCode_
         // Settings has no tab of its own yet, so opening a file leaves it the
         // way switching to a file tab leaves the settings tab in VS Code.
         self.settings_open = false;
+        self.api_open = false;
         let preview = preview && self.settings.preview_tabs;
         if let Some(idx) = self
             .open
@@ -2042,6 +2048,12 @@ _Exported from OxiCode_
                 self.goto_definition();
             }
         }
+        if self.api_open
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.api_open = false;
+        }
         if alt && shift && pressed(egui::Key::F) {
             self.format_active();
         }
@@ -2066,6 +2078,9 @@ _Exported from OxiCode_
         if cmd && shift && pressed(egui::Key::G) {
             self.sidebar_open = true;
             self.set_sidebar_view(SidebarView::Git);
+        }
+        if cmd && shift && pressed(egui::Key::A) {
+            self.api_open = !self.api_open;
         }
         if cmd && pressed(egui::Key::Backslash) {
             self.toggle_split();
@@ -2535,6 +2550,10 @@ _Exported from OxiCode_
                     self.sidebar_open = true;
                     self.set_sidebar_view(SidebarView::Git);
                     self.refresh_git();
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "API Client", "Ctrl+Shift+A", true) {
+                    self.api_open = true;
                     ui.close();
                 }
                 crate::ui::menu_item(ui, theme, "Run", "Ctrl+Shift+D", false);
@@ -3546,14 +3565,24 @@ _Exported from OxiCode_
                 .max_rect(rail_rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
+        let rail_view = if self.api_open {
+            SidebarView::Api
+        } else {
+            self.sidebar_view
+        };
         let (view, rail_event) = sidebar::rail(
             &mut rail_ui,
-            self.sidebar_view,
+            rail_view,
             theme,
             &self.settings.recent_folders,
         );
         if let Some(view) = view {
-            self.set_sidebar_view(view);
+            if view == SidebarView::Api {
+                self.api_open = true;
+            } else {
+                self.api_open = false;
+                self.set_sidebar_view(view);
+            }
         }
         match rail_event {
             Some(sidebar::RailEvent::OpenFolder) => self.choose_folder(),
@@ -3610,6 +3639,7 @@ _Exported from OxiCode_
                     self.refresh_git();
                 }
             }
+            SidebarView::Api => {}
         }
         ui.add_space(4.0);
 
@@ -3693,6 +3723,13 @@ _Exported from OxiCode_
                     }
                 }
             }
+            SidebarView::Api => {
+                ui.label(
+                    egui::RichText::new("The API client opens in the editor area.")
+                        .size(11.5)
+                        .color(theme::active().text_faint),
+                );
+            }
             SidebarView::Search => {
                 let root = self.workspace.clone();
                 let outcome =
@@ -3769,7 +3806,7 @@ _Exported from OxiCode_
         match view {
             SidebarView::Search => self.search.focus = true,
             SidebarView::Git => self.refresh_git(),
-            SidebarView::Files => {}
+            SidebarView::Files | SidebarView::Api => {}
         }
     }
 
@@ -4165,6 +4202,13 @@ _Exported from OxiCode_
     }
 
     fn editor_area(&mut self, ui: &mut Ui) {
+        if self.api_open {
+            let action = crate::ui::api_view::show(ui, &mut self.api, theme::active());
+            if action.close {
+                self.api_open = false;
+            }
+            return;
+        }
         if self.settings_open {
             self.settings_surface(ui);
             return;
@@ -5807,6 +5851,8 @@ _Exported from OxiCode_
     /// Load the folder's overrides and apply them over the user's settings.
     fn load_workspace_settings(&mut self, folder: Option<&std::path::Path>) {
         self.workspace_settings = WorkspaceSettings::load(folder);
+        self.api
+            .reload(crate::api::store_path(self.workspace.as_deref()));
         self.settings_scope = settings_view::Scope::User;
         self.refresh_settings();
         crate::theme::set_accent(self.settings.accent());
@@ -6259,6 +6305,9 @@ impl eframe::App for OxiApp {
         {
             self.update_checked = true;
             self.updater.check();
+        }
+        if self.api.poll() || self.api.running {
+            ctx.request_repaint_after(Duration::from_millis(80));
         }
         let phase_before = self.updater.phase.clone();
         if self.updater.poll() {
