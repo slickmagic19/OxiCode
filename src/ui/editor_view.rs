@@ -396,6 +396,8 @@ pub struct ViewState {
     /// Set when this file becomes the active tab, so the editor takes the
     /// keyboard the way VS Code does and the arrows work without a click.
     pub want_focus: bool,
+    /// Whether this editor held the keyboard on the last frame it drew.
+    pub keyboard: bool,
 }
 
 impl Default for ViewState {
@@ -427,6 +429,7 @@ impl Default for ViewState {
             line_depth: Vec::new(),
             caret_goal: None,
             want_focus: false,
+            keyboard: false,
         }
     }
 }
@@ -777,6 +780,31 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         file.view.want_focus = false;
         focused = true;
     }
+    if focused {
+        // Without this, egui reads a bare arrow or Tab as focus navigation and
+        // hands the keyboard to the next widget: the caret stops being drawn
+        // and the arrows stop reaching the text. Text edits lock their keys the
+        // same way. egui only honours the lock once the widget has held focus
+        // for a frame, so the losing case is caught below.
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+    } else if file.view.keyboard && !ui.input(|i| i.pointer.any_pressed()) {
+        // The editor had the keyboard and nothing was clicked away from it, so
+        // take it back: this is what a focus-stealing arrow key does before the
+        // lock above has been registered.
+        ui.memory_mut(|m| m.request_focus(id));
+        focused = true;
+    }
+    file.view.keyboard = focused;
 
     let line_h = row_h;
     let line_count = file.buffer.line_count();
@@ -3222,6 +3250,106 @@ target column",
         });
         frame.textures_delta.clear();
         frame
+    }
+
+    /// Draw the editor beside a rival focusable widget, the way the real app
+    /// has menus, fields and buttons around it.
+    fn draw_with_rival(
+        ctx: &egui::Context,
+        file: &mut OpenFile,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let theme = crate::theme::DARK;
+        let mut input = raw(events);
+        input.time = Some(time);
+        let mut frame = ctx.run_ui(input, |ui| {
+            // A field in a side panel, like the agent composer beside the
+            // editor, so spatial focus navigation has a target.
+            egui::Panel::right("rival-panel")
+                .exact_size(220.0)
+                .show(ui, |ui| {
+                    let mut rival = String::new();
+                    let _ = crate::ui::field(
+                        ui,
+                        180.0,
+                        &mut rival,
+                        crate::ui::Field::new("rival-field", 12.0, &theme),
+                        &theme,
+                    );
+                });
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show(ui, file, &theme, &style());
+            });
+        });
+        frame.textures_delta.clear();
+        frame
+    }
+
+    #[test]
+    fn arrow_keys_keep_the_keyboard_in_the_editor() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("lock.txt")),
+            "abcdef",
+        ));
+        file.view.want_focus = true;
+        draw_with_rival(&ctx, &mut file, 1.0, Vec::new());
+        assert!(file.view.keyboard, "the editor took the keyboard");
+
+        // egui reads a bare arrow as focus navigation unless the focused widget
+        // locks the keys; with the lock, the editor keeps the keyboard.
+        draw_with_rival(
+            &ctx,
+            &mut file,
+            1.1,
+            vec![key_event(egui::Key::ArrowRight, false)],
+        );
+        assert_eq!(
+            file.buffer.cursor,
+            Pos::new(0, 1),
+            "the arrow moved the caret"
+        );
+        let frame = draw_with_rival(&ctx, &mut file, 1.2, Vec::new());
+        assert!(
+            file.view.keyboard,
+            "the editor lost the keyboard to another widget after an arrow key"
+        );
+        assert!(
+            !caret_rects(&frame).is_empty(),
+            "so the caret is still drawn"
+        );
+
+        draw_with_rival(
+            &ctx,
+            &mut file,
+            1.3,
+            vec![key_event(egui::Key::ArrowRight, false)],
+        );
+        assert_eq!(
+            file.buffer.cursor,
+            Pos::new(0, 2),
+            "and the next arrow still reaches the text"
+        );
+    }
+
+    #[test]
+    fn tab_indents_instead_of_moving_focus() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("tab.txt")),
+            "x",
+        ));
+        file.view.want_focus = true;
+        draw_with_rival(&ctx, &mut file, 1.0, Vec::new());
+        draw_with_rival(&ctx, &mut file, 1.1, vec![key_event(egui::Key::Tab, false)]);
+        let line = file.buffer.line(0).to_string();
+        assert!(line.starts_with(' '), "Tab indented, got {line:?}");
+        draw_with_rival(&ctx, &mut file, 1.2, Vec::new());
+        assert!(
+            file.view.keyboard,
+            "Tab moved the focus out of the editor instead of indenting"
+        );
     }
 
     #[test]
