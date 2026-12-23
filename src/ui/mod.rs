@@ -53,6 +53,127 @@ pub fn menu_item(ui: &mut Ui, theme: &Theme, label: &str, shortcut: &str, enable
     enabled && resp.clicked()
 }
 
+/// Height of every single-line field in the app.
+pub const FIELD_H: f32 = 26.0;
+
+/// What a single-line field reads. Everything that differs between fields lives
+/// here; the geometry does not.
+pub struct Field<'a> {
+    pub id: &'a str,
+    pub hint: &'a str,
+    pub size: f32,
+    pub mono: bool,
+    pub password: bool,
+    pub color: Color32,
+    pub hint_color: Color32,
+}
+
+impl<'a> Field<'a> {
+    pub fn new(id: &'a str, size: f32, theme: &Theme) -> Self {
+        Self {
+            id,
+            hint: "",
+            size,
+            mono: false,
+            password: false,
+            color: theme.text,
+            hint_color: theme.text_faint,
+        }
+    }
+
+    pub fn hint(mut self, hint: &'a str) -> Self {
+        self.hint = hint;
+        self
+    }
+
+    pub fn mono(mut self) -> Self {
+        self.mono = true;
+        self
+    }
+
+    pub fn password(mut self) -> Self {
+        self.password = true;
+        self
+    }
+
+    pub fn color(mut self, color: Color32) -> Self {
+        self.color = color;
+        self
+    }
+
+    pub fn hint_color(mut self, color: Color32) -> Self {
+        self.hint_color = color;
+        self
+    }
+
+    fn font(&self) -> egui::FontId {
+        if self.mono {
+            theme::mono_font(self.size)
+        } else {
+            theme::ui_font(self.size)
+        }
+    }
+}
+
+/// The rect one line of text occupies, centred in `field`.
+///
+/// Every input goes through this: egui draws a single-line edit from the top of
+/// its box, so a box taller than the text row shows the text riding high with a
+/// gap underneath. Sizing the row to the font and centring it keeps the padding
+/// above and below identical at any font size or scale.
+pub fn text_row(ui: &Ui, field: &egui::Rect, font: &egui::FontId) -> egui::Rect {
+    let row = ui.ctx().fonts_mut(|f| f.row_height(font));
+    egui::Rect::from_center_size(field.center(), vec2(field.width(), row.min(field.height())))
+}
+
+/// A centred single-line input inside `rect`, which the caller has already drawn
+/// as a field.
+pub fn input(ui: &mut Ui, rect: egui::Rect, value: &mut String, field: Field) -> Response {
+    let font = field.font();
+    let row = text_row(ui, &rect, &font);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(row)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.spacing_mut().interact_size.y = row.height();
+    let mut edit = egui::TextEdit::singleline(value)
+        .id_salt(field.id)
+        .frame(egui::Frame::NONE)
+        .margin(Vec2::ZERO)
+        .desired_width(row.width())
+        .font(font)
+        .text_color(field.color)
+        .password(field.password)
+        .align(egui::Align2::LEFT_CENTER);
+    if !field.hint.is_empty() {
+        edit = edit.hint_text(
+            RichText::new(field.hint)
+                .size(field.size)
+                .color(field.hint_color),
+        );
+    }
+    child.add(edit)
+}
+
+/// The app's framed field: [`FIELD_H`] tall, drawn by us and hosting a centred
+/// [`input`].
+pub fn field(ui: &mut Ui, width: f32, value: &mut String, field: Field, theme: &Theme) -> Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(space::RADIUS_S),
+        theme.surface,
+        Stroke::new(1.0, theme.border),
+        egui::StrokeKind::Inside,
+    );
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + space::S, rect.top()),
+        egui::pos2(rect.right() - space::S, rect.bottom()),
+    );
+    input(ui, inner, value, field)
+}
+
 /// Separator between groups inside a dropdown menu.
 pub fn menu_gap(ui: &mut Ui) {
     ui.add_space(5.0);
@@ -328,4 +449,117 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32, theme: &Theme) {
         .rect_filled(rect, CornerRadius::same(5), color.gamma_multiply(0.14));
     ui.painter().galley(rect.min + pad, galley, color);
     let _ = theme;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, Rect};
+
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        ctx
+    }
+
+    #[test]
+    fn a_text_row_sits_centred_in_its_field() {
+        let ctx = context();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut rows = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            for height in [18.0, crate::ui::FIELD_H, 40.0] {
+                for size in [12.0, 13.0, 14.0] {
+                    let field = Rect::from_min_size(pos2(10.0, 10.0), vec2(200.0, height));
+                    let row = text_row(ui, &field, &crate::theme::ui_font(size));
+                    rows.push((height, field, row));
+                }
+            }
+        });
+        out.textures_delta.clear();
+        assert!(!rows.is_empty());
+        for (height, field, row) in rows {
+            assert!(
+                (row.center().y - field.center().y).abs() < 0.01,
+                "field {height} tall centres at {} but its text row centres at {}",
+                field.center().y,
+                row.center().y
+            );
+            assert!(
+                (row.center().x - field.center().x).abs() < 0.01,
+                "text row drifted horizontally in a {height} tall field"
+            );
+            assert!(
+                row.height() <= field.height(),
+                "text row {} is taller than its {height} field",
+                row.height()
+            );
+            let top = row.top() - field.top();
+            let bottom = field.bottom() - row.bottom();
+            assert!(
+                (top - bottom).abs() < 0.01,
+                "{top} above the text but {bottom} below it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_field_clamps_its_row_instead_of_overflowing() {
+        let ctx = context();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut row = Rect::NOTHING;
+        let mut field = Rect::NOTHING;
+        let mut out = ctx.run_ui(input, |ui| {
+            field = Rect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 6.0));
+            row = text_row(ui, &field, &crate::theme::ui_font(13.0));
+        });
+        out.textures_delta.clear();
+        assert!(row.height() <= field.height());
+        assert!((row.center().y - field.center().y).abs() < 0.01);
+    }
+
+    /// One gate for single-line inputs: anything that builds its own TextEdit
+    /// can drift out of the field again, so the whole tree goes through
+    /// [`input`].
+    #[test]
+    fn single_line_inputs_go_through_the_shared_field() {
+        fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, hits);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    if text.contains("TextEdit::singleline") {
+                        hits.push(path.display().to_string());
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut hits = Vec::new();
+        walk(&root, &mut hits);
+        assert_eq!(
+            hits.len(),
+            1,
+            "single-line inputs must be built by ui::input only, found in: {hits:?}"
+        );
+        assert!(
+            hits[0].ends_with("ui\\mod.rs") || hits[0].ends_with("ui/mod.rs"),
+            "the one TextEdit::singleline belongs in ui/mod.rs, found it in {}",
+            hits[0]
+        );
+    }
 }

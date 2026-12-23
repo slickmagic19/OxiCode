@@ -872,6 +872,19 @@ impl Buffer {
 
     pub fn move_cursor(&mut self, mv: Move, extend: bool) {
         let prev = self.cursor;
+        // A plain Left or Right folds a selection to its edge instead of
+        // stepping past it, the way VS Code does; Shift keeps extending.
+        if !extend && matches!(mv, Move::Left | Move::Right) {
+            if let Some(anchor) = self.anchor.filter(|anchor| *anchor != prev) {
+                self.cursor = match mv {
+                    Move::Left => anchor.min(prev),
+                    _ => anchor.max(prev),
+                };
+                self.anchor = None;
+                self.want_col = None;
+                return;
+            }
+        }
         let col = self.cursor.col;
         let line = self.cursor.line;
         let target = match mv {
@@ -1498,6 +1511,32 @@ another long enough line");
             Pos::new(2, 16),
             "column comes back on the long line"
         );
+    }
+
+    #[test]
+    fn left_and_right_fold_a_selection_to_its_edge() {
+        let mut b = buf("abcdefghij");
+        b.set_cursor(Pos::new(0, 2), false);
+        b.set_cursor(Pos::new(0, 7), true);
+        assert_eq!(b.selection(), Some((Pos::new(0, 2), Pos::new(0, 7))));
+        b.move_cursor(Move::Left, false);
+        assert_eq!(
+            b.cursor,
+            Pos::new(0, 2),
+            "left folds to the selection start"
+        );
+        assert_eq!(b.selection(), None, "and drops the selection");
+
+        b.move_cursor(Move::Right, false);
+        b.set_cursor(Pos::new(0, 5), true);
+        b.move_cursor(Move::Right, false);
+        assert_eq!(b.cursor, Pos::new(0, 5), "right folds to the selection end");
+
+        // Shift keeps extending instead of folding.
+        b.set_cursor(Pos::new(0, 1), false);
+        b.move_cursor(Move::Right, true);
+        b.move_cursor(Move::Right, true);
+        assert_eq!(b.selection(), Some((Pos::new(0, 1), Pos::new(0, 3))));
     }
 
     #[test]

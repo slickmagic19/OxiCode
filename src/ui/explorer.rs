@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke, Ui};
 
 use crate::design;
 use crate::fs_ops::{self, Entry, SearchHit};
@@ -339,44 +339,32 @@ fn create_row(
         1.1,
     );
 
-    // Let the text field draw its own box so the frame always hugs the text,
-    // then overlay the focus ring. The row's interact height is pinned to the
-    // field so the ring can never grow past the box it outlines.
-    const FIELD_H: f32 = 20.0;
+    // Our own box at the shared field height, with the input centred inside it
+    // so the text never rides high over a gap.
     let field_rect = egui::Rect::from_min_max(
-        pos2(left + 28.0, rect.center().y - FIELD_H / 2.0),
-        pos2(rect.right() - 8.0, rect.center().y + FIELD_H / 2.0),
+        pos2(left + 28.0, rect.center().y - crate::ui::FIELD_H / 2.0),
+        pos2(
+            rect.right() - 8.0,
+            rect.center().y + crate::ui::FIELD_H / 2.0,
+        ),
     );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(field_rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    ui.painter().rect(
+        field_rect,
+        CornerRadius::same(3),
+        theme.surface,
+        Stroke::new(1.0, theme.border),
+        egui::StrokeKind::Inside,
     );
-    child.spacing_mut().interact_size.y = FIELD_H;
     let typing_from = entry.name.clone();
-    let edit = child.add(
-        egui::TextEdit::singleline(&mut entry.name)
-            .id_salt("explorer-new-entry")
-            .desired_width(field_rect.width())
-            .hint_text(
-                RichText::new(if entry.is_dir {
-                    "Folder name"
-                } else {
-                    "File name"
-                })
-                .size(12.0)
-                .color(theme.text_faint),
-            )
-            .text_color(theme.text)
-            .font(theme::ui_font(12.0))
-            .margin(Vec2::ZERO)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme.surface)
-                    .stroke(Stroke::new(1.0, theme.border))
-                    .corner_radius(CornerRadius::same(3))
-                    .inner_margin(egui::Margin::symmetric(6, 1)),
-            ),
+    let edit = crate::ui::input(
+        ui,
+        field_rect.shrink2(vec2(6.0, 0.0)),
+        &mut entry.name,
+        crate::ui::Field::new("explorer-new-entry", 12.0, theme).hint(if entry.is_dir {
+            "Folder name"
+        } else {
+            "File name"
+        }),
     );
     if entry.focus {
         edit.request_focus();
@@ -388,7 +376,7 @@ fn create_row(
     let focused = edit.has_focus() || edit.lost_focus();
     if focused {
         ui.painter().rect_stroke(
-            edit.rect,
+            field_rect,
             CornerRadius::same(3),
             Stroke::new(1.0, theme.accent),
             egui::StrokeKind::Inside,
@@ -799,7 +787,7 @@ pub fn show_search(
         return out;
     }
     if !state.searched {
-        sidebar::empty(
+        sidebar::empty_near(
             ui,
             if root.is_some() {
                 "Search across the workspace"
@@ -811,7 +799,7 @@ pub fn show_search(
         return out;
     }
     if state.results.is_empty() {
-        sidebar::empty(ui, &format!("No results for “{}”", state.query), theme);
+        sidebar::empty_near(ui, &format!("No results for “{}”", state.query), theme);
         return out;
     }
 
@@ -889,14 +877,13 @@ fn search_field(
     theme: &Theme,
 ) -> FieldOutcome {
     let mut out = FieldOutcome { run: false };
-    const FIELD_H: f32 = 26.0;
     const TOGGLE_W: f32 = 20.0;
 
     ui.add_space(space::S);
     ui.horizontal(|ui| {
         ui.add_space(sidebar::PAD);
         let width = (ui.available_width() - sidebar::PAD).max(80.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_H), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(width, crate::ui::FIELD_H), Sense::hover());
         ui.painter().rect(
             rect,
             CornerRadius::same(space::RADIUS_S),
@@ -920,23 +907,15 @@ fn search_field(
             pos2(rect.left() + 20.0, rect.top()),
             pos2(rect.right() - toggles_w, rect.bottom()),
         );
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(text_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        let edit = child.add(
-            egui::TextEdit::singleline(&mut state.query)
-                .id_salt("workspace-search")
-                .desired_width(text_rect.width())
-                .frame(egui::Frame::NONE)
-                .hint_text(
-                    RichText::new(if has_root { "Search" } else { "Open a folder" })
-                        .size(12.0)
-                        .color(theme.text_faint),
-                )
-                .text_color(theme.text)
-                .margin(vec2(0.0, 2.0)),
+        let edit = crate::ui::input(
+            ui,
+            text_rect,
+            &mut state.query,
+            crate::ui::Field::new("workspace-search", 12.0, theme).hint(if has_root {
+                "Search"
+            } else {
+                "Open a folder"
+            }),
         );
         if state.focus {
             edit.request_focus();

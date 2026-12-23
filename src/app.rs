@@ -101,6 +101,12 @@ pub struct OxiApp {
     nav_moving: bool,
     /// Set when a drag starts on a maximised window: restore, then keep dragging.
     restore_drag: bool,
+    /// The tab the editor last drew, so a tab switch hands that editor the
+    /// keyboard instead of leaving the arrows dead until a click.
+    shown_tab: Option<std::path::PathBuf>,
+    /// Set by a tab click: the editor takes the keyboard next frame, even when
+    /// the tab was already active.
+    want_editor_focus: bool,
     last_agent_rect: egui::Rect,
     last_sidebar_rect: egui::Rect,
     last_terminal_rect: egui::Rect,
@@ -420,6 +426,8 @@ impl OxiApp {
             history: NavHistory::default(),
             nav_moving: false,
             restore_drag: false,
+            shown_tab: None,
+            want_editor_focus: false,
             last_agent_rect: egui::Rect::NOTHING,
             last_sidebar_rect: egui::Rect::NOTHING,
             last_terminal_rect: egui::Rect::NOTHING,
@@ -4049,6 +4057,7 @@ _Exported from OxiCode_
                                 move_other = Some(idx);
                             } else {
                                 self.active = Some(idx);
+                                self.want_editor_focus = true;
                             }
                         }
                     }
@@ -4348,6 +4357,17 @@ _Exported from OxiCode_
             if let Some(image) = self.open[idx].image.as_mut() {
                 crate::ui::image_view::show(ui, image, theme::active());
                 return;
+            }
+            // A tab switch hands the keyboard to the editor that just became
+            // active, the way VS Code does, so the arrows work without a click.
+            let active_path = self.open[idx].buffer.path.clone();
+            if self.shown_tab != active_path {
+                self.shown_tab = active_path;
+                self.open[idx].view.want_focus = true;
+            }
+            if self.want_editor_focus {
+                self.open[idx].view.want_focus = true;
+                self.want_editor_focus = false;
             }
             let out = editor_view::show(ui, &mut self.open[idx], theme::active(), &style);
             if self.open[idx].buffer.dirty {
@@ -5162,11 +5182,13 @@ _Exported from OxiCode_
                                 .color(theme::active().text),
                         );
                         ui.add_space(space::S);
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut value)
-                                .hint_text("Session name")
-                                .desired_width(f32::INFINITY)
-                                .margin(vec2(space::S, 6.0)),
+                        let edit = crate::ui::field(
+                            ui,
+                            ui.available_width(),
+                            &mut value,
+                            crate::ui::Field::new("rename-session", 13.0, theme::active())
+                                .hint("Session name"),
+                            theme::active(),
                         );
                         if self.rename_focus {
                             edit.request_focus();
@@ -5464,11 +5486,13 @@ _Exported from OxiCode_
                                 .color(theme::active().text),
                         );
                         ui.add_space(space::S);
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut value)
-                                .hint_text("Line or line:column")
-                                .desired_width(f32::INFINITY)
-                                .margin(vec2(space::S, 6.0)),
+                        let edit = crate::ui::field(
+                            ui,
+                            ui.available_width(),
+                            &mut value,
+                            crate::ui::Field::new("goto-line", 13.0, theme::active())
+                                .hint("Line or line:column"),
+                            theme::active(),
                         );
                         if edit.gained_focus() || value.is_empty() {
                             edit.request_focus();
@@ -5572,10 +5596,12 @@ _Exported from OxiCode_
                         );
                         ui.add_space(space::M);
                         if prompt.kind == PromptKind::Rename {
-                            let edit = ui.add(
-                                egui::TextEdit::singleline(&mut prompt.value)
-                                    .desired_width(ui.available_width())
-                                    .margin(vec2(space::S, 6.0)),
+                            let edit = crate::ui::field(
+                                ui,
+                                ui.available_width(),
+                                &mut prompt.value,
+                                crate::ui::Field::new("fs-prompt-name", 13.0, theme::active()),
+                                theme::active(),
                             );
                             edit.request_focus();
                             if ui.input(|i| i.key_pressed(egui::Key::Enter))

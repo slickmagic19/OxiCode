@@ -1,4 +1,4 @@
-use egui::{pos2, vec2};
+use egui::pos2;
 use egui::{Align, Color32, CornerRadius, Id, Layout, Margin, RichText, Sense, Stroke, Ui};
 
 use super::{primary_button, secondary_button};
@@ -145,12 +145,14 @@ pub fn show(ctx: &egui::Context, state: &mut AddModelState) {
                                 .color(theme.text_dim),
                         );
                         ui.add_space(space::XS);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut state.api_key)
-                                .hint_text("Optional if the provider needs no key")
-                                .password(true)
-                                .desired_width(f32::INFINITY)
-                                .margin(vec2(space::S, 6.0)),
+                        crate::ui::field(
+                            ui,
+                            ui.available_width(),
+                            &mut state.api_key,
+                            crate::ui::Field::new("add-model-api-key", 13.0, theme)
+                                .hint("Optional if the provider needs no key")
+                                .password(),
+                            theme,
                         );
                         ui.add_space(space::XS);
                         ui.label(
@@ -220,10 +222,11 @@ fn field(ui: &mut Ui, theme: &Theme, label: &str, value: &mut String, hint: &str
             .color(theme.text_dim),
     );
     ui.add_space(space::XS);
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .hint_text(hint)
-            .desired_width(f32::INFINITY)
-            .margin(vec2(space::S, 6.0)),
+    crate::ui::field(
+        ui,
+        ui.available_width(),
+        value,
+        crate::ui::Field::new("add-model-key", 13.0, theme).hint(hint),
+        theme,
     );
 }

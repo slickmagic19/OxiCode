@@ -508,27 +508,11 @@ fn search_row(
     if !st.query.is_empty() {
         text_rect.max.x = clear.left() - 6.0;
     }
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(text_rect)
-            .layout(Layout::left_to_right(egui::Align::Center)),
-    );
-    // No widget margin: the field's own 28 px box is the whole frame, so the
-    // text sits dead centre instead of riding high with a gap underneath.
-    child.spacing_mut().interact_size.y = 18.0;
-    let edit = child.add(
-        egui::TextEdit::singleline(&mut st.query)
-            .id_salt("settings-search")
-            .frame(egui::Frame::NONE)
-            .margin(Vec2::ZERO)
-            .desired_width(text_rect.width())
-            .font(theme::ui_font(13.0))
-            .text_color(theme.text)
-            .hint_text(
-                RichText::new("Search settings")
-                    .size(13.0)
-                    .color(theme.text_faint),
-            ),
+    let edit = crate::ui::input(
+        ui,
+        text_rect,
+        &mut st.query,
+        crate::ui::Field::new("settings-search", 13.0, theme).hint("Search settings"),
     );
     st.focus_search = edit.has_focus();
     if edit.changed() {
@@ -2191,7 +2175,10 @@ fn number_field(
         .ctx()
         .data(|d| d.get_temp::<String>(buf_id))
         .unwrap_or_else(|| format_number(*value, step));
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), crate::ui::FIELD_H),
+        Sense::hover(),
+    );
     ui.painter().rect(
         rect,
         CornerRadius::same(3),
@@ -2199,19 +2186,11 @@ fn number_field(
         Stroke::new(1.0, theme.border),
         StrokeKind::Inside,
     );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(8.0, 0.0)))
-            .layout(Layout::left_to_right(egui::Align::Center)),
-    );
-    let resp = child.add(
-        egui::TextEdit::singleline(&mut buf)
-            .id_salt(buf_id)
-            .frame(egui::Frame::NONE)
-            .desired_width(rect.width() - 16.0)
-            .font(theme::ui_font(13.0))
-            .text_color(theme.text)
-            .align(egui::Align2::LEFT_CENTER),
+    let resp = crate::ui::input(
+        ui,
+        rect.shrink2(vec2(8.0, 0.0)),
+        &mut buf,
+        crate::ui::Field::new("settings-number", 13.0, theme),
     );
     let mut changed = false;
     if resp.changed() {
@@ -2244,7 +2223,10 @@ fn percent_field(
         .ctx()
         .data(|d| d.get_temp::<String>(buf_id))
         .unwrap_or_else(|| format!("{:.0}%", *value));
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), crate::ui::FIELD_H),
+        Sense::hover(),
+    );
     ui.painter().rect(
         rect,
         CornerRadius::same(3),
@@ -2252,18 +2234,11 @@ fn percent_field(
         Stroke::new(1.0, theme.border),
         StrokeKind::Inside,
     );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(8.0, 0.0)))
-            .layout(Layout::left_to_right(egui::Align::Center)),
-    );
-    let resp = child.add(
-        egui::TextEdit::singleline(&mut buf)
-            .id_salt(buf_id)
-            .frame(egui::Frame::NONE)
-            .desired_width(rect.width() - 16.0)
-            .font(theme::ui_font(13.0))
-            .text_color(theme.text),
+    let resp = crate::ui::input(
+        ui,
+        rect.shrink2(vec2(8.0, 0.0)),
+        &mut buf,
+        crate::ui::Field::new("settings-percent", 13.0, theme),
     );
     let mut changed = false;
     if resp.changed() {
@@ -2288,7 +2263,7 @@ fn text_field(
     width: f32,
     hint: &str,
 ) -> bool {
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, crate::ui::FIELD_H), Sense::hover());
     ui.painter().rect(
         rect,
         CornerRadius::same(3),
@@ -2296,22 +2271,15 @@ fn text_field(
         Stroke::new(1.0, theme.border),
         StrokeKind::Inside,
     );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(8.0, 0.0)))
-            .layout(Layout::left_to_right(egui::Align::Center)),
-    );
-    child
-        .add(
-            egui::TextEdit::singleline(buf)
-                .id_salt(id)
-                .frame(egui::Frame::NONE)
-                .desired_width(rect.width() - 16.0)
-                .font(theme::ui_font(12.5))
-                .text_color(theme.text)
-                .hint_text(RichText::new(hint).size(12.5).color(theme.text_disabled)),
-        )
-        .changed()
+    crate::ui::input(
+        ui,
+        rect.shrink2(vec2(8.0, 0.0)),
+        buf,
+        crate::ui::Field::new(id, 12.5, theme)
+            .hint(hint)
+            .hint_color(theme.text_disabled),
+    )
+    .changed()
 }
 
 // ── Small helpers ───────────────────────────────────────────────────────────

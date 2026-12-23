@@ -342,3 +342,43 @@ fn minimum_window_still_fits_all_chrome() {
     let editor_width = 1000.0 - 248.0 - 380.0;
     assert!(editor_width >= 360.0);
 }
+
+/// The field's hint text must sit dead centre in its box: the bug this guards
+/// against is text riding high over a gap underneath.
+#[test]
+fn field_text_sits_centred_in_its_box() {
+    let ctx = context();
+    let size = vec2(800.0, 600.0);
+    let output = frame(&ctx, size, |ui| {
+        ui.add_space(10.0);
+        let _ = oxicode::ui::field(
+            ui,
+            300.0,
+            &mut String::new(),
+            oxicode::ui::Field::new("centred", 13.0, &DARK).hint("Search settings"),
+            &DARK,
+        );
+    });
+    let mut hint = None;
+    for shape in &output.shapes {
+        if let egui::epaint::Shape::Text(text) = &shape.shape {
+            if text.galley.text() == "Search settings" {
+                hint = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
+            }
+        }
+    }
+    let hint = hint.expect("the hint text was painted");
+    let top = 10.0;
+    let box_center = top + oxicode::ui::FIELD_H / 2.0;
+    assert!(
+        (hint.center().y - box_center).abs() <= 0.5,
+        "hint centre {:?} is off the field centre {box_center}",
+        hint.center()
+    );
+    let above = hint.top() - top;
+    let below = top + oxicode::ui::FIELD_H - hint.bottom();
+    assert!(
+        (above - below).abs() <= 0.5,
+        "{above} px above the text but {below} below it"
+    );
+}

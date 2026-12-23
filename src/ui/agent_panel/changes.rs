@@ -394,13 +394,15 @@ fn row(
     );
     let del_x = right - del_g.size().x;
     let add_x = del_x - 6.0 - add_g.size().x;
+    // Both counts share the row's optical centre with the path and the keep /
+    // reject glyphs: a fixed top offset is what left the icons looking low.
     ui.painter().galley(
-        egui::pos2(add_x, rect.center().y - 8.0),
+        egui::pos2(add_x, rect.center().y - add_g.size().y * 0.5),
         add_g,
         fade(theme.green),
     );
     ui.painter().galley(
-        egui::pos2(del_x, rect.center().y - 8.0),
+        egui::pos2(del_x, rect.center().y - del_g.size().y * 0.5),
         del_g,
         fade(theme.red),
     );
@@ -475,5 +477,140 @@ fn row(
     }
     if resp.clicked() && !reviewed {
         actions.push(AgentAction::OpenFile(change.path.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, vec2, Context, RawInput, Rect};
+
+    fn entry(name: &str) -> ChangeEntry {
+        ChangeEntry {
+            path: name.to_string(),
+            name: name.to_string(),
+            ext: "rs".to_string(),
+            letter: 'R',
+            added: 12,
+            removed: 3,
+            state: ChangeState::Applied,
+            kind: ChangeKind::Edit,
+            old: Some("old".into()),
+            new: Some("new".into()),
+            content: None,
+            fp: "fp".into(),
+        }
+    }
+
+    /// Paint the CHANGES block headlessly and hand back every text run it drew.
+    fn painted(reviewed: bool) -> Vec<(String, Rect)> {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        let size = vec2(440.0, 320.0);
+        let mut frame = None;
+        for _ in 0..2 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                ..Default::default()
+            };
+            let mut state = AgentUi::new();
+            let mut actions: Vec<AgentAction> = Vec::new();
+            let list = vec![entry("a.rs")];
+            if reviewed {
+                let key = review_key("s1", &list[0]);
+                state.reviewed.insert(key);
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                section(
+                    ui,
+                    &list,
+                    &mut state,
+                    "s1",
+                    &crate::theme::DARK,
+                    &mut actions,
+                );
+            });
+            out.textures_delta.clear();
+            frame = Some(out);
+        }
+        let mut runs = Vec::new();
+        for shape in &frame.expect("a frame").shapes {
+            if let egui::epaint::Shape::Text(t) = &shape.shape {
+                let text = t.galley.text().to_string();
+                runs.push((text, Rect::from_min_size(t.pos, t.galley.size())));
+            }
+        }
+        runs
+    }
+
+    fn find(runs: &[(String, Rect)], pred: impl Fn(&str) -> bool) -> Vec<&Rect> {
+        runs.iter()
+            .filter(|(text, _)| pred(text))
+            .map(|(_, rect)| rect)
+            .collect()
+    }
+
+    fn is_count(text: &str) -> bool {
+        matches!(
+            text.chars().next(),
+            Some('+') | Some('-') | Some('\u{2212}')
+        )
+    }
+
+    /// A single private-use glyph, which is how every Phosphor icon paints.
+    fn is_glyph(text: &str) -> bool {
+        text.chars().count() == 1 && !text.is_ascii()
+    }
+
+    /// The keep and reject controls live at the row's right edge, past the
+    /// file's +added / -removed counts.
+    fn row_icons(runs: &[(String, Rect)]) -> Vec<&Rect> {
+        find(runs, is_glyph)
+            .into_iter()
+            .filter(|r| r.center().x > 300.0)
+            .collect()
+    }
+
+    #[test]
+    fn keep_and_reject_share_one_center() {
+        let runs = painted(false);
+        let icons = row_icons(&runs);
+        assert_eq!(icons.len(), 2, "expected a keep and a reject in the row");
+        let (a, b) = (icons[0], icons[1]);
+        assert_eq!(a.size(), b.size(), "keep and reject must match in size");
+        assert!(
+            (a.center().y - b.center().y).abs() < 0.01,
+            "keep sits at {:?} but reject at {:?}",
+            a.center(),
+            b.center()
+        );
+        let counts = find(&runs, is_count);
+        assert_eq!(counts.len(), 2, "expected the added and removed counts");
+        for count in counts {
+            assert!(
+                (count.center().y - a.center().y).abs() <= 0.5,
+                "count sits at {:?}, icons at {:?}",
+                count.center(),
+                a.center()
+            );
+        }
+    }
+
+    #[test]
+    fn reviewed_check_shares_the_same_center() {
+        let runs = painted(true);
+        let check = *row_icons(&runs)
+            .into_iter()
+            .next()
+            .expect("the reviewed tick");
+        for count in find(&runs, is_count) {
+            assert!(
+                (count.center().y - check.center().y).abs() <= 0.5,
+                "count sits at {:?}, check at {:?}",
+                count.center(),
+                check.center()
+            );
+        }
     }
 }

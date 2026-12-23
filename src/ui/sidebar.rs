@@ -546,7 +546,17 @@ pub fn style_menu(ui: &mut Ui, theme: &Theme) {
 
 /// Empty view message, centred and quiet.
 pub fn empty(ui: &mut Ui, text: &str, theme: &Theme) {
-    ui.add_space(space::XL);
+    empty_with(ui, text, theme, space::XL);
+}
+
+/// The same note, tucked straight under whatever explains it rather than
+/// floating in the middle of the panel.
+pub fn empty_near(ui: &mut Ui, text: &str, theme: &Theme) {
+    empty_with(ui, text, theme, space::M);
+}
+
+fn empty_with(ui: &mut Ui, text: &str, theme: &Theme, gap: f32) {
+    ui.add_space(gap);
     ui.vertical_centered(|ui| {
         ui.add(
             egui::Label::new(RichText::new(text).size(11.5).color(theme.text_faint))

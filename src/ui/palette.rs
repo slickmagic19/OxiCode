@@ -385,26 +385,24 @@ pub fn show(
                             let (irect, _) =
                                 ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                             icons::paint(ui.painter(), irect, icon, theme.text_faint, 1.3);
-                            let edit = ui.add(
-                                egui::TextEdit::singleline(&mut state.query)
-                                    .id_salt("palette-input")
-                                    .desired_width(panel_w - 92.0)
-                                    .frame(egui::Frame::NONE)
-                                    .hint_text(
-                                        RichText::new(match state.mode {
-                                            PaletteMode::Files => "Search files by name…",
-                                            PaletteMode::Commands => "Run a command…",
-                                            PaletteMode::Symbols => "Go to symbol in this file…",
-                                            PaletteMode::Workspace => {
-                                                "Search symbols across the workspace…"
-                                            }
-                                        })
-                                        .size(14.0)
-                                        .color(theme.text_faint),
-                                    )
-                                    .font(theme::ui_font(14.0))
-                                    .text_color(theme.text)
-                                    .margin(Vec2::new(0.0, 6.0)),
+                            let (field_rect, _) = ui.allocate_exact_size(
+                                vec2((panel_w - 92.0).max(80.0), crate::ui::FIELD_H),
+                                Sense::hover(),
+                            );
+                            let edit = crate::ui::input(
+                                ui,
+                                field_rect,
+                                &mut state.query,
+                                crate::ui::Field::new("palette-input", 14.0, theme).hint(
+                                    match state.mode {
+                                        PaletteMode::Files => "Search files by name…",
+                                        PaletteMode::Commands => "Run a command…",
+                                        PaletteMode::Symbols => "Go to symbol in this file…",
+                                        PaletteMode::Workspace => {
+                                            "Search symbols across the workspace…"
+                                        }
+                                    },
+                                ),
                             );
                             if state.focus {
                                 edit.request_focus();

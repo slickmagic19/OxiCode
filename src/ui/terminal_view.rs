@@ -1,4 +1,4 @@
-use egui::{Margin, RichText, Stroke, Ui, Vec2};
+use egui::{vec2, Margin, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::terminal::Terminal;
 use crate::theme::{self, space, Theme};
@@ -259,15 +259,15 @@ pub fn show(ui: &mut Ui, state: &mut TerminalUi, theme: &Theme) -> TerminalOutco
                             .color(theme.text_dim),
                     );
                     ui.label(RichText::new("> ").font(font.clone()).color(theme.text_dim));
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut term.input)
-                            .id_salt("terminal-input")
-                            .frame(egui::Frame::NONE)
-                            .desired_width((ui.available_width() - 12.0).max(40.0))
-                            .margin(Vec2::new(0.0, 0.0))
-                            .align(egui::Align2::LEFT_CENTER)
-                            .text_color(theme.text)
-                            .font(egui::TextStyle::Monospace),
+                    let (line, _) = ui.allocate_exact_size(
+                        vec2((ui.available_width() - 12.0).max(40.0), 18.0),
+                        Sense::hover(),
+                    );
+                    let edit = crate::ui::input(
+                        ui,
+                        line,
+                        &mut term.input,
+                        crate::ui::Field::new("terminal-input", 12.5, theme).mono(),
                     );
                     if term.focus {
                         edit.request_focus();

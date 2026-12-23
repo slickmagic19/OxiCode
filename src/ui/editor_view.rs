@@ -393,6 +393,9 @@ pub struct ViewState {
     /// kept while Up/Down walk through short or wrapped rows, dropped by any
     /// horizontal move or edit.
     caret_goal: Option<f32>,
+    /// Set when this file becomes the active tab, so the editor takes the
+    /// keyboard the way VS Code does and the arrows work without a click.
+    pub want_focus: bool,
 }
 
 impl Default for ViewState {
@@ -423,6 +426,7 @@ impl Default for ViewState {
             depth_rev: u64::MAX,
             line_depth: Vec::new(),
             caret_goal: None,
+            want_focus: false,
         }
     }
 }
@@ -721,9 +725,13 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         16.0
     };
 
-    let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+    // A stable id per file: the auto id shifts whenever the widgets above the
+    // editor change (a tab opening, a breadcrumb appearing), which dropped
+    // keyboard focus and left the arrow keys doing nothing.
+    let id = ui.make_persistent_id(("editor-keys", file.buffer.path.clone()));
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
     let resp = resp.on_hover_cursor(CursorIcon::Text);
-    let id = resp.id;
     ui.painter().rect_filled(rect, 0.0, theme.bg);
 
     let text_rect = Rect::from_min_max(
@@ -760,9 +768,11 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
     }
 
     let now = ui.input(|i| i.time);
-    let focused = ui.memory(|m| m.has_focus(id));
-    if resp.clicked() || resp.drag_started() {
+    let mut focused = ui.memory(|m| m.has_focus(id));
+    if resp.clicked() || resp.drag_started() || file.view.want_focus {
         ui.memory_mut(|m| m.request_focus(id));
+        file.view.want_focus = false;
+        focused = true;
     }
 
     let line_h = row_h;
@@ -2487,11 +2497,12 @@ fn handle_keys(
                         }
                         touched = true;
                     }
-                    Key::ArrowLeft => {
+                    // Alt+Left/Right is editor history, which the app owns.
+                    Key::ArrowLeft if !alt => {
                         buffer.move_cursor(if cmd { Move::WordLeft } else { Move::Left }, shift);
                         touched = true;
                     }
-                    Key::ArrowRight => {
+                    Key::ArrowRight if !alt => {
                         buffer.move_cursor(if cmd { Move::WordRight } else { Move::Right }, shift);
                         touched = true;
                     }
@@ -2758,14 +2769,14 @@ fn find_bar(
                             1.3,
                         );
                         ui.add_space(20.0);
-                        let edit = ui.add(
-                            egui::TextEdit::singleline(&mut view.find_query)
-                                .id(id.with("input"))
-                                .desired_width(190.0)
-                                .frame(egui::Frame::NONE)
-                                .hint_text(RichText::new("Find").size(12.0).color(theme.text_faint))
-                                .text_color(theme.text)
-                                .font(egui::TextStyle::Monospace),
+                        let (line, _) = ui.allocate_exact_size(vec2(190.0, 20.0), Sense::hover());
+                        let edit = crate::ui::input(
+                            ui,
+                            line,
+                            &mut view.find_query,
+                            crate::ui::Field::new("find-input", 12.0, theme)
+                                .hint("Find")
+                                .mono(),
                         );
                         if view.find_focus {
                             edit.request_focus();
@@ -2844,16 +2855,15 @@ fn find_bar(
                     if view.replace_open {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            let edit = ui.add(
-                                egui::TextEdit::singleline(&mut view.replace_text)
-                                    .id(id.with("replace"))
-                                    .desired_width(190.0)
-                                    .frame(egui::Frame::NONE)
-                                    .hint_text(
-                                        RichText::new("Replace").size(12.0).color(theme.text_faint),
-                                    )
-                                    .text_color(theme.text)
-                                    .font(egui::TextStyle::Monospace),
+                            let (line, _) =
+                                ui.allocate_exact_size(vec2(190.0, 20.0), Sense::hover());
+                            let edit = crate::ui::input(
+                                ui,
+                                line,
+                                &mut view.replace_text,
+                                crate::ui::Field::new("replace-input", 12.0, theme)
+                                    .hint("Replace")
+                                    .mono(),
                             );
                             if view.replace_focus {
                                 edit.request_focus();
@@ -3060,6 +3070,200 @@ target column",
         assert_eq!(buffer.cursor, Pos::new(0, 3));
         vertical_move(&mut buffer, &mut view, None, 8.0, false, false);
         assert_eq!(buffer.cursor, Pos::new(0, 3));
+    }
+
+    fn key_event(key: egui::Key, repeat: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        ctx
+    }
+
+    fn raw(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        }
+    }
+
+    /// Feed key events straight into the editor's key handler.
+    fn run_keys(buffer: &mut Buffer, view: &mut ViewState, events: Vec<egui::Event>) {
+        let ctx = context();
+        let mut out = EditorOutput {
+            save: false,
+            zoom: 0.0,
+            command: None,
+        };
+        let mut frame = ctx.run_ui(raw(events), |ui| {
+            handle_keys(
+                ui,
+                buffer,
+                view,
+                &mut out,
+                KeyMetrics {
+                    view_h: 400.0,
+                    row_h: 18.0,
+                    wrap_w: None,
+                    char_w: 8.0,
+                },
+            );
+        });
+        frame.textures_delta.clear();
+    }
+
+    fn style() -> EditorStyle {
+        EditorStyle {
+            font_size: 13.0,
+            line_numbers: true,
+            show_indents: false,
+            wrap: false,
+            rainbow: false,
+            sticky: 0,
+            indent: None,
+        }
+    }
+
+    /// Draw the real editor widget for one frame, returning its output.
+    fn draw(ctx: &egui::Context, file: &mut OpenFile, events: Vec<egui::Event>) {
+        let theme = crate::theme::DARK;
+        let mut frame = ctx.run_ui(raw(events), |ui| {
+            let _ = show(ui, file, &theme, &style());
+        });
+        frame.textures_delta.clear();
+    }
+
+    #[test]
+    fn held_arrows_move_one_character_per_repeat() {
+        let mut buffer = nav_buffer("abcdefghijklmnop");
+        let mut view = ViewState::default();
+        buffer.set_cursor(Pos::new(0, 4), false);
+        run_keys(
+            &mut buffer,
+            &mut view,
+            vec![key_event(egui::Key::ArrowRight, true); 6],
+        );
+        assert_eq!(buffer.cursor, Pos::new(0, 10), "six held rights");
+        run_keys(
+            &mut buffer,
+            &mut view,
+            vec![key_event(egui::Key::ArrowLeft, true); 3],
+        );
+        assert_eq!(buffer.cursor, Pos::new(0, 7), "three held lefts");
+    }
+
+    #[test]
+    fn alt_arrows_leave_the_caret_for_history_navigation() {
+        let mut buffer = nav_buffer("abcdef");
+        let mut view = ViewState::default();
+        buffer.set_cursor(Pos::new(0, 3), false);
+        let alt_left = egui::Event::Key {
+            key: egui::Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+        };
+        run_keys(&mut buffer, &mut view, vec![alt_left]);
+        assert_eq!(
+            buffer.cursor,
+            Pos::new(0, 3),
+            "Alt+Left is history, not movement"
+        );
+    }
+
+    #[test]
+    fn arrows_cross_line_boundaries_both_ways() {
+        let mut buffer = nav_buffer("first line\nsecond");
+        let mut view = ViewState::default();
+        buffer.set_cursor(Pos::new(0, 10), false);
+        run_keys(
+            &mut buffer,
+            &mut view,
+            vec![key_event(egui::Key::ArrowRight, false)],
+        );
+        assert_eq!(
+            buffer.cursor,
+            Pos::new(1, 0),
+            "right wraps to the next line"
+        );
+        run_keys(
+            &mut buffer,
+            &mut view,
+            vec![key_event(egui::Key::ArrowLeft, false)],
+        );
+        assert_eq!(
+            buffer.cursor,
+            Pos::new(0, 10),
+            "left wraps to the end of the line above"
+        );
+    }
+
+    #[test]
+    fn an_opened_tab_takes_the_keyboard() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("focus.txt")),
+            "abcdef",
+        ));
+        file.view.want_focus = true;
+        // First frame: the editor takes the keyboard without a click.
+        draw(&ctx, &mut file, Vec::new());
+        assert!(!file.view.want_focus, "the request is spent once used");
+        // Second frame: plain arrows move the caret with no click in between.
+        draw(
+            &ctx,
+            &mut file,
+            vec![
+                key_event(egui::Key::ArrowRight, false),
+                key_event(egui::Key::ArrowRight, false),
+            ],
+        );
+        assert_eq!(
+            file.buffer.cursor,
+            Pos::new(0, 2),
+            "arrows reached the editor"
+        );
+        draw(&ctx, &mut file, vec![key_event(egui::Key::ArrowLeft, true)]);
+        assert_eq!(
+            file.buffer.cursor,
+            Pos::new(0, 1),
+            "a held key reached it too"
+        );
+    }
+
+    #[test]
+    fn the_keyboard_stays_with_the_editor_across_redraws() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("stay.txt")),
+            "hello",
+        ));
+        file.view.want_focus = true;
+        draw(&ctx, &mut file, Vec::new());
+        for _ in 0..3 {
+            draw(&ctx, &mut file, Vec::new());
+        }
+        draw(
+            &ctx,
+            &mut file,
+            vec![key_event(egui::Key::ArrowRight, false)],
+        );
+        assert_eq!(file.buffer.cursor, Pos::new(0, 1));
     }
 
     fn tab(name: &str, preview: bool) -> OpenFile {
