@@ -768,7 +768,10 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
     }
 
     let now = ui.input(|i| i.time);
-    let mut focused = ui.memory(|m| m.has_focus(id));
+    // The editor holds the keyboard when it was clicked or a tab made it
+    // active, and also whenever nothing else claims a keyboard: no widget
+    // focused means no text field is being edited, so the arrows belong here.
+    let mut focused = ui.memory(|m| m.has_focus(id) || m.focused().is_none());
     if resp.clicked() || resp.drag_started() || file.view.want_focus {
         ui.memory_mut(|m| m.request_focus(id));
         file.view.want_focus = false;
@@ -1163,6 +1166,18 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         // from the caret does not snap back.
         let caret_moved = view.seen_cursor != Some(buffer.cursor);
         view.seen_cursor = Some(buffer.cursor);
+        if focused {
+            // The blink has to keep animating while the editor holds the
+            // keyboard, and a caret that just moved must be painted now: this
+            // is what made the indicator vanish after an arrow key and stay
+            // gone until something else forced a repaint.
+            let hold = caret_hold(now, view.last_input).max(0.01);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(hold));
+            if caret_moved {
+                ui.ctx().request_repaint();
+            }
+        }
         if (focused || view.reveal) && caret_moved && !on_scrollbar && !user_scrolled {
             let cursor_y = match &wrap {
                 Some(w) => w.tops[buffer.cursor.line.min(w.tops.len().saturating_sub(1))],
@@ -1460,7 +1475,7 @@ fn paint_editor(
                 );
             }
         }
-        if focused && ((now - view.last_input) % 1.15) < 0.68 {
+        if focused && caret_visible(now, view.last_input) {
             let chars = buffer.line_chars(end.line);
             let map = char_map(&chars, 4);
             let x =
@@ -1680,7 +1695,7 @@ fn paint_editor(
 
     // Caret.
     if focused {
-        let blink = ((now - view.last_input) % 1.15) < 0.68;
+        let blink = caret_visible(now, view.last_input);
         if blink {
             let chars = buffer.line_chars(buffer.cursor.line);
             let map = char_map(&chars, 4);
@@ -1969,7 +1984,7 @@ fn paint_wrapped(
         text_painter.galley(pos2(text_rect.left(), top), galley.clone(), theme.text);
 
         if focused && caret.line == line {
-            let blink = ((now - view.last_input) % 1.15) < 0.68;
+            let blink = caret_visible(now, view.last_input);
             if blink {
                 let map = char_map(&chars, 4);
                 let idx = map[caret.col.min(chars.len())];
@@ -2052,7 +2067,7 @@ fn paint_wrapped(
                 }
             }
         }
-        if focused && ((now - view.last_input) % 1.15) < 0.68 {
+        if focused && caret_visible(now, view.last_input) {
             let map = char_map(&chars, 4);
             let idx = map[end.col.min(chars.len())];
             let r = galley.pos_from_cursor(egui::text::CCursor::new(idx));
@@ -2348,6 +2363,38 @@ fn col_of_exp(map: &[usize], target: f32) -> usize {
         }
     }
     best
+}
+
+/// VS Code's caret cadence: solid for half a second after any input, then a
+/// steady blink. A stale `last_input` (nothing typed yet) keeps it solid.
+fn caret_visible(now: f64, last_input: f64) -> bool {
+    const HOLD: f64 = 0.5;
+    const HALF: f64 = 0.53;
+    if last_input < 0.0 {
+        return true;
+    }
+    let since = (now - last_input).max(0.0);
+    since < HOLD || ((since - HOLD) % (HALF * 2.0)) < HALF
+}
+
+/// Seconds until the caret changes visibility, so the blink animates even when
+/// nothing else would wake the app for a repaint.
+fn caret_hold(now: f64, last_input: f64) -> f64 {
+    const HOLD: f64 = 0.5;
+    const HALF: f64 = 0.53;
+    if last_input < 0.0 {
+        return HOLD;
+    }
+    let since = (now - last_input).max(0.0);
+    if since < HOLD {
+        return HOLD - since;
+    }
+    let phase = (since - HOLD) % (HALF * 2.0);
+    if phase < HALF {
+        HALF - phase
+    } else {
+        HALF * 2.0 - phase
+    }
 }
 
 /// How the editor is drawn this frame: key handling needs the row height for
@@ -3142,6 +3189,189 @@ target column",
             let _ = show(ui, file, &theme, &style());
         });
         frame.textures_delta.clear();
+    }
+
+    /// The caret is a thin rect in the accent colour, taller than it is wide.
+    fn caret_rects(frame: &egui::FullOutput) -> Vec<Rect> {
+        let accent = crate::theme::DARK.accent;
+        frame
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Rect(r)
+                    if r.fill == accent && r.rect.width() <= 4.0 && r.rect.height() > 6.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn draw_at(
+        ctx: &egui::Context,
+        file: &mut OpenFile,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let theme = crate::theme::DARK;
+        let mut input = raw(events);
+        input.time = Some(time);
+        let mut frame = ctx.run_ui(input, |ui| {
+            let _ = show(ui, file, &theme, &style());
+        });
+        frame.textures_delta.clear();
+        frame
+    }
+
+    #[test]
+    fn the_caret_stays_solid_after_input_and_then_blinks() {
+        assert!(caret_visible(10.0, 9.9), "solid right after a key");
+        assert!(caret_visible(10.2, 9.9), "still solid inside the hold");
+        assert!(caret_visible(10.6, 9.9), "first blink phase is on");
+        assert!(!caret_visible(11.1, 9.9), "second blink phase is off");
+        assert!(caret_visible(11.7, 9.9), "and back on again");
+        assert!(caret_visible(3.0, -10.0), "a fresh editor shows its caret");
+    }
+
+    #[test]
+    fn the_blink_always_asks_to_be_woken_at_the_next_turn() {
+        for i in 0..200 {
+            let now = i as f64 * 0.07;
+            let hold = caret_hold(now, 1.0);
+            assert!(
+                hold > 0.0 && hold <= 0.531,
+                "hold {hold} at t={now} would stall or spin the blink"
+            );
+        }
+        assert!(caret_hold(1.1, 1.0).abs() < 0.001 + 0.4);
+    }
+
+    #[test]
+    fn an_arrow_key_paints_the_caret_even_after_a_long_idle() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("caret.txt")),
+            "abcdef",
+        ));
+        file.view.want_focus = true;
+        // A first frame, then a big jump in time before the arrow: the old
+        // clock read the blink phase off a stale input and drew nothing.
+        draw_at(&ctx, &mut file, 0.0, Vec::new());
+        let frame = draw_at(
+            &ctx,
+            &mut file,
+            12.0,
+            vec![key_event(egui::Key::ArrowRight, false)],
+        );
+        assert_eq!(
+            file.buffer.cursor,
+            Pos::new(0, 1),
+            "the arrow moved the caret"
+        );
+        assert!(
+            !caret_rects(&frame).is_empty(),
+            "the caret indicator must be painted right after a key"
+        );
+        // And it keeps blinking from there: on again at 0.6s after the key,
+        // off inside the second phase, so the indicator never freezes in one
+        // state the way it did when nothing scheduled the next frame.
+        let on = draw_at(&ctx, &mut file, 12.6, Vec::new());
+        assert!(!caret_rects(&on).is_empty(), "the caret is on at 0.6s");
+        let off = draw_at(&ctx, &mut file, 13.2, Vec::new());
+        assert!(
+            caret_rects(&off).is_empty(),
+            "and off inside the next phase"
+        );
+        let back = draw_at(&ctx, &mut file, 13.8, Vec::new());
+        assert!(!caret_rects(&back).is_empty(), "and back on again");
+    }
+
+    #[test]
+    fn arrows_work_with_nothing_else_holding_the_keyboard() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("free.txt")),
+            "abcdef",
+        ));
+        // No click, no tab activation: the editor is simply the only thing on
+        // screen, so the arrows belong to it.
+        let frame = draw_at(
+            &ctx,
+            &mut file,
+            1.0,
+            vec![
+                key_event(egui::Key::ArrowRight, false),
+                key_event(egui::Key::ArrowRight, false),
+                key_event(egui::Key::ArrowRight, false),
+            ],
+        );
+        assert_eq!(file.buffer.cursor, Pos::new(0, 3));
+        assert!(!caret_rects(&frame).is_empty(), "and the caret is drawn");
+    }
+
+    #[test]
+    fn holding_a_key_keeps_the_caret_solid() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("hold.txt")),
+            "abcdefghijklmnopqrstuvwxyz",
+        ));
+        file.view.want_focus = true;
+        draw_at(&ctx, &mut file, 0.0, Vec::new());
+        // A held key arrives every ~30ms; the caret must never blank out.
+        let mut t = 1.0;
+        for _ in 0..12 {
+            let frame = draw_at(
+                &ctx,
+                &mut file,
+                t,
+                vec![key_event(egui::Key::ArrowRight, true)],
+            );
+            assert!(
+                !caret_rects(&frame).is_empty(),
+                "the caret blanked while the key was held at t={t}"
+            );
+            t += 0.03;
+        }
+        assert_eq!(file.buffer.cursor, Pos::new(0, 12), "twelve repeats landed");
+    }
+
+    #[test]
+    fn the_caret_keeps_blinking_over_time() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("blink.txt")),
+            "abcdef",
+        ));
+        file.view.want_focus = true;
+        draw_at(&ctx, &mut file, 0.0, Vec::new());
+        // One key at t=1.0 sets the clock, then watch three seconds of idling.
+        draw_at(
+            &ctx,
+            &mut file,
+            1.0,
+            vec![key_event(egui::Key::ArrowRight, false)],
+        );
+        // Sample past the solid hold, so this measures the blink itself.
+        let mut states = Vec::new();
+        let mut t = 1.6;
+        while t < 4.6 {
+            let frame = draw_at(&ctx, &mut file, t, Vec::new());
+            states.push(!caret_rects(&frame).is_empty());
+            t += 0.05;
+        }
+        let toggles = states.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(
+            toggles >= 4,
+            "the caret should blink several times in three seconds, saw {toggles} toggles"
+        );
+        let visible = states.iter().filter(|v| **v).count();
+        let share = visible as f32 / states.len() as f32;
+        assert!(
+            (0.4..=0.6).contains(&share),
+            "the caret should be on about half the time, was {share}"
+        );
     }
 
     #[test]
