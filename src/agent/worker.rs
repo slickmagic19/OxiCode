@@ -19,6 +19,9 @@ pub enum Cmd {
     Init {
         root: PathBuf,
         kilo_bin: Option<String>,
+        /// The session this folder was last left on, so switching back reopens
+        /// the same conversation.
+        session: Option<String>,
     },
     Restart,
     NewSession,
@@ -51,6 +54,8 @@ pub enum Ev {
     Status(AgentStatus),
     Connected(bool),
     Sessions(Vec<SessionInfo>),
+    /// A project's sessions are being fetched (folder switch or first load).
+    SessionsLoading,
     Catalog {
         models: Vec<ModelRef>,
         agents: Vec<AgentInfo>,
@@ -128,6 +133,11 @@ struct Worker {
     last_status: Instant,
     last_health: Instant,
     msg_id: u64,
+    /// Session to reopen once the next session list lands.
+    pending_session: Option<String>,
+    /// The session list in hand belongs to a folder we only just opened, so an
+    /// unknown active session must be dropped even when the list is empty.
+    project_fresh: bool,
     busy: RunStatus,
     failed_health: u32,
     signin_bin: Option<PathBuf>,
@@ -160,6 +170,8 @@ impl Worker {
             last_status: Instant::now(),
             last_health: Instant::now(),
             msg_id: 0,
+            pending_session: None,
+            project_fresh: false,
             busy: RunStatus::Idle,
             failed_health: 0,
             signin_bin: None,
@@ -238,10 +250,21 @@ impl Worker {
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Init { root, kilo_bin } => {
+            Cmd::Init {
+                root,
+                kilo_bin,
+                session,
+            } => {
+                let same_binary = self.kilo_bin == kilo_bin;
+                let reuse = self.client.is_some() && same_binary;
                 self.root = Some(root);
                 self.kilo_bin = kilo_bin;
-                self.boot();
+                self.pending_session = session;
+                if reuse {
+                    self.switch_project();
+                } else {
+                    self.boot();
+                }
             }
             Cmd::Restart => {
                 self.stop_server();
@@ -258,9 +281,10 @@ impl Worker {
             Cmd::InstallKilo => self.install_kilo(),
             Cmd::NewSession => self.new_session(),
             Cmd::SelectSession(id) => {
+                // Only the transcript changes; re-listing sessions here would
+                // loop with the UI that selects them.
                 self.active = Some(id);
                 self.dirty = true;
-                self.refresh_sessions_soon();
             }
             Cmd::Send {
                 text,
@@ -415,6 +439,7 @@ impl Worker {
     }
 
     fn boot(&mut self) {
+        self.project_fresh = true;
         self.emit(Ev::Status(AgentStatus::Starting));
         let Some(root) = self.root.clone() else {
             self.emit(Ev::Status(AgentStatus::Offline("No folder open".into())));
@@ -424,9 +449,11 @@ impl Worker {
         self.server = None;
         self.client = None;
 
+        let directory = Some(root.display().to_string());
         if let Ok(url) = std::env::var("OXICODE_KILO_URL") {
             if !url.trim().is_empty() {
-                let client = KiloClient::new(url.clone(), crate::agent::client::auth_from_env());
+                let client = KiloClient::new(url.clone(), crate::agent::client::auth_from_env())
+                    .with_directory(directory.clone());
                 match client.health() {
                     Ok(version) => {
                         self.log(format!("attached to {url}"));
@@ -460,7 +487,8 @@ impl Worker {
             Ok(mut server) => {
                 server.cli_version = String::new();
                 let client =
-                    KiloClient::new(server.base.clone(), crate::agent::client::auth_from_env());
+                    KiloClient::new(server.base.clone(), crate::agent::client::auth_from_env())
+                        .with_directory(directory.clone());
                 self.log(format!(
                     "kilo serve ready on port {} (version {})",
                     server.port, server.version
@@ -481,6 +509,37 @@ impl Worker {
         }
     }
 
+    /// Point the running kernel at another folder. One `kilo serve` process
+    /// serves every project, so a folder switch costs a session fetch, not a
+    /// process restart.
+    fn switch_project(&mut self) {
+        self.pump_stop.store(true, Ordering::Relaxed);
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let client = client.with_directory(Some(root.display().to_string()));
+        self.client = Some(client.clone());
+        self.busy = RunStatus::Idle;
+        self.project_fresh = true;
+        self.active = self.pending_session.take();
+        self.log(format!("switched to {}", root.display()));
+        self.emit(Ev::SessionsLoading);
+        self.pump_stop = Arc::new(AtomicBool::new(false));
+        start_pump(
+            client,
+            self.raw_tx.clone(),
+            self.ev.clone(),
+            self.pump_stop.clone(),
+        );
+        self.refresh_sessions();
+        if self.active.is_some() {
+            self.dirty = true;
+        }
+    }
+
     fn make_log_channel(&self) -> Sender<String> {
         let (tx, rx) = channel::<String>();
         let ev = self.ev.clone();
@@ -496,6 +555,7 @@ impl Worker {
 
     fn after_connect(&mut self) {
         self.pump_stop = Arc::new(AtomicBool::new(false));
+        self.active = self.pending_session.take();
         if let Some(client) = self.client.clone() {
             start_pump(
                 client,
@@ -506,6 +566,7 @@ impl Worker {
         }
         self.fetch_catalog();
         self.fetch_profile();
+        self.emit(Ev::SessionsLoading);
         self.refresh_sessions();
         self.dirty = true;
     }
@@ -553,13 +614,14 @@ impl Worker {
         match client.sessions() {
             Ok(sessions) => {
                 if let Some(active) = &self.active {
-                    if !sessions.iter().any(|s| &s.id == active) {
-                        // The session disappeared (deleted elsewhere).
-                        if !sessions.is_empty() {
-                            self.active = None;
-                        }
+                    if !sessions.iter().any(|s| &s.id == active)
+                        && (self.project_fresh || !sessions.is_empty())
+                    {
+                        // The session is gone, or it belongs to another folder.
+                        self.active = None;
                     }
                 }
+                self.project_fresh = false;
                 self.emit(Ev::Sessions(sessions));
                 self.sessions_dirty = false;
                 self.last_sessions = Instant::now();

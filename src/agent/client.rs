@@ -48,12 +48,31 @@ pub fn auth_from_env() -> Option<String> {
     ))
 }
 
+/// Percent-encode a path for a query string, keeping the separators a
+/// directory name needs to stay one value.
+fn encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                out.push(*byte as char)
+            }
+            b'\\' => out.push_str("%5C"),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct KiloClient {
     pub base: String,
     auth: Option<String>,
     agent: ureq::Agent,
     stream_agent: ureq::Agent,
+    /// The project this client talks to. One `kilo serve` process serves every
+    /// folder once each request names its directory.
+    directory: Option<String>,
 }
 
 impl KiloClient {
@@ -73,11 +92,27 @@ impl KiloClient {
             auth,
             agent: ureq::Agent::new_with_config(config),
             stream_agent: ureq::Agent::new_with_config(stream_config),
+            directory: None,
         }
     }
 
+    /// Point this client at a project folder. Every project-scoped request
+    /// carries it, so switching folders never needs a new server.
+    pub fn with_directory(mut self, directory: Option<String>) -> Self {
+        self.directory = directory.filter(|d| !d.trim().is_empty());
+        self
+    }
+
     fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base, path)
+        let mut url = format!("{}{}", self.base, path);
+        if let Some(dir) = &self.directory {
+            if !path.starts_with("/global") {
+                url.push(if url.contains('?') { '&' } else { '?' });
+                url.push_str("directory=");
+                url.push_str(&encode(dir));
+            }
+        }
+        url
     }
 
     fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
@@ -316,6 +351,22 @@ impl KiloClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_is_a_query_value() {
+        let client = KiloClient::new("http://127.0.0.1:1", None)
+            .with_directory(Some(r"F:\Projects\Oxi Code".into()));
+        assert_eq!(
+            client.url("/session"),
+            "http://127.0.0.1:1/session?directory=F:%5CProjects%5COxi%20Code"
+        );
+        assert_eq!(
+            client.url("/global/health"),
+            "http://127.0.0.1:1/global/health"
+        );
+        let bare = KiloClient::new("http://127.0.0.1:1", None);
+        assert_eq!(bare.url("/session"), "http://127.0.0.1:1/session");
+    }
 
     #[test]
     fn base64_matches_known_vectors() {

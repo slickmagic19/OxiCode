@@ -71,6 +71,9 @@ pub struct Settings {
     pub session_titles: std::collections::HashMap<String, String>,
     pub recent_files: Vec<String>,
     pub pinned_sessions: Vec<String>,
+    /// The chat session last open in each folder, so switching back to a
+    /// folder reopens the conversation it was left on.
+    pub session_by_folder: std::collections::BTreeMap<String, String>,
     pub terminal_height: f32,
     pub terminal_visible: bool,
     pub open_files: Vec<String>,
@@ -120,6 +123,7 @@ fn workspace_owned(key: &str) -> bool {
             | "maximized"
             | "session_titles"
             | "pinned_sessions"
+            | "session_by_folder"
             | "open_files"
             | "active_file"
             | "folded"
@@ -343,6 +347,7 @@ impl Default for Settings {
             session_titles: std::collections::HashMap::new(),
             recent_files: Vec::new(),
             pinned_sessions: Vec::new(),
+            session_by_folder: std::collections::BTreeMap::new(),
             terminal_height: 190.0,
             terminal_visible: true,
             open_files: Vec::new(),

@@ -720,12 +720,21 @@ _Exported from OxiCode_
         }
         self.settings.sidebar_open = self.sidebar_open;
         self.index_pending = false;
+        let session = self
+            .settings
+            .session_by_folder
+            .get(&folder_key(&root))
+            .cloned();
         self.agent_cmd.send(Cmd::Init {
             root: root.clone(),
             kilo_bin: self.settings.kilo_bin.clone(),
+            session: session.clone(),
         });
         self.load_workspace_settings(Some(root.as_path()));
         self.reload_agent();
+        // The folder's own conversation opens as soon as its list lands, so the
+        // panel never flashes another folder's chat.
+        self.agent.active = session;
         // Warm the symbol index so F12 and Ctrl+T answer on the first press.
         self.ensure_workspace_symbols();
         if remember {
@@ -770,14 +779,41 @@ _Exported from OxiCode_
         });
     }
 
-    /// Clear the agent panel back to its boot state, so switching folders
-    /// shows the new workspace's agent immediately instead of the old
-    /// transcript while the kernel restarts underneath.
+    /// Swap the agent panel to another folder's conversations. The kernel
+    /// stays up across a folder switch, so everything about the account, the
+    /// models and the connection survives; only the chat state is replaced,
+    /// and it shows skeletons until the new folder's sessions arrive.
+    /// Record the session this folder is on, so switching back reopens it.
+    fn remember_session(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let Some(active) = self.agent.active.clone() else {
+            return;
+        };
+        let key = folder_key(&root);
+        if self.settings.session_by_folder.get(&key) == Some(&active) {
+            return;
+        }
+        self.settings.session_by_folder.insert(key, active);
+        self.save_user_settings();
+    }
+
     fn reload_agent(&mut self) {
-        self.agent = AgentData::default();
-        self.agent.status = crate::agent::AgentStatus::Starting;
+        let draft = std::mem::take(&mut self.agent_ui.composer);
+        let attachments = std::mem::take(&mut self.agent_ui.attachments);
+        self.agent.sessions.clear();
+        self.agent.messages.clear();
+        self.agent.todos.clear();
+        self.agent.permissions.clear();
+        self.agent.active = None;
+        self.agent.run = crate::agent::RunStatus::Idle;
+        self.agent.sessions_loading = true;
+        self.agent.messages_loading = true;
         self.agent_ui = AgentUi::new();
         self.agent_ui.stick_bottom = true;
+        self.agent_ui.composer = draft;
+        self.agent_ui.attachments = attachments;
     }
 
     fn ensure_index(&mut self) {
@@ -1413,7 +1449,11 @@ _Exported from OxiCode_
                             .or_else(|| self.agent.agents.first().map(|a| a.name.clone()));
                     }
                 }
+                Ev::SessionsLoading => {
+                    self.agent.sessions_loading = true;
+                }
                 Ev::Sessions(sessions) => {
+                    self.agent.sessions_loading = false;
                     self.agent.sessions = sessions;
                     let keep = self
                         .agent
@@ -1427,9 +1467,23 @@ _Exported from OxiCode_
                             self.agent.active = Some(id.clone());
                             self.agent.messages.clear();
                             self.agent.todos.clear();
+                            self.agent.messages_loading = true;
+                            self.agent_cmd.send(Cmd::SelectSession(id));
+                        } else {
+                            self.agent.active = None;
+                            self.agent.messages.clear();
+                            self.agent.todos.clear();
+                            self.agent.messages_loading = false;
+                        }
+                    } else if self.agent.messages.is_empty() {
+                        // The folder's remembered session is still ours: fetch
+                        // its transcript once, not on every list update.
+                        self.agent.messages_loading = true;
+                        if let Some(id) = self.agent.active.clone() {
                             self.agent_cmd.send(Cmd::SelectSession(id));
                         }
                     }
+                    self.remember_session();
                 }
                 Ev::Messages {
                     session,
@@ -1441,6 +1495,7 @@ _Exported from OxiCode_
                     if self.agent.active.as_deref() == Some(session.as_str())
                         || self.agent.active.is_none()
                     {
+                        self.agent.messages_loading = false;
                         let was_busy = self.agent.is_busy();
                         self.agent.messages = messages;
                         self.agent.todos = todos;
@@ -1455,8 +1510,10 @@ _Exported from OxiCode_
                     self.agent.messages.clear();
                     self.agent.todos.clear();
                     self.agent.run = crate::agent::RunStatus::Idle;
+                    self.agent.messages_loading = true;
                     self.agent_cmd.send(Cmd::SelectSession(id));
                     self.pending_session_focus = true;
+                    self.remember_session();
                 }
                 Ev::SessionGone(id) => {
                     if self.agent.active.as_deref() == Some(id.as_str()) {
@@ -1554,11 +1611,15 @@ _Exported from OxiCode_
                     self.agent_cmd.send(Cmd::NewSession);
                 }
                 AgentAction::SelectSession(id) => {
+                    if self.agent.active.as_deref() != Some(id.as_str()) {
+                        self.agent.messages.clear();
+                        self.agent.todos.clear();
+                        self.agent.messages_loading = true;
+                    }
                     self.agent.active = Some(id.clone());
-                    self.agent.messages.clear();
-                    self.agent.todos.clear();
                     self.agent.run = crate::agent::RunStatus::Idle;
                     self.agent_cmd.send(Cmd::SelectSession(id));
+                    self.remember_session();
                 }
                 AgentAction::DeleteSession(id) => self.agent_cmd.send(Cmd::DeleteSession(id)),
                 AgentAction::Refresh => self.agent_cmd.send(Cmd::Refresh),
@@ -6210,21 +6271,29 @@ impl eframe::App for OxiApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.terminal.close();
         crate::recovery::clear();
-        self.settings.open_files = self.settings.open_files.clone();
         self.save_user_settings();
         self.agent_cmd.send(Cmd::Shutdown);
-        std::thread::sleep(Duration::from_millis(400));
-        crate::agent::kilo::cleanup_recorded_servers();
-        if let Some(root) = self.workspace.clone() {
-            crate::agent::kilo::cleanup_orphans(&root);
-            crate::agent::kilo::cleanup_servers_now(&root);
-            crate::agent::kilo::cleanup_kilos_started_within(self.started.elapsed().as_secs());
+        // Leave nothing of ours running: give the worker a moment to close the
+        // kernel, then kill the servers we started by pid. The window closes
+        // within about a second either way, which is also what the updater
+        // waits on before it can replace a locked executable.
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline && crate::agent::kilo::recorded_running() {
+            std::thread::sleep(Duration::from_millis(60));
         }
+        crate::agent::kilo::kill_recorded_servers();
+        crate::agent::kilo::spawn_exit_sweep(self.workspace.clone());
     }
 }
 
 const MAX_TOOL_OUTPUT: usize = 32 * 1024;
 const MAX_TOOL_INPUT: usize = 16 * 1024;
+
+/// The key a folder is remembered under: its full path, forward-slashed so a
+/// path written on either separator finds the same entry.
+fn folder_key(root: &std::path::Path) -> String {
+    root.display().to_string().replace('\\', "/")
+}
 
 fn fmt_tokens(n: f64) -> String {
     if n >= 1_000_000.0 {

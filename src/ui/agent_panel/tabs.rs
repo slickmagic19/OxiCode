@@ -7,7 +7,7 @@
 //! the band never grows a scrollbar and the brand line sits exactly on the
 //! strip's top edge.
 
-use super::style::{hover_fill, icon_button, STRIP_H, TAB_H};
+use super::style::{hover_fill, icon_button, shimmer, STRIP_H, TAB_H};
 use super::{session_label, AgentAction, AgentData, AgentUi};
 use crate::icons::Icon;
 use crate::theme::Theme;
@@ -35,6 +35,31 @@ pub fn strip(
     );
 
     let tabs_w = (width - ACTIONS_W).max(60.0);
+
+    // No sessions in hand yet: two placeholder tabs keep the strip's shape
+    // while the folder's conversations arrive.
+    if data.sessions.is_empty() && data.sessions_loading {
+        let time = ui.input(|i| i.time);
+        let clip = Rect::from_min_size(rect.left_top(), egui::vec2(tabs_w, TAB_H));
+        for (i, w) in [128.0_f32, 96.0].iter().enumerate() {
+            let left = rect.left() + if i == 0 { 0.0 } else { 128.0 };
+            if left > clip.right() {
+                break;
+            }
+            let tab = Rect::from_min_size(Pos2::new(left, rect.top()), Vec2::new(*w, TAB_H));
+            ui.painter().line_segment(
+                [
+                    egui::pos2(tab.right(), tab.top()),
+                    egui::pos2(tab.right(), tab.bottom()),
+                ],
+                Stroke::new(1.0, theme.border_soft),
+            );
+            let bone = Rect::from_center_size(tab.center(), egui::vec2(*w * 0.52, 8.0));
+            shimmer(ui, bone, 4.0, theme, time + i as f64 * 0.35);
+        }
+        ui.ctx().request_repaint();
+    }
+
     let tabs: Vec<(String, bool)> = data
         .sessions
         .iter()

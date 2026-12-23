@@ -234,108 +234,10 @@ pub fn stop_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Kills the child processes this session spawned (Kilo's server and its shell)
-/// so no `bun`/`kilo` process outlives the window.
-pub fn cleanup_orphans(root: &Path) {
-    let _ = root;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let me = std::process::id();
-        let script = format!(
-            "$me={me}; Get-CimInstance Win32_Process |              Where-Object {{ $_.ParentProcessId -eq $me }} |              ForEach-Object {{ taskkill /F /T /PID $_.ProcessId 2>$null }}"
-        );
-        let _ = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &script,
-            ])
-            .creation_flags(0x0800_0000)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = root;
-    }
-}
-
-/// Best-effort sweep of Kilo/bun servers left behind by a previous run of this
-/// workspace (whose parent process has already exited). Runs in the background
-/// at startup so a crash or a force-close never leaks a server heap.
-pub fn cleanup_stale_servers(root: &Path) {
-    let root = root.to_string_lossy().to_string();
-    std::thread::spawn(move || sweep_servers(&root));
-}
-
-/// Kills every `kilo` server started within the last `age_secs` seconds, which
-/// catches servers Kilo detached from our process tree during this session.
-pub fn cleanup_kilos_started_within(age_secs: u64) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let cutoff = age_secs.saturating_add(10);
-        let script = format!(
-            "$cut=(Get-Date).AddSeconds(-{cutoff});              Get-Process kilo -ErrorAction SilentlyContinue |              Where-Object {{ $_.StartTime -gt $cut }} |              ForEach-Object {{ taskkill /F /T /PID $_.Id 2>$null }}"
-        );
-        let _ = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &script,
-            ])
-            .creation_flags(0x0800_0000)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-/// Blocking variant used at exit so no server survives the window closing.
-pub fn cleanup_servers_now(root: &Path) {
-    sweep_servers(&root.to_string_lossy());
-}
-
-fn sweep_servers(root: &str) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let root = root.replace('\'', "''");
-        let script = format!(
-            "$root='{root}'; \
-                 Get-CimInstance Win32_Process | Where-Object {{ \
-                   $_.Name -in @('kilo.exe','bun.exe') -and $_.CommandLine -and \
-                   $_.CommandLine.Contains($root) -and \
-                   -not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue) \
-                 }} | ForEach-Object {{ taskkill /F /T /PID $_.ProcessId 2>$null }}"
-        );
-        let _ = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &script,
-            ])
-            .creation_flags(0x0800_0000)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-fn registry_path() -> std::path::PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .map(std::path::PathBuf::from)
+/// Where the pids of the servers we spawn are remembered across runs.
+fn registry_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("OxiCode").join("servers.txt")
 }
@@ -371,50 +273,250 @@ fn forget_pid(pid: u32) {
     let _ = std::fs::write(&path, out);
 }
 
-/// Kills servers recorded by previous runs (crash or force-close) and clears
-/// the registry. Runs once at startup.
-pub fn cleanup_recorded_servers() {
-    let path = registry_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
+/// Best-effort sweep of Kilo/bun servers left behind by a previous run of this
+/// workspace (whose parent process has already exited). Runs in the background
+/// at startup so a crash or a force-close never leaks a server heap.
+pub fn cleanup_stale_servers(root: &Path) {
+    let root = root.to_string_lossy().to_string();
+    std::thread::spawn(move || sweep_servers(&root));
+}
+
+/// Pids of the servers this app has started and not yet closed, including any
+/// a previous run left behind.
+pub fn recorded_pids() -> Vec<u32> {
+    let Ok(text) = std::fs::read_to_string(registry_path()) else {
+        return Vec::new();
     };
-    let pids: Vec<String> = text
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if pids.is_empty() {
-        return;
+    text.lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .collect()
+}
+
+/// True while any server we started is still running.
+pub fn recorded_running() -> bool {
+    recorded_pids().into_iter().any(pid_alive)
+}
+
+/// Kill the servers we know by pid. `taskkill` is a small native process, so
+/// this never stalls the exit the way a PowerShell sweep can.
+pub fn kill_recorded_servers() {
+    let pids = recorded_pids();
+    let _ = std::fs::write(registry_path(), "");
+    for pid in pids {
+        kill_pid(pid);
     }
-    std::thread::spawn(move || {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let list = pids.join(",");
-            let script = format!(
-                "foreach ($p in @({list})) {{ \
-                   $proc = Get-Process -Id $p -ErrorAction SilentlyContinue; \
-                   if ($proc -and $proc.ProcessName -eq 'kilo') {{ \
-                     taskkill /F /T /PID $p 2>$null | Out-Null \
-                   }} \
-                 }}"
-            );
-            let _ = Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    &script,
-                ])
-                .creation_flags(0x0800_0000)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+}
+
+/// Image name and creation time (seconds since the Unix epoch) of a live pid,
+/// so a recycled pid is never mistaken for a Kilo server we started.
+#[cfg(windows)]
+fn process_created(pid: u32) -> Option<(String, u64)> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn QueryFullProcessImageNameW(
+            process: *mut c_void,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut u64,
+            exit: *mut u64,
+            kernel: *mut u64,
+            user: *mut u64,
+        ) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    // 1601-01-01 to 1970-01-01, in 100 ns ticks.
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut name = [0u16; 512];
+    let mut len = name.len() as u32;
+    let mut creation = 0u64;
+    let (mut exit, mut kernel, mut user) = (0u64, 0u64, 0u64);
+    let named = unsafe { QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut len) } != 0;
+    let timed =
+        unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } != 0;
+    unsafe { CloseHandle(handle) };
+    if !named || !timed {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&name[..len as usize]);
+    let file = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&path)
+        .to_ascii_lowercase();
+    Some((file, creation.saturating_sub(EPOCH_DIFF) / 10_000_000))
+}
+
+#[cfg(not(windows))]
+fn process_created(_pid: u32) -> Option<(String, u64)> {
+    None
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+/// Kill Kilo/bun processes still rooted at `root` whose parent is gone.
+fn sweep_servers(root: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let script = exit_sweep_script(Some(Path::new(root)), None);
+        let path = std::env::temp_dir().join(format!("oxicode-sweep-{}.ps1", std::process::id()));
+        if std::fs::write(&path, &script).is_err() {
+            return;
         }
-        let _ = std::fs::write(registry_path(), "");
-    });
+        let _ = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = std::fs::remove_file(&path);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+    }
+}
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    unsafe { CloseHandle(handle) };
+    true
+}
+
+#[cfg(not(windows))]
+fn pid_alive(_pid: u32) -> bool {
+    false
+}
+
+/// The PowerShell an exit sweep runs: kill Kilo/bun servers still rooted at
+/// our folder whose parent is gone, then clear the pid registry.
+///
+/// Deliberately not age-based: after an update the helper relaunches this app
+/// within seconds, and its brand-new server has to survive the sweep.
+pub fn exit_sweep_script(root: Option<&Path>, script_path: Option<&Path>) -> String {
+    let mut body = String::new();
+    if let Some(root) = root {
+        let root = root.display().to_string().replace('\'', "''");
+        body.push_str(&format!(
+            "Get-CimInstance Win32_Process | Where-Object {{                $_.Name -in @('kilo.exe','bun.exe') -and $_.CommandLine -and                $_.CommandLine.Contains('{root}') -and                -not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue)              }} | ForEach-Object {{ taskkill /F /T /PID $_.ProcessId 2>$null }}; "
+        ));
+    }
+    let registry = registry_path().display().to_string().replace('\'', "''");
+    body.push_str(&format!(
+        "Remove-Item -LiteralPath '{registry}' -Force -ErrorAction SilentlyContinue; "
+    ));
+    if let Some(path) = script_path {
+        let own = path.display().to_string().replace('\'', "''");
+        body.push_str(&format!(
+            "Remove-Item -LiteralPath '{own}' -Force -ErrorAction SilentlyContinue; "
+        ));
+    }
+    body
+}
+
+/// One last sweep for anything Kilo detached from our process tree, run by the
+/// service host so it survives this process exiting.
+pub fn spawn_exit_sweep(root: Option<PathBuf>) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let path = std::env::temp_dir().join(format!("oxicode-sweep-{}.ps1", std::process::id()));
+        let script = exit_sweep_script(root.as_deref(), Some(&path));
+        if std::fs::write(&path, script).is_err() {
+            return;
+        }
+        let cim = format!(
+            "Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \"{}\"'}} | Out-Null",
+            path.display().to_string().replace('\'', "''")
+        );
+        let _ = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &cim,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+    }
+}
+
+/// Kills servers recorded by previous runs (crash or force-close). Only a
+/// process that is still a kilo/bun older than a minute can be one of those:
+/// pids get recycled, and a fresh server of our own must never be the target.
+pub fn cleanup_recorded_servers() {
+    let pids = recorded_pids();
+    let _ = std::fs::write(registry_path(), "");
+    let now = now_secs();
+    for pid in pids {
+        let Some((name, created)) = process_created(pid) else {
+            continue;
+        };
+        let leftover = name == "kilo.exe" || name == "bun.exe" || name == "kilo";
+        if leftover && now.saturating_sub(created) > 60 {
+            kill_pid(pid);
+        }
+    }
 }
 
 /// Windows Job Object with KILL_ON_JOB_CLOSE. Every Kilo server we spawn is
@@ -619,6 +721,30 @@ mod tests {
         let p = platform_dir();
         assert!(p.starts_with("windows-") || p.starts_with("linux-") || p.starts_with("darwin-"));
         assert!(p.contains('-'));
+    }
+
+    #[test]
+    fn exit_sweep_kills_by_root_and_pid() {
+        let script = exit_sweep_script(
+            Some(Path::new("F:/Projects/OxiCode")),
+            Some(Path::new("C:/tmp/oxicode-sweep-1.ps1")),
+        );
+        assert!(script.contains("taskkill /F /T /PID"));
+        assert!(script.contains("CommandLine.Contains('F:/Projects/OxiCode')"));
+        assert!(script.contains("servers.txt"));
+        assert!(
+            script.contains("oxicode-sweep-1.ps1"),
+            "the sweep removes itself"
+        );
+        assert!(
+            !script.contains("StartTime"),
+            "no age rule: a relaunched app's fresh server must survive"
+        );
+        let bare = exit_sweep_script(None, None);
+        assert!(
+            !bare.contains("CommandLine.Contains"),
+            "no root, no root rule"
+        );
     }
 
     #[test]

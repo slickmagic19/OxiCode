@@ -176,6 +176,38 @@ fn ext_colors(ext: &str, theme: &Theme) -> (Color32, Color32) {
 }
 
 /// Uppercase section label ("CHANGES", "TODOS").
+/// One loading bone: a soft block with a highlight sweeping across it, used
+/// while a folder's sessions and transcript are fetched.
+pub fn shimmer(ui: &Ui, rect: egui::Rect, radius: f32, theme: &Theme, time: f64) {
+    if rect.width() < 1.0 || rect.height() < 1.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(
+        rect,
+        CornerRadius::same(radius.clamp(0.0, 255.0) as u8),
+        theme.surface_hi,
+    );
+    let band = (rect.width() * 0.7).max(28.0);
+    let phase = ((time * 0.5) % 1.0) as f32;
+    let x = rect.left() - band + (rect.width() + band) * phase;
+    let hi = theme.text_dim.gamma_multiply(0.13);
+    let mut mesh = egui::Mesh::default();
+    let idx = mesh.vertices.len() as u32;
+    for (dx, color) in [
+        (0.0, Color32::TRANSPARENT),
+        (band * 0.5, hi),
+        (band, Color32::TRANSPARENT),
+    ] {
+        mesh.colored_vertex(egui::pos2(x + dx, rect.top()), color);
+        mesh.colored_vertex(egui::pos2(x + dx, rect.bottom()), color);
+    }
+    for tri in [[0, 2, 3], [0, 3, 1], [2, 4, 5], [2, 5, 3]] {
+        mesh.add_triangle(idx + tri[0], idx + tri[1], idx + tri[2]);
+    }
+    painter.add(mesh);
+}
+
 pub fn section_label(ui: &mut Ui, text: &str, theme: &Theme) {
     ui.label(
         RichText::new(text.to_uppercase())

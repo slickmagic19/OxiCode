@@ -252,6 +252,10 @@ pub fn body(
     width: f32,
     actions: &mut Vec<AgentAction>,
 ) {
+    if data.messages.is_empty() && data.messages_loading {
+        loading_state(ui, data, theme, width);
+        return;
+    }
     if data.messages.is_empty() && data.ready() {
         empty_state(ui, state, theme, width);
         return;
@@ -289,6 +293,38 @@ pub fn body(
     if data.run != RunStatus::Idle {
         working_row(ui, data, theme, width);
     }
+}
+
+/// The transcript before a folder's conversation arrives: the shape of a turn
+/// pair in bones, with a highlight sweeping through them.
+fn loading_state(ui: &mut Ui, data: &AgentData, theme: &Theme, width: f32) {
+    let time = ui.input(|i| i.time);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    ui.add_space(18.0);
+    let label = if data.sessions_loading {
+        "Loading conversations…"
+    } else {
+        "Loading conversation…"
+    };
+    ui.horizontal(|ui| {
+        ui.add_space(2.0);
+        ui.label(egui::RichText::new(label).size(11.5).color(theme.text_dim));
+    });
+    ui.add_space(14.0);
+    let bones: [(f32, f32, f32); 5] = [
+        (0.34, 34.0, 9.0),
+        (0.86, 13.0, 7.0),
+        (0.66, 13.0, 7.0),
+        (0.78, 13.0, 7.0),
+        (0.48, 13.0, 7.0),
+    ];
+    for (i, (frac, h, radius)) in bones.iter().enumerate() {
+        let w = width * frac;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w.min(width), *h), Sense::hover());
+        super::style::shimmer(ui, rect, *radius, theme, time + i as f64 * 0.22);
+        ui.add_space(if i == 0 { 16.0 } else { 8.0 });
+    }
+    ui.ctx().request_repaint();
 }
 
 /// What the agent is doing right now, in the fewest words that fit.

@@ -72,6 +72,10 @@ pub struct AgentData {
     /// Signed-in Kilo account, when there is one.
     pub profile: Option<crate::agent::types::Profile>,
     pub titles: HashMap<String, String>,
+    /// A folder's session list is on its way.
+    pub sessions_loading: bool,
+    /// The open session's transcript is on its way.
+    pub messages_loading: bool,
 }
 
 impl Default for AgentData {
@@ -93,6 +97,8 @@ impl Default for AgentData {
             installing: false,
             profile: None,
             titles: HashMap::new(),
+            sessions_loading: false,
+            messages_loading: false,
         }
     }
 }
@@ -795,11 +801,6 @@ fn todos_section(ui: &mut Ui, data: &AgentData, state: &mut AgentUi, theme: &The
 
 fn ui_state_card(ui: &mut Ui, data: &AgentData, theme: &Theme, actions: &mut Vec<AgentAction>) {
     let width = ui.available_width();
-    let msg = match &data.status {
-        AgentStatus::Offline(m) => m.clone(),
-        AgentStatus::Starting => "Starting the Kilo Code kernel…".into(),
-        AgentStatus::Ready { .. } => String::new(),
-    };
     if data.signin.waiting || data.signin.error.is_some() {
         egui::Frame::new()
             .fill(theme.surface)
@@ -847,155 +848,41 @@ fn ui_state_card(ui: &mut Ui, data: &AgentData, theme: &Theme, actions: &mut Vec
             });
         return;
     }
-    if !data.ready() {
-        boot_state(ui, width, theme, data, &msg, actions);
+    // A starting kernel draws nothing here: the panel is already showing the
+    // loading bones, and a second animated placeholder only competes with them.
+    if let AgentStatus::Offline(msg) = &data.status {
+        offline_card(ui, width, theme, msg, actions);
     }
 }
 
-/// The panel before the kernel answers: a centred mark, the current step, a
-/// hairline progress sweep and the boot steps, or the same card in its error
-/// dress when the kernel never arrives.
-fn boot_state(
-    ui: &mut Ui,
-    width: f32,
-    theme: &Theme,
-    data: &AgentData,
-    msg: &str,
-    actions: &mut Vec<AgentAction>,
-) {
-    let starting = matches!(data.status, AgentStatus::Starting);
-    let busy = data.is_busy();
-    let now = ui.input(|i| i.time) as f32;
-
-    let body = egui::Frame::new()
+/// The kernel never arrived: what happened, and the one button that retries.
+fn offline_card(ui: &mut Ui, width: f32, theme: &Theme, msg: &str, actions: &mut Vec<AgentAction>) {
+    egui::Frame::new()
         .fill(theme.surface)
         .stroke(Stroke::new(1.0, theme.border))
         .corner_radius(CornerRadius::same(theme::space::RADIUS_L))
-        .inner_margin(Margin::symmetric(18, 20))
+        .inner_margin(Margin::symmetric(18, 16))
         .show(ui, |ui| {
             ui.set_width(width - 36.0);
-            ui.vertical_centered(|ui| {
-                // Mark: the orbit ring turns while the kernel boots.
-                let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(52.0), Sense::hover());
-                let tile = egui::Rect::from_center_size(mark.center(), egui::Vec2::splat(44.0));
-                ui.painter()
-                    .rect_filled(tile, CornerRadius::same(12), theme.surface_hi);
-                ui.painter().rect_stroke(
-                    tile,
-                    CornerRadius::same(12),
-                    Stroke::new(1.0, theme.border_strong),
-                    egui::StrokeKind::Inside,
-                );
-                let ring = egui::Rect::from_center_size(mark.center(), egui::Vec2::splat(22.0));
-                let tint = if starting || busy {
-                    theme.accent
-                } else {
-                    theme.yellow
-                };
-                ui.painter().circle_stroke(
-                    ring.center(),
-                    ring.width() * 0.5,
-                    Stroke::new(1.2, theme.border_strong),
-                );
-                if starting || busy {
-                    let angle = (now * 1.9) % std::f32::consts::TAU;
-                    let dot =
-                        ring.center() + egui::vec2(angle.cos(), angle.sin()) * (ring.width() * 0.5);
-                    ui.painter().circle_filled(dot, 3.0, tint);
-                    ui.painter()
-                        .circle_filled(ring.center(), 3.2, tint.gamma_multiply(0.55));
-                    ui.ctx().request_repaint();
-                } else {
-                    icons::show(ui, Icon::Warning, 18.0, tint);
-                }
-
-                ui.add_space(14.0);
-                let title = if starting {
-                    "Starting the agent"
-                } else if busy {
-                    "Connecting to Kilo"
-                } else {
-                    "Agent not connected"
-                };
+            ui.horizontal(|ui| {
+                icons::show(ui, Icon::Warning, 16.0, theme.yellow);
+                ui.add_space(2.0);
                 ui.label(
-                    egui::RichText::new(title)
-                        .font(theme::ui_medium(13.5))
+                    egui::RichText::new("Agent not connected")
+                        .font(theme::ui_medium(12.5))
                         .color(theme.text),
                 );
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(egui::RichText::new(msg).size(11.5).color(theme.text_dim))
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
-
-                if starting || busy {
-                    ui.add_space(16.0);
-                    let (track, _) = ui.allocate_exact_size(
-                        egui::vec2((width - 36.0).min(220.0), 3.0),
-                        Sense::hover(),
-                    );
-                    ui.painter().rect_filled(track, 2.0, theme.border_soft);
-                    let phase = (now * 0.55) % 1.0;
-                    let eased = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
-                    let w = track.width() * 0.34;
-                    let x = track.left() + eased * (track.width() - w);
-                    let sweep = egui::Rect::from_min_size(
-                        egui::pos2(x, track.top()),
-                        egui::vec2(w, track.height()),
-                    );
-                    ui.painter().rect_filled(sweep, 2.0, theme.accent);
-                    ui.ctx().request_repaint();
-                }
-
-                ui.add_space(16.0);
-                boot_steps(ui, theme, data, starting || busy);
-
-                ui.add_space(14.0);
-                if style::small_button(ui, "Restart kernel", theme, true).clicked() {
-                    actions.push(AgentAction::Restart);
-                }
             });
-        });
-    let _ = body;
-}
-
-/// Workspace → kernel → ready, so the wait has a shape instead of a spinner.
-fn boot_steps(ui: &mut Ui, theme: &Theme, data: &AgentData, running: bool) {
-    let steps = [
-        ("Workspace", true),
-        ("Kernel", data.ready() || data.is_busy()),
-        ("Ready", data.ready()),
-    ];
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let total = ui.available_width();
-        let slot = (total - 24.0) / 3.0;
-        for (idx, (label, done)) in steps.iter().enumerate() {
-            let (cell, _) = ui.allocate_exact_size(egui::vec2(slot, 18.0), Sense::hover());
-            let dot = egui::pos2(cell.left() + 5.0, cell.center().y);
-            let active = *done;
-            if active {
-                ui.painter().circle_filled(dot, 3.2, theme.accent);
-            } else if idx == 1 && running {
-                ui.painter()
-                    .circle_stroke(dot, 3.2, Stroke::new(1.2, theme.accent));
-            } else {
-                ui.painter()
-                    .circle_stroke(dot, 3.2, Stroke::new(1.0, theme.border_strong));
-            }
-            ui.painter().text(
-                egui::pos2(dot.x + 9.0, cell.center().y),
-                egui::Align2::LEFT_CENTER,
-                *label,
-                theme::ui_font(10.5),
-                if active {
-                    theme.text_dim
-                } else {
-                    theme.text_faint
-                },
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(egui::RichText::new(msg).size(11.5).color(theme.text_dim))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
             );
-        }
-    });
+            ui.add_space(10.0);
+            if style::small_button(ui, "Restart kernel", theme, true).clicked() {
+                actions.push(AgentAction::Restart);
+            }
+        });
 }
 
 fn lightbox(ctx: &egui::Context, state: &mut AgentUi, theme: &Theme) {

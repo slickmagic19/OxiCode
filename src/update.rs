@@ -248,12 +248,16 @@ pub fn install_script(exe: &Path, staged: &Path, pid: u32, ack: &Path) -> String
          \x20 try {{ Move-Item -LiteralPath $staged -Destination $exe -Force -ErrorAction Stop }}\r\n\
          \x20 catch {{ Move-Item -LiteralPath $backup -Destination $exe -Force; $swapped = $false }}\r\n\
          }}\r\n\
+         # Restart the editor either way: a failed swap must never leave the
+         # person with no window and no build to launch.
+         for ($i = 0; $i -lt 20; $i++) {{\r\n\
+         \x20 try {{ Start-Process -FilePath $exe -ErrorAction Stop; break }} catch {{ Start-Sleep -Milliseconds 500 }}\r\n\
+         }}\r\n\
          if ($swapped) {{\r\n\
-         \x20 for ($i = 0; $i -lt 20; $i++) {{\r\n\
-         \x20   try {{ Start-Process -FilePath $exe -ErrorAction Stop; break }} catch {{ Start-Sleep -Milliseconds 500 }}\r\n\
-         \x20 }}\r\n\
          \x20 Start-Sleep -Seconds 3\r\n\
          \x20 Remove-Item -LiteralPath $backup -Force\r\n\
+         }} else {{\r\n\
+         \x20 Remove-Item -LiteralPath $staged -Force\r\n\
          }}\r\n\
          Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force\r\n"
     )
@@ -603,6 +607,9 @@ mod tests {
         assert!(script.contains("Remove-Item -LiteralPath $backup -Force"));
         assert!(script.contains("'ready' | Out-File"));
         assert!(script.contains("oxicode-update-4242.ack"));
+        // A failed swap still relaunches the build the person already had.
+        assert!(script.contains("Restart the editor either way"));
+        assert!(script.contains("Remove-Item -LiteralPath $staged -Force"));
     }
 
     #[test]
