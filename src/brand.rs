@@ -6,7 +6,12 @@
 //! Geometry lives in a 0..1 unit square; every constant is a fraction of the
 //! tile, which keeps the mark crisp from 16 px up to the 512 px icon.
 
-use egui::{Color32, CornerRadius, Pos2, Rect, Stroke};
+use egui::{Color32, Pos2, Rect};
+use std::sync::OnceLock;
+
+/// The mark as shipped: rendered once from the geometry below and embedded,
+/// so the window icon and every in-app drawing are the same pixels.
+pub const MARK_PNG: &[u8] = include_bytes!("../assets/brand/oxicode-mark.png");
 
 /// Brand blue, the same accent the panel reserves for focus and the send key.
 pub const ACCENT: Color32 = Color32::from_rgb(0x00, 0x7A, 0xFF);
@@ -17,15 +22,15 @@ pub const TILE_EDGE: Color32 = Color32::from_rgb(0x26, 0x26, 0x30);
 
 /// Tile corner radius.
 pub const TILE_RADIUS: f64 = 0.235;
+/// Width of the tile's hairline edge, as a fraction of the tile.
+pub const TILE_EDGE_W: f64 = 0.012;
 /// Ring centre radius and stroke width.
 pub const RING_R: f64 = 0.30;
 pub const RING_W: f64 = 0.135;
 /// Half-width of the blue segment, in degrees, centred on the right shoulder.
-pub const SEG_HALF_DEG: f64 = 26.0;
-
-fn rad(deg: f64) -> f64 {
-    deg * std::f64::consts::PI / 180.0
-}
+/// A quarter of the ring reads as a deliberate mark down to 16 px; a slimmer
+/// sliver turned into an unreadable blob at panel sizes.
+pub const SEG_HALF_DEG: f64 = 45.0;
 
 /// Distance from a point to the ring's centreline, and the angle in degrees
 /// measured from the right shoulder (positive going down the screen).
@@ -35,10 +40,10 @@ fn polar(x: f64, y: f64) -> (f64, f64) {
     ((dx * dx + dy * dy).sqrt(), dy.atan2(dx).to_degrees())
 }
 
-fn in_tile(x: f64, y: f64) -> bool {
-    let r = TILE_RADIUS;
+fn in_tile_inset(x: f64, y: f64, inset: f64) -> bool {
+    let r = (TILE_RADIUS - inset).max(0.0);
     let (cx, cy) = (0.5, 0.5);
-    let half = 0.5;
+    let half = 0.5 - inset;
     let qx = (x - cx).abs() - (half - r);
     let qy = (y - cy).abs() - (half - r);
     if qx <= 0.0 && qy <= 0.0 {
@@ -48,6 +53,10 @@ fn in_tile(x: f64, y: f64) -> bool {
         return (qx * qx + qy * qy).sqrt() <= r;
     }
     true
+}
+
+fn in_tile(x: f64, y: f64) -> bool {
+    in_tile_inset(x, y, 0.0)
 }
 
 fn in_ring(x: f64, y: f64) -> bool {
@@ -81,6 +90,10 @@ pub fn icon_rgba(size: u32) -> (u32, u32, Vec<u8>) {
                         (ACCENT, 1.0)
                     } else if in_ring(x, y) {
                         (GLYPH, 1.0)
+                    } else if !in_tile_inset(x, y, TILE_EDGE_W) {
+                        // A hairline edge so the tile keeps its silhouette on
+                        // a background as dark as the tile itself.
+                        (TILE_EDGE, 0.55)
                     } else {
                         (TILE, 1.0)
                     };
@@ -104,35 +117,78 @@ pub fn icon_rgba(size: u32) -> (u32, u32, Vec<u8>) {
     (size, size, out)
 }
 
-/// Paints the mark into `rect`: tile, edge, ring, blue segment.
-pub fn draw(painter: &egui::Painter, rect: Rect, glyph: Color32) {
+/// PNG bytes of the mark at `size` square, for regenerating the asset.
+pub fn mark_png(size: u32) -> Vec<u8> {
+    let (w, h, rgba) = icon_rgba(size);
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(&rgba).expect("png data");
+    }
+    out
+}
+
+fn mark_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    static MARK: OnceLock<egui::TextureHandle> = OnceLock::new();
+    MARK.get_or_init(|| {
+        let image = image::load_from_memory(MARK_PNG)
+            .expect("the brand mark is a PNG")
+            .to_rgba8();
+        let size = [image.width() as usize, image.height() as usize];
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+        // Mipmaps: the same 512 px texture is also drawn at ~20 px in the rail,
+        // where plain minification would alias the ring into a jagged blob.
+        ctx.load_texture(
+            "oxicode-mark",
+            pixels,
+            egui::TextureOptions {
+                magnification: egui::TextureFilter::Linear,
+                minification: egui::TextureFilter::Linear,
+                mipmap_mode: Some(egui::TextureFilter::Linear),
+                ..Default::default()
+            },
+        )
+    })
+    .clone()
+}
+
+/// Paints the mark into `rect`: the shipped PNG, scaled to fit.
+pub fn draw(painter: &egui::Painter, rect: Rect, _glyph: Color32) {
+    let texture = mark_texture(painter.ctx());
     let s = rect.width().min(rect.height());
-    let at = |x: f64, y: f64| Pos2::new(rect.left() + (x as f32) * s, rect.top() + (y as f32) * s);
-    let radius = (TILE_RADIUS as f32 * s).round() as u8;
-    painter.rect_filled(rect, CornerRadius::same(radius), TILE);
-    if s >= 12.0 {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(radius),
-            Stroke::new(1.0, TILE_EDGE),
-            egui::StrokeKind::Inside,
-        );
+    let target = Rect::from_center_size(rect.center(), egui::Vec2::splat(s));
+    painter.image(
+        texture.id(),
+        target,
+        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes the shipped mark from the geometry above:
+    /// `OXICODE_WRITE_BRAND=1 cargo test --lib write_brand_mark_png`.
+    #[test]
+    fn write_brand_mark_png() {
+        if std::env::var("OXICODE_WRITE_BRAND").is_err() {
+            return;
+        }
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/brand/oxicode-mark.png");
+        std::fs::write(&path, mark_png(512)).expect("write mark");
     }
-    let ring = Stroke::new((RING_W as f32 * s).max(1.0), glyph);
-    let seg = Stroke::new((RING_W as f32 * s).max(1.0), ACCENT);
-    painter.add(egui::Shape::circle_stroke(
-        rect.center(),
-        RING_R as f32 * s,
-        ring,
-    ));
-    let steps = 12;
-    let mut points = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let deg = -SEG_HALF_DEG + (2.0 * SEG_HALF_DEG) * (i as f64 / steps as f64);
-        points.push(at(
-            0.5 + RING_R * rad(deg).cos(),
-            0.5 + RING_R * rad(deg).sin(),
-        ));
+
+    #[test]
+    fn the_shipped_mark_is_the_geometry() {
+        let image = image::load_from_memory(MARK_PNG).expect("png").to_rgba8();
+        let (w, h, rgba) = icon_rgba(image.width());
+        assert_eq!((w, h), image.dimensions());
+        assert_eq!(&rgba, image.as_raw(), "asset matches the geometry");
     }
-    painter.add(egui::Shape::line(points, seg));
 }

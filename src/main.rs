@@ -27,13 +27,15 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-/// The brand mark, rasterised at 256 px so Windows can scale it for the
-/// taskbar and the alt-tab switcher without it going soft.
+/// The brand mark from the shipped PNG, so the taskbar, alt-tab and the mark
+/// inside the window are the same artwork.
 fn window_icon() -> egui::IconData {
-    let (w, h, rgba) = oxicode::brand::icon_rgba(256);
+    let image = image::load_from_memory(oxicode::brand::MARK_PNG)
+        .expect("the brand mark is a PNG")
+        .to_rgba8();
     egui::IconData {
-        rgba,
-        width: w,
-        height: h,
+        rgba: image.as_raw().clone(),
+        width: image.width(),
+        height: image.height(),
     }
 }
