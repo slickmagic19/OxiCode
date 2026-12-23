@@ -46,6 +46,49 @@ impl Attachment {
             texture: None,
         }
     }
+
+    /// An image the agent can see: decoded, squared off to the provider's
+    /// working size and re-encoded as PNG.
+    pub fn image(name: String, bytes: &[u8]) -> Option<Self> {
+        let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let (w, h) = decoded.dimensions();
+        let (w, h, rgba) =
+            crate::image_util::fit(w, h, decoded.as_raw(), crate::image_util::MAX_EDGE);
+        let png = crate::image_util::encode_png(w, h, &rgba)?;
+        Some(Self {
+            name: if name.to_ascii_lowercase().ends_with(".png") {
+                name
+            } else {
+                format!("{}.png", name.trim_end_matches('.'))
+            },
+            content: String::new(),
+            image: Some(ImageAttachment {
+                width: w,
+                height: h,
+                rgba: std::sync::Arc::new(rgba),
+                png: std::sync::Arc::new(png),
+            }),
+            texture: None,
+        })
+    }
+}
+
+/// Turn a file into an attachment: images become pixels the model can see,
+/// everything text-like is inlined as text.
+pub fn attachment_from_file(path: &std::path::Path) -> Result<Attachment, String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into());
+    let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+    if let Some(image) = Attachment::image(name.clone(), &bytes) {
+        return Ok(image);
+    }
+    let slice = &bytes[..bytes.len().min(128 * 1024)];
+    match std::str::from_utf8(slice) {
+        Ok(text) => Ok(Attachment::text(name, text.to_string())),
+        Err(_) => Err(format!("{name} is not an image or a text file")),
+    }
 }
 
 impl Default for AgentStatus {
@@ -1035,6 +1078,33 @@ mod tests {
             "Greeting and light chat"
         );
         assert_eq!(session_label(""), "New session");
+    }
+
+    #[test]
+    fn an_image_file_becomes_pixels_not_text() {
+        // A 4x4 red PNG on disk must arrive as an image attachment, not as a
+        // "not a text file" error.
+        let dir = std::env::temp_dir().join("oxicode-attach-test");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("shot.png");
+        let rgba: Vec<u8> = (0..16).flat_map(|_| [255u8, 0, 0, 255]).collect();
+        let png = crate::image_util::encode_png(4, 4, &rgba).expect("encode");
+        std::fs::write(&path, png).expect("write png");
+
+        let att = attachment_from_file(&path).expect("attachment");
+        assert!(att.image.is_some(), "a PNG is an image");
+        assert_eq!(att.name, "shot.png");
+        let image = att.image.expect("image");
+        assert_eq!((image.width, image.height), (4, 4));
+        assert!(!image.png.is_empty(), "the agent gets PNG bytes");
+        assert!(att.content.is_empty(), "no text is invented for an image");
+
+        let text_path = dir.join("note.txt");
+        std::fs::write(&text_path, "hello").expect("write text");
+        let text = attachment_from_file(&text_path).expect("text attachment");
+        assert!(text.image.is_none());
+        assert_eq!(text.content, "hello");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

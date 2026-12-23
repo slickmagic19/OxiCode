@@ -1630,27 +1630,9 @@ _Exported from OxiCode_
                 }
                 AgentAction::AttachPaths(paths) => {
                     for path in paths {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "file".into());
-                        match std::fs::read(&path) {
-                            Ok(bytes) => {
-                                let slice = &bytes[..bytes.len().min(128 * 1024)];
-                                match std::str::from_utf8(slice) {
-                                    Ok(text) => self.agent_ui.attachments.push(
-                                        crate::ui::agent_panel::Attachment::text(
-                                            name,
-                                            text.to_string(),
-                                        ),
-                                    ),
-                                    Err(_) => self.toast(
-                                        format!("{name} is not a text file (paste images instead)"),
-                                        true,
-                                    ),
-                                }
-                            }
-                            Err(err) => self.toast(err.to_string(), true),
+                        match crate::ui::agent_panel::attachment_from_file(&path) {
+                            Ok(att) => self.agent_ui.attachments.push(att),
+                            Err(err) => self.toast(err, true),
                         }
                     }
                 }
@@ -1676,23 +1658,10 @@ _Exported from OxiCode_
                         let files = crate::clipboard::files();
                         if !files.is_empty() {
                             for path in files {
-                                let name = path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| "file".into());
-                                if let Ok(bytes) = std::fs::read(&path) {
-                                    let slice = &bytes[..bytes.len().min(128 * 1024)];
-                                    if let Ok(text) = std::str::from_utf8(slice) {
-                                        self.agent_ui.attachments.push(
-                                            crate::ui::agent_panel::Attachment::text(
-                                                name,
-                                                text.to_string(),
-                                            ),
-                                        );
-                                        continue;
-                                    }
+                                if let Ok(att) = crate::ui::agent_panel::attachment_from_file(&path)
+                                {
+                                    self.agent_ui.attachments.push(att);
                                 }
-                                let _ = name;
                             }
                         }
                     }
@@ -1703,25 +1672,9 @@ _Exported from OxiCode_
                         .pick_files()
                     {
                         for path in files {
-                            let name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "file".into());
-                            match std::fs::read(&path) {
-                                Ok(bytes) => {
-                                    let slice = &bytes[..bytes.len().min(128 * 1024)];
-                                    if let Ok(text) = std::str::from_utf8(slice) {
-                                        self.agent_ui.attachments.push(
-                                            crate::ui::agent_panel::Attachment::text(
-                                                name,
-                                                text.to_string(),
-                                            ),
-                                        );
-                                    } else {
-                                        self.toast(format!("{name} is not a text file"), true);
-                                    }
-                                }
-                                Err(err) => self.toast(err.to_string(), true),
+                            match crate::ui::agent_panel::attachment_from_file(&path) {
+                                Ok(att) => self.agent_ui.attachments.push(att),
+                                Err(err) => self.toast(err, true),
                             }
                         }
                     }
@@ -3074,7 +3027,9 @@ _Exported from OxiCode_
             .iter()
             .find(|m| m.provider_id == model.provider_id && m.model_id == model.model_id)
             .map(|m| m.vision)
-            .unwrap_or(false)
+            // A model the catalog has not listed yet is not a model that cannot
+            // see: send the pixels and let the provider decide.
+            .unwrap_or(true)
     }
 
     /// The reasoning variant to send with the next prompt: the saved choice,
