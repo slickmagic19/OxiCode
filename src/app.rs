@@ -6306,6 +6306,9 @@ impl eframe::App for OxiApp {
             self.update_checked = true;
             self.updater.check();
         }
+        if self.api_open && self.api.sync_from_disk() {
+            ctx.request_repaint();
+        }
         if self.api.poll() || self.api.running {
             ctx.request_repaint_after(Duration::from_millis(80));
         }

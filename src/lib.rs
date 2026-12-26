@@ -12,6 +12,7 @@ pub mod highlight;
 pub mod icons;
 pub mod image_util;
 pub mod lang;
+pub mod mcp;
 pub mod model_config;
 pub mod notify;
 pub mod recovery;

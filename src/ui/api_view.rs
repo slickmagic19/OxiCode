@@ -8,7 +8,7 @@ use crate::theme::{self, Theme};
 use crate::ui::{Field, FIELD_H};
 use egui::{pos2, vec2, Align, Align2, CornerRadius, Layout, Rect, Sense, Stroke, Ui};
 
-const LEFT_W: f32 = 216.0;
+const LEFT_W: f32 = 236.0;
 
 /// What the surface asks the app to do after a frame.
 #[derive(Default)]
@@ -17,6 +17,45 @@ pub struct ApiAction {
 }
 
 const REQ_TABS: [&str; 5] = ["Params", "Headers", "Body", "Auth", "Env"];
+
+/// One line of text that stops with an ellipsis at `max_w`, measured in the
+/// font it is painted with so it never runs into the column beside it.
+fn one_line(
+    ui: &Ui,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    max_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_w.max(8.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.ctx().fonts_mut(|f| f.layout_job(job))
+}
+
+/// Paint a laid-out line centred on `center_y` starting at `left`.
+fn paint_line(
+    ui: &Ui,
+    galley: std::sync::Arc<egui::Galley>,
+    left: f32,
+    center_y: f32,
+    color: egui::Color32,
+) {
+    let h = galley.size().y;
+    ui.painter()
+        .galley(pos2(left, center_y - h * 0.5), galley, color);
+}
 
 /// Colour of a verb, the way Thunder Client tints its chips.
 pub fn method_color(method: Method, theme: &Theme) -> egui::Color32 {
@@ -45,7 +84,7 @@ pub fn show(ui: &mut Ui, api: &mut Api, theme: &Theme) -> ApiAction {
     );
     // A narrow editor area (sidebar plus agent panel open) gives the list less
     // room so the request builder keeps enough width to type into.
-    let left_w = if body.width() < 760.0 { 172.0 } else { LEFT_W };
+    let left_w = if body.width() < 760.0 { 186.0 } else { LEFT_W };
     let left = Rect::from_min_max(body.min, pos2(body.left() + left_w, body.bottom()));
     let right = Rect::from_min_max(pos2(left.right(), body.top()), body.max);
     ui.painter().line_segment(
@@ -55,10 +94,10 @@ pub fn show(ui: &mut Ui, api: &mut Api, theme: &Theme) -> ApiAction {
 
     let mut left_ui = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(left.shrink2(vec2(0.0, 8.0)))
+            .max_rect(left.shrink2(vec2(10.0, 10.0)))
             .layout(Layout::top_down(Align::Min)),
     );
-    left_ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+    left_ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     side(&mut left_ui, api, theme);
 
     let mut right_ui = ui.new_child(
@@ -71,18 +110,22 @@ pub fn show(ui: &mut Ui, api: &mut Api, theme: &Theme) -> ApiAction {
     builder(&mut right_ui, api, theme);
     if api.store.env != env_before {
         // Environment edits are worth keeping even before the next send.
-        let _ = api.store.save(&api.path);
+        let _ = api.save_store();
     }
 
     action
 }
 
 fn header(ui: &mut Ui, api: &mut Api, theme: &Theme, rect: Rect, action: &mut ApiAction) {
-    ui.painter().text(
-        pos2(rect.left() + 14.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        "API CLIENT",
+    let eyebrow = ui.painter().layout_no_wrap(
+        "API CLIENT".to_string(),
         theme::ui_medium(11.0),
+        theme.text_dim,
+    );
+    let eyebrow_w = eyebrow.size().x;
+    ui.painter().galley(
+        pos2(rect.left() + 14.0, rect.center().y - eyebrow.size().y * 0.5),
+        eyebrow,
         theme.text_dim,
     );
     let title = if api.current.name.is_empty() {
@@ -95,13 +138,15 @@ fn header(ui: &mut Ui, api: &mut Api, theme: &Theme, rect: Rect, action: &mut Ap
     } else {
         title
     };
-    ui.painter().text(
-        pos2(rect.left() + 100.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        crate::design::ellipsize(&title, (rect.width() - 360.0).max(80.0), 6.4),
+    let title_x = rect.left() + 14.0 + eyebrow_w + 14.0;
+    let title_galley = one_line(
+        ui,
+        &title,
         theme::ui_font(12.5),
         theme.text,
+        rect.right() - 36.0 - title_x,
     );
+    paint_line(ui, title_galley, title_x, rect.center().y, theme.text);
     let close =
         Rect::from_center_size(pos2(rect.right() - 22.0, rect.center().y), vec2(22.0, 22.0));
     let hit = ui.interact(close, ui.scope_id().with("api-close"), Sense::click());
@@ -131,11 +176,11 @@ fn side(ui: &mut Ui, api: &mut Api, theme: &Theme) {
     let width = ui.available_width();
     let mut open_request: Option<Request> = None;
     let mut delete: Option<String> = None;
+    let pad = 4.0;
 
     crate::ui::section_label(ui, "Collections", theme);
-    ui.add_space(4.0);
-    let new_rect = Rect::from_min_size(ui.cursor().min, vec2(width, 24.0));
-    let new_hit = ui.interact(new_rect, ui.scope_id().with("api-new"), Sense::click());
+    ui.add_space(6.0);
+    let (new_rect, new_hit) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
     if new_hit.hovered() {
         ui.painter()
             .rect_filled(new_rect, CornerRadius::same(4), theme.wash(12));
@@ -144,7 +189,7 @@ fn side(ui: &mut Ui, api: &mut Api, theme: &Theme) {
     icons::paint(
         ui.painter(),
         Rect::from_center_size(
-            pos2(new_rect.left() + 14.0, new_rect.center().y),
+            pos2(new_rect.left() + 13.0, new_rect.center().y),
             vec2(12.0, 12.0),
         ),
         Icon::Plus,
@@ -155,21 +200,29 @@ fn side(ui: &mut Ui, api: &mut Api, theme: &Theme) {
         },
         1.2,
     );
-    ui.painter().text(
-        pos2(new_rect.left() + 28.0, new_rect.center().y),
-        Align2::LEFT_CENTER,
+    let new_label = if new_hit.hovered() {
+        theme.text
+    } else {
+        theme.text_dim
+    };
+    let new_galley = one_line(
+        ui,
         "New Request",
         theme::ui_font(12.0),
-        if new_hit.hovered() {
-            theme.text
-        } else {
-            theme.text_dim
-        },
+        new_label,
+        width - 34.0,
+    );
+    paint_line(
+        ui,
+        new_galley,
+        new_rect.left() + 26.0,
+        new_rect.center().y,
+        new_label,
     );
     if new_hit.clicked() {
         api.new_request();
     }
-    ui.add_space(24.0);
+    ui.add_space(12.0);
 
     if api.store.collections.is_empty() {
         ui.label(
@@ -177,19 +230,28 @@ fn side(ui: &mut Ui, api: &mut Api, theme: &Theme) {
                 .size(11.0)
                 .color(theme.text_faint),
         );
+        ui.add_space(4.0);
     }
     for (ci, collection) in api.store.collections.iter().enumerate() {
-        ui.add_space(6.0);
-        ui.painter().text(
-            pos2(ui.cursor().min.x, ui.cursor().min.y + 9.0),
-            Align2::LEFT_CENTER,
-            crate::design::ellipsize(&collection.name, width - 8.0, 6.0),
+        let head = Rect::from_min_size(ui.cursor().min, vec2(width, 18.0));
+        let name_galley = one_line(
+            ui,
+            &collection.name,
             theme::ui_medium(11.5),
             theme.text,
+            width - pad * 2.0,
         );
-        ui.add_space(18.0);
+        paint_line(
+            ui,
+            name_galley,
+            head.left() + pad,
+            head.center().y,
+            theme.text,
+        );
+        ui.allocate_rect(head, Sense::hover());
+        ui.add_space(2.0);
         for request in &collection.requests {
-            let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
             let active = api.current.id == request.id;
             if active || resp.hovered() {
                 ui.painter().rect_filled(
@@ -206,18 +268,20 @@ fn side(ui: &mut Ui, api: &mut Api, theme: &Theme) {
                 ui,
                 theme,
                 request.method,
-                pos2(rect.left() + 4.0, rect.center().y),
+                pos2(rect.left() + pad + 2.0, rect.center().y),
             );
-            let name_x = rect.left() + 56.0;
-            ui.painter().text(
-                pos2(name_x, rect.center().y),
-                Align2::LEFT_CENTER,
-                crate::design::ellipsize(&request.name, rect.width() - 80.0, 6.2),
+            let name_x = rect.left() + pad + 48.0;
+            let name_color = if active { theme.text } else { theme.text_dim };
+            let name_galley = one_line(
+                ui,
+                &request.name,
                 theme::ui_font(11.5),
-                if active { theme.text } else { theme.text_dim },
+                name_color,
+                rect.right() - pad - 22.0 - name_x,
             );
+            paint_line(ui, name_galley, name_x, rect.center().y, name_color);
             let del = Rect::from_center_size(
-                pos2(rect.right() - 12.0, rect.center().y),
+                pos2(rect.right() - pad - 10.0, rect.center().y),
                 vec2(18.0, 18.0),
             );
             let del_hit = ui.interact(
@@ -225,12 +289,16 @@ fn side(ui: &mut Ui, api: &mut Api, theme: &Theme) {
                 ui.scope_id().with(("api-del", ci, &request.id)),
                 Sense::click(),
             );
-            if del_hit.hovered() {
+            if resp.hovered() || del_hit.hovered() {
                 icons::paint(
                     ui.painter(),
                     Rect::from_center_size(del.center(), vec2(11.0, 11.0)),
                     Icon::Trash,
-                    theme.red,
+                    if del_hit.hovered() {
+                        theme.red
+                    } else {
+                        theme.text_faint
+                    },
                     1.1,
                 );
             }
@@ -243,11 +311,12 @@ fn side(ui: &mut Ui, api: &mut Api, theme: &Theme) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
+        ui.add_space(8.0);
     }
 
-    ui.add_space(14.0);
+    ui.add_space(6.0);
     crate::ui::section_label(ui, "History", theme);
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     if api.store.history.is_empty() {
         ui.label(
             egui::RichText::new("Requests you send land here.")
@@ -256,7 +325,7 @@ fn side(ui: &mut Ui, api: &mut Api, theme: &Theme) {
         );
     }
     for (hi, entry) in api.store.history.iter().enumerate() {
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
         if resp.hovered() {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(4), theme.wash(10));
@@ -266,7 +335,7 @@ fn side(ui: &mut Ui, api: &mut Api, theme: &Theme) {
             ui,
             theme,
             entry.method,
-            pos2(rect.left() + 4.0, rect.center().y),
+            pos2(rect.left() + pad + 2.0, rect.center().y),
         );
         let status_color = if entry.status == 0 {
             theme.red
@@ -284,21 +353,34 @@ fn side(ui: &mut Ui, api: &mut Api, theme: &Theme) {
         } else {
             entry.status.to_string()
         };
-        ui.painter().text(
-            pos2(rect.right() - 6.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            status,
-            theme::mono_font(10.5),
+        let status_galley =
+            ui.painter()
+                .layout_no_wrap(status.clone(), theme::mono_font(10.5), status_color);
+        let status_w = status_galley.size().x;
+        let right_edge = rect.right() - pad - 2.0;
+        ui.painter().galley(
+            pos2(
+                right_edge - status_w,
+                rect.center().y - status_galley.size().y * 0.5,
+            ),
+            status_galley,
             status_color,
         );
         let url = entry.url.replace("https://", "").replace("http://", "");
-        ui.painter().text(
-            pos2(rect.left() + 56.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            crate::design::ellipsize(&url, rect.width() - 84.0, 5.8),
+        let url_x = rect.left() + pad + 48.0;
+        let url_color = if resp.hovered() {
+            theme.text
+        } else {
+            theme.text_dim
+        };
+        let url_galley = one_line(
+            ui,
+            &url,
             theme::ui_font(11.0),
-            theme.text_dim,
+            url_color,
+            right_edge - status_w - 8.0 - url_x,
         );
+        paint_line(ui, url_galley, url_x, rect.center().y, url_color);
         if resp.clicked() {
             open_request = Some(entry.request.clone());
         }
@@ -386,40 +468,41 @@ fn builder(ui: &mut Ui, api: &mut Api, theme: &Theme) {
         }
     });
 
-    // Request tabs, Save at the far right.
+    // Request tabs, Save at the far right, over a hairline like the editor's
+    // tab strip.
     let mut switch: Option<usize> = None;
-    ui.horizontal(|ui| {
+    let strip = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        let tab_w = ((width - 104.0) / REQ_TABS.len() as f32).clamp(46.0, 84.0);
         for (i, label) in REQ_TABS.iter().enumerate() {
             let active = api.req_tab == i;
-            let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, 26.0), Sense::click());
-            if active || resp.hovered() {
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius::same(4),
-                    if active {
-                        theme.surface_hi
-                    } else {
-                        theme.wash(8)
-                    },
-                );
+            let galley = ui.painter().layout_no_wrap(
+                label.to_string(),
+                theme::ui_font(12.0),
+                if active { theme.text } else { theme.text_dim },
+            );
+            let tab_w = (galley.size().x + 24.0).max(56.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, 28.0), Sense::click());
+            if resp.hovered() && !active {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(4), theme.wash(8));
             }
+            let color = if active { theme.text } else { theme.text_dim };
+            ui.painter().galley(
+                pos2(
+                    rect.center().x - galley.size().x * 0.5,
+                    rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                color,
+            );
             if active {
                 let line = Rect::from_min_size(
-                    pos2(rect.left() + 8.0, rect.bottom() - 2.0),
-                    vec2(rect.width() - 16.0, 2.0),
+                    pos2(rect.left() + 6.0, rect.bottom() - 2.0),
+                    vec2(rect.width() - 12.0, 2.0),
                 );
                 ui.painter()
                     .rect_filled(line, CornerRadius::same(1), theme.accent);
             }
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                *label,
-                theme::ui_font(if tab_w < 60.0 { 11.0 } else { 12.0 }),
-                if active { theme.text } else { theme.text_dim },
-            );
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -446,9 +529,24 @@ fn builder(ui: &mut Ui, api: &mut Api, theme: &Theme) {
             }
         });
     });
+    ui.painter().line_segment(
+        [
+            pos2(
+                strip.response.rect.left(),
+                strip.response.rect.bottom() + 1.0,
+            ),
+            pos2(
+                strip.response.rect.right(),
+                strip.response.rect.bottom() + 1.0,
+            ),
+        ],
+        Stroke::new(1.0, theme.border_soft),
+    );
 
     if api.save_open {
         save_row(ui, api, theme);
+    } else {
+        ui.add_space(2.0);
     }
 
     // The tab body, sized to leave room for the response.
@@ -482,6 +580,12 @@ fn builder(ui: &mut Ui, api: &mut Api, theme: &Theme) {
         _ => env_tab(&mut body_ui, api, theme),
     }
     ui.allocate_rect(pane, Sense::hover());
+    ui.add_space(12.0);
+    let sep = ui.cursor().min;
+    ui.painter().line_segment(
+        [pos2(sep.x, sep.y), pos2(sep.x + width, sep.y)],
+        Stroke::new(1.0, theme.border_soft),
+    );
     ui.add_space(10.0);
 
     response_pane(ui, api, theme, width);

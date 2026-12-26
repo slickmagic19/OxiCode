@@ -570,11 +570,15 @@ pub struct Api {
     tx: Sender<(u64, Request, Response)>,
     rx: Receiver<(u64, Request, Response)>,
     seq: u64,
+    /// Write time of the store when we last read or wrote it, so a change
+    /// made by the agent over MCP is picked up without a restart.
+    stamp: Option<std::time::SystemTime>,
 }
 
 impl Api {
     pub fn new(path: PathBuf) -> Self {
         let store = Store::load(&path);
+        let stamp = file_stamp(&path);
         let (tx, rx) = channel();
         Self {
             store,
@@ -592,13 +596,39 @@ impl Api {
             tx,
             rx,
             seq: 0,
+            stamp,
         }
     }
 
     pub fn reload(&mut self, path: PathBuf) {
         self.path = path;
         self.store = Store::load(&self.path);
+        self.stamp = file_stamp(&self.path);
         self.saved_in = None;
+    }
+
+    /// Persist the store and remember when we wrote it.
+    pub fn save_store(&mut self) -> Result<(), String> {
+        let result = self.store.save(&self.path);
+        self.stamp = file_stamp(&self.path);
+        result
+    }
+
+    /// Pick up edits another process made to the store (the agent's MCP
+    /// tools). Returns `true` when it reloaded.
+    pub fn sync_from_disk(&mut self) -> bool {
+        let stamp = file_stamp(&self.path);
+        if stamp == self.stamp {
+            return false;
+        }
+        self.stamp = stamp;
+        self.store = Store::load(&self.path);
+        self.saved_in = self
+            .store
+            .collections
+            .iter()
+            .position(|c| c.requests.iter().any(|r| r.id == self.current.id));
+        true
     }
 
     /// Start a fresh request (Thunder Client's "+").
@@ -647,7 +677,7 @@ impl Api {
                 time_ms: response.time_ms,
                 request,
             });
-            let _ = self.store.save(&self.path);
+            let _ = self.save_store();
             self.response = Some(response);
             landed = true;
         }
@@ -695,7 +725,7 @@ impl Api {
             None => self.store.collections[index].requests.push(request),
         }
         self.saved_in = Some(index);
-        self.store.save(&self.path)
+        self.save_store()
     }
 
     /// Delete a saved request by id.
@@ -711,7 +741,7 @@ impl Api {
                 ..Default::default()
             };
         }
-        let _ = self.store.save(&self.path);
+        let _ = self.save_store();
     }
 
     /// Open a saved request in the editor.
@@ -720,6 +750,10 @@ impl Api {
         self.response = None;
         self.saved_in = None;
     }
+}
+
+fn file_stamp(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 /// Default storage location for the workspace: inside `.oxicode`, beside the

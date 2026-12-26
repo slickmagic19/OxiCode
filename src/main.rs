@@ -4,6 +4,12 @@ use oxicode::app::OxiApp;
 use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
+    // `OxiCode mcp` serves the API client to the IDE's agent over stdio; the
+    // same executable is the MCP server Kilo is configured to launch.
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        oxicode::mcp::serve();
+        return Ok(());
+    }
     let settings = oxicode::config::Settings::load();
     let (w, h) = settings
         .window

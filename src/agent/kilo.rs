@@ -635,12 +635,117 @@ mod job {
     }
 }
 
+/// The Kilo CLI's own config file, where its MCP servers are listed.
+fn kilo_config() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("kilo").join("kilo.jsonc"));
+        }
+    }
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("kilo")
+            .join("kilo.jsonc"),
+    )
+}
+
+/// Drop `//` and `/* */` comments so a `kilo.jsonc` can be round-tripped.
+fn strip_jsonc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = ' ';
+                for c in chars.by_ref() {
+                    if prev == '*' && c == '/' {
+                        break;
+                    }
+                    prev = c;
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Register this build as an MCP server in Kilo's config so the agent can
+/// drive the API client (`OxiCode mcp`). Only the one entry is touched.
+pub fn register_api_mcp() {
+    let Some(config) = kilo_config() else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe = exe.to_string_lossy().to_string();
+    let text = std::fs::read_to_string(&config).unwrap_or_else(|_| "{}".to_string());
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&strip_jsonc(&text)) else {
+        return;
+    };
+    let Some(root) = value.as_object_mut() else {
+        return;
+    };
+    let entry = root.entry("mcp").or_insert_with(|| serde_json::json!({}));
+    let Some(mcp) = entry.as_object_mut() else {
+        return;
+    };
+    let command = serde_json::json!([exe, "mcp"]);
+    let current = mcp
+        .get("oxicode-api")
+        .and_then(|v| v.get("command"))
+        .cloned();
+    if current.as_ref() == Some(&command) {
+        return;
+    }
+    mcp.insert(
+        "oxicode-api".into(),
+        serde_json::json!({ "type": "local", "command": command }),
+    );
+    if let Some(parent) = config.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&value) {
+        let _ = std::fs::write(&config, text);
+    }
+}
+
 /// Spawn `kilo serve --port <free> --hostname 127.0.0.1` rooted at `cwd`.
 pub fn start_server(
     bin: &KiloBinary,
     cwd: &Path,
     log: Sender<String>,
 ) -> Result<KiloServer, String> {
+    register_api_mcp();
     let port = free_port();
     let mut cmd = Command::new(&bin.path);
     cmd.args([

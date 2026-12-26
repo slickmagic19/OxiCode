@@ -198,6 +198,18 @@ window. Colors are asserted verbatim, with WCAG contrast checks for text
   shows the URL + code in the agent panel (Open browser / copy), then
   reconnects automatically; **Install Kilo Code** runs the npm install if the
   CLI is missing. The **Kilo Binary** field covers custom installs.
+- **API client** — a Thunder Client–style REST client in the editor area
+  (paper-plane rail view or `Ctrl+Shift+A`): method/URL bar, Params, Headers,
+  Body, Auth and Env tabs, `{{name}}` environment variables, saved
+  Collections, request History and a response pane with status, timing, size,
+  headers and pretty-printed JSON. Requests are stored in `.oxicode/api.json`
+  inside the open folder.
+- **The agent can use the API client.** OxiCode exposes the same store and
+  transport as an MCP server (`OxiCode mcp`, speaking JSON-RPC on stdio) and
+  registers it as `oxicode-api` in the Kilo config when it starts the server,
+  so the agent gets `send_request`, `send_saved`, `save_request`,
+  `list_collections`, `history` and `set_env` tools. What the agent sends
+  lands in the client's History and collections while the pane is open.
 
 **Deliberately left out** (Barang extras that fight "lightweight"): git
 source control, terminal emulator, MCP manager, skills/memory stores, Pomodoro
@@ -259,6 +271,7 @@ instead of spawning its own.
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 | `Ctrl+/` | Toggle line comment |
 | `Ctrl+Alt+N` | New agent session |
+| `Ctrl+Shift+A` | Open the API client |
 | `Enter` / `Shift+Enter` | Send prompt / newline in composer |
 | `Esc` | Stop agent run, close overlays |
 
