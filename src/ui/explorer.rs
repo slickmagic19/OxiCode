@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke, Ui};
 
 use crate::design;
+use crate::file_icons;
 use crate::fs_ops::{self, Entry, SearchHit};
 use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};
@@ -327,15 +328,16 @@ fn create_row(
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     draw_guides(ui, rect, depth, theme);
     let left = rect.left() + sidebar::PAD + depth as f32 * INDENT;
+    let icon = if entry.is_dir {
+        file_icons::for_folder(false, theme)
+    } else {
+        file_icons::for_name(&entry.name)
+    };
     icons::paint(
         ui.painter(),
         egui::Rect::from_center_size(pos2(left + 18.0, rect.center().y), vec2(14.0, 14.0)),
-        if entry.is_dir {
-            Icon::Folder
-        } else {
-            Icon::File
-        },
-        theme.text_dim,
+        icon.icon,
+        icon.color,
         1.1,
     );
 
@@ -449,23 +451,16 @@ fn show_entry(
         );
     }
     let icon_x = left + 18.0;
-    let (icon, color) = if entry.is_dir {
-        (
-            if is_open {
-                Icon::FolderOpen
-            } else {
-                Icon::Folder
-            },
-            theme.text_dim,
-        )
+    let icon = if entry.is_dir {
+        file_icons::for_folder(is_open, theme)
     } else {
-        (Icon::File, file_color(&entry.path, theme))
+        file_icons::for_path(&entry.path)
     };
     icons::paint(
         ui.painter(),
         egui::Rect::from_center_size(pos2(icon_x, rect.center().y), vec2(14.0, 14.0)),
-        icon,
-        color,
+        icon.icon,
+        icon.color,
         1.1,
     );
     let text_x = icon_x + 12.0;
@@ -598,11 +593,12 @@ impl EditorRow<'_> {
             ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
         sidebar::row_background(ui, rect, self.selected, resp.hovered(), theme);
         let x = rect.left() + sidebar::PAD + 18.0;
+        let icon = file_icons::for_path(path);
         icons::paint(
             ui.painter(),
             egui::Rect::from_center_size(pos2(x, rect.center().y), vec2(14.0, 14.0)),
-            Icon::File,
-            file_color(path, theme),
+            icon.icon,
+            icon.color,
             1.1,
         );
         let text_x = x + 12.0;
@@ -703,24 +699,10 @@ impl EditorRow<'_> {
     }
 }
 
-pub fn file_color(path: &Path, theme: &Theme) -> Color32 {
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "rs" => theme.syn_func,
-        "js" | "mjs" | "cjs" | "jsx" => theme.syn_num,
-        "ts" | "tsx" => theme.syn_prop,
-        "json" => theme.syn_type,
-        "md" => theme.syn_str,
-        "toml" | "yaml" | "yml" => theme.syn_kw,
-        "py" => theme.syn_attr,
-        "go" => theme.syn_attr,
-        "html" | "htm" => theme.syn_func,
-        "css" | "scss" => theme.syn_kw,
-        _ => theme.text_faint,
-    }
+/// Color for a file path. Kept as a thin delegate so any caller that only
+/// needs the color shares the file-type icon table.
+pub fn file_color(path: &Path, _theme: &Theme) -> Color32 {
+    file_icons::for_path(path).color
 }
 
 #[derive(Default)]
@@ -1007,11 +989,12 @@ fn file_group(ui: &mut Ui, rel: &str, hits: &[SearchHit], collapsed: bool, theme
         1.0,
     );
     let path = Path::new(rel);
+    let icon = file_icons::for_path(path);
     icons::paint(
         ui.painter(),
         egui::Rect::from_center_size(pos2(x + 20.0, rect.center().y), vec2(13.0, 13.0)),
-        Icon::File,
-        file_color(path, theme),
+        icon.icon,
+        icon.color,
         1.1,
     );
     let name = path
