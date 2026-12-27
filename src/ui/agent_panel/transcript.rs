@@ -270,10 +270,22 @@ pub fn body(
     // The transcript owns its vertical rhythm: no inherited item spacing, so
     // a strip sits right under its card and turns breathe by exactly MSG_GAP.
     ui.spacing_mut().item_spacing.y = 0.0;
+    let mut prev_visible = false;
     for (idx, msg) in data.messages.iter().enumerate() {
-        if idx > 0 {
+        let plan = plans.get(idx).and_then(|p| p.as_ref());
+        let visible = if msg.is_user() {
+            true
+        } else if msg.is_assistant() {
+            turn_visible(msg, plan, idx)
+        } else {
+            false
+        };
+        if visible && prev_visible {
             // Turns already breathe through their own padding; the transcript
-            // only tops that up to the reference 24 px rhythm.
+            // only tops that up to the reference 24 px rhythm. Messages that
+            // paint nothing (the folded tail of a run) must not each add a gap,
+            // or a folded "Worked on N actions" row ends up floating far above
+            // the answer with a band of dead space under it.
             ui.add_space(MSG_GAP);
         }
         if msg.is_user() {
@@ -285,6 +297,9 @@ pub fn body(
             });
         } else if msg.is_assistant() {
             assistant_turn(ui, msg, idx, &plans, state, theme, width, actions);
+        }
+        if visible {
+            prev_visible = true;
         }
         if total == 0 {
             break;
@@ -383,11 +398,13 @@ fn working_row(ui: &mut Ui, data: &AgentData, theme: &Theme, width: f32) {
     let dots = ((now * 2.2) as usize % 4) + 1;
     let text = format!("{label}{}", ".".repeat(dots.min(3)));
     let pulse = 0.78 + 0.22 * ((now * 2.0).sin() * 0.5 + 0.5);
+    let font = crate::theme::ui_font(11.5);
+    let shown = ellipsize_measured(ui, &text, font.clone(), width - 26.0);
     ui.painter().text(
         egui::pos2(center.x + 14.0, center.y),
         egui::Align2::LEFT_CENTER,
-        crate::design::ellipsize(&text, width - 26.0, 5.9),
-        crate::theme::ui_font(11.5),
+        shown,
+        font,
         theme.text_dim.gamma_multiply(pulse),
     );
     ui.ctx().request_repaint();
@@ -729,6 +746,104 @@ fn assistant_turn(
     let _ = actions;
 }
 
+/// Whether `assistant_turn` will paint anything for this message. Folded runs
+/// render their folded row only once and their file card only once, so the
+/// remaining messages in the run are empty and must not contribute gaps.
+fn turn_visible(msg: &Message, plan: Option<&RunPlan>, idx: usize) -> bool {
+    let folded = plan
+        .map(|p| p.steps.len() >= WORKED_ON_MIN)
+        .unwrap_or(false);
+    let files_folded = plan
+        .map(|p| p.files.len() >= FILE_BATCH_MIN)
+        .unwrap_or(false);
+    for group in group_parts(&msg.parts) {
+        match group {
+            Group::Prose(parts) => {
+                if parts.iter().any(|p| !p.text().trim().is_empty()) {
+                    return true;
+                }
+            }
+            Group::Steps(parts) => {
+                if folded {
+                    if plan.map(|p| p.first_step_msg == Some(idx)).unwrap_or(false) {
+                        return true;
+                    }
+                } else if !parts.is_empty() {
+                    return true;
+                }
+            }
+            Group::Files(parts) => {
+                if files_folded {
+                    if plan
+                        .map(|p| p.last_fileop_msg == Some(idx))
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
+                } else if parts.iter().any(|p| file_view(p).is_some()) {
+                    return true;
+                }
+            }
+            Group::Media(_) => return true,
+        }
+    }
+    false
+}
+
+/// Clip a single line to `max_w` using the real glyph widths, so wide titles
+/// and long upper-case commands never run past the panel padding or into the
+/// chevron.
+fn ellipsize_measured(ui: &Ui, text: &str, font: egui::FontId, max_w: f32) -> String {
+    let max_w = max_w.max(12.0);
+    let width_of = |s: &str| -> f32 {
+        ui.painter()
+            .layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    };
+    if width_of(text) <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut cand: String = chars[..mid].iter().collect();
+        cand.push('…');
+        if width_of(&cand) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('…');
+    out
+}
+
+/// Wrapped monospaced block that breaks long unbroken tokens (paths, URLs,
+/// base64 arguments) at the available width instead of bleeding sideways.
+fn wrapped_mono(ui: &mut Ui, text: &str, theme: &Theme, max_w: f32) {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = max_w.max(40.0);
+    job.wrap.break_anywhere = true;
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: crate::theme::mono_font(10.5),
+            color: theme.text_faint,
+            ..Default::default()
+        },
+    );
+    ui.add(
+        egui::Label::new(job)
+            .wrap_mode(egui::TextWrapMode::Wrap)
+            .selectable(true),
+    );
+}
+
 fn message_key(msg: &Message, idx: usize) -> String {
     if msg.info.id.is_empty() {
         format!("m{idx}")
@@ -888,11 +1003,13 @@ fn fold_header(
     // A step row carries no icon of its own: the chevron and the words are
     // enough, and a column of glyphs only made the list read as decoration.
     let text_left = rect.left() + 18.0;
+    let font = crate::theme::ui_font(12.5);
+    let shown = ellipsize_measured(ui, label, font.clone(), rect.right() - text_left - 12.0);
     ui.painter().text(
         egui::pos2(text_left, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        crate::design::ellipsize(label, rect.right() - text_left - 12.0, 6.4),
-        crate::theme::ui_font(12.5),
+        shown,
+        font,
         label_color,
     );
     if resp.hovered() {
@@ -958,11 +1075,13 @@ fn worked_header(
         theme.text_faint,
         1.1,
     );
+    let font = crate::theme::ui_font(13.0);
+    let shown = ellipsize_measured(ui, label, font.clone(), width - 44.0);
     ui.painter().text(
         egui::pos2(rect.left() + 22.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        crate::design::ellipsize(label, width - 40.0, 6.4),
-        crate::theme::ui_font(13.0),
+        shown,
+        font,
         theme.text_dim,
     );
     icons::paint(
@@ -1079,10 +1198,13 @@ fn reasoning_row(
                     _ => {}
                 }
             } else {
-                ui.label(
-                    egui::RichText::new(crate::design::ellipsize(&text, width * 40.0, 5.8))
-                        .size(11.5)
-                        .color(theme.text_faint),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&text)
+                            .size(11.5)
+                            .color(theme.text_faint),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
                 );
                 let mut edit = false;
                 ui.horizontal(|ui| {
@@ -1147,30 +1269,19 @@ fn step_row(ui: &mut Ui, part: &Part, idx: usize, state: &mut AgentUi, theme: &T
                     bottom: 6,
                 })
                 .show(ui, |ui| {
-                    ui.set_width(width - 28.0);
+                    let inner_w = (width - 28.0).max(60.0);
+                    ui.set_width(inner_w);
                     let input = if st.input.is_null() {
                         String::new()
                     } else {
                         serde_json::to_string_pretty(&st.input).unwrap_or_default()
                     };
                     if !input.is_empty() {
-                        ui.label(
-                            egui::RichText::new(crate::design::ellipsize(
-                                &input,
-                                width * 30.0,
-                                6.0,
-                            ))
-                            .font(crate::theme::mono_font(10.5))
-                            .color(theme.text_faint),
-                        );
+                        wrapped_mono(ui, &input, theme, inner_w);
                     }
                     if let Some(out) = st.output.as_ref() {
                         ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(crate::design::ellipsize(out, width * 30.0, 6.0))
-                                .font(crate::theme::mono_font(10.5))
-                                .color(theme.text_faint),
-                        );
+                        wrapped_mono(ui, out, theme, inner_w);
                     }
                 });
         }
@@ -1430,7 +1541,7 @@ fn files_card(ui: &mut Ui, parts: &[&Part], state: &mut AgentUi, theme: &Theme, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::types::RunStatus;
+    use crate::agent::types::{MessageInfo, RunStatus, ToolState};
 
     #[test]
     fn activity_names_the_run_state() {
@@ -1441,5 +1552,202 @@ mod tests {
         assert_eq!(activity(&data), "Retrying the last request");
         data.run = RunStatus::Busy;
         assert_eq!(activity(&data), "Thinking");
+    }
+
+    fn text_part(t: &str) -> Part {
+        Part {
+            kind: "text".into(),
+            text: Some(t.into()),
+            ..Default::default()
+        }
+    }
+
+    fn step_part(call: &str, tool: &str, input: serde_json::Value, out: Option<&str>) -> Part {
+        Part {
+            kind: "tool".into(),
+            tool: Some(tool.into()),
+            call_id: Some(call.into()),
+            state: Some(ToolState {
+                status: "completed".into(),
+                title: None,
+                input,
+                output: out.map(|s| s.to_string()),
+                metadata: serde_json::Value::Null,
+                error: None,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn user(text: &str) -> Message {
+        Message {
+            info: MessageInfo {
+                role: "user".into(),
+                ..Default::default()
+            },
+            parts: vec![text_part(text)],
+        }
+    }
+
+    fn assistant(parts: Vec<Part>) -> Message {
+        Message {
+            info: MessageInfo {
+                role: "assistant".into(),
+                ..Default::default()
+            },
+            parts,
+        }
+    }
+
+    fn data_with(messages: Vec<Message>) -> AgentData {
+        AgentData {
+            messages,
+            ..AgentData::default()
+        }
+    }
+
+    fn render_body(
+        width: f32,
+        data: &AgentData,
+        state: &mut AgentUi,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width + 40.0, 2400.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        let mut actions = Vec::new();
+                        body(ui, data, state, &crate::theme::DARK, width, &mut actions);
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        shapes
+    }
+
+    fn text_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+        let mut out = Vec::new();
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    out.push((t.galley.text().to_string(), shape.visual_bounding_rect()))
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for shape in shapes {
+            walk(&shape.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn long_step_rows_and_expanded_input_stay_inside_the_width() {
+        let wide = format!(
+            "TYPE C:\\USERS\\SUPERIOR\\PROJECTS\\OXICODE\\{}\\BUILD_ARTIFACTS",
+            "W".repeat(90)
+        );
+        let data = data_with(vec![
+            user("Show me the run command."),
+            assistant(vec![
+                step_part(
+                    "call-1",
+                    "bash",
+                    serde_json::json!({ "command": wide }),
+                    Some(&format!(
+                        "{}\n{}",
+                        wide.repeat(2),
+                        "https://example.com/".to_string() + &"x".repeat(160)
+                    )),
+                ),
+                step_part(
+                    "call-2",
+                    "read",
+                    serde_json::json!({ "filePath": "C:\\Users\\Superior\\Projects\\OxiCode\\src\\ui\\agent_panel\\transcript.rs" }),
+                    None,
+                ),
+            ]),
+        ]);
+        for width in [412.0, 300.0] {
+            let mut state = AgentUi::default();
+            // The assistant message is at index 1, so its first step opens.
+            state.open_folds.insert("step:1:call-1".into());
+            let shapes = render_body(width, &data, &mut state);
+            let rects = text_rects(&shapes);
+            assert!(!rects.is_empty(), "nothing painted");
+            for (text, rect) in &rects {
+                assert!(
+                    rect.left() >= -0.5 && rect.right() <= width + 0.5,
+                    "text {text:?} bleeds out of {width}px: {rect:?}"
+                );
+            }
+            assert!(
+                rects.iter().any(|(t, _)| t.contains("BUILD_ARTIFACTS")),
+                "the expanded command was painted"
+            );
+        }
+    }
+
+    #[test]
+    fn folded_worked_row_sits_close_to_its_answer() {
+        let mut parts_msgs: Vec<Message> = Vec::new();
+        for pair in 0..4 {
+            let a = step_part(
+                &format!("c-{}-a", pair),
+                "bash",
+                serde_json::json!({ "command": "cargo test" }),
+                Some("ok"),
+            );
+            let b = step_part(
+                &format!("c-{}-b", pair),
+                "read",
+                serde_json::json!({ "filePath": "src/main.rs" }),
+                None,
+            );
+            parts_msgs.push(assistant(vec![a, b]));
+        }
+        let mut messages = vec![user("Fix it.")];
+        messages.extend(parts_msgs);
+        messages.push(assistant(vec![text_part(
+            "The answer starts right here after the fold.",
+        )]));
+        let data = data_with(messages);
+        let mut state = AgentUi::default();
+        let width = 412.0;
+        let shapes = render_body(width, &data, &mut state);
+        let rects = text_rects(&shapes);
+        let worked = rects
+            .iter()
+            .find(|(t, _)| t.starts_with("Worked on 8 actions"))
+            .expect("worked row");
+        let answer = rects
+            .iter()
+            .find(|(t, _)| t.contains("The answer starts right here"))
+            .expect("answer paragraph");
+        let gap = answer.1.top() - worked.1.bottom();
+        assert!(
+            (4.0..=28.0).contains(&gap),
+            "blank band between folded actions and answer is {gap}px"
+        );
     }
 }

@@ -251,6 +251,10 @@ pub fn parse_inline(text: &str) -> Vec<(String, InlineStyle)> {
     out
 }
 
+fn is_list(block: &Block) -> bool {
+    matches!(block, Block::Bullet { .. } | Block::Number { .. })
+}
+
 pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f32) {
     let content_w = wrap_w.max(120.0);
     ui.set_max_width(content_w);
@@ -258,7 +262,20 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
     for (idx, block) in blocks.iter().enumerate() {
         // Separators hang *between* blocks, never after the last one: a trailing
         // gap would show up as a heavy bottom margin on cards and bubbles.
-        let last = idx + 1 == blocks.len();
+        // Consecutive list items stay tight; every other boundary gets the
+        // same modest gap, so a code block's bottom edge no longer stacks a
+        // frame margin, a trailing spacer and the next block's padding.
+        if idx > 0 {
+            let prev = &blocks[idx - 1];
+            let gap = if is_list(prev) && is_list(block) {
+                0.0
+            } else {
+                space::S
+            };
+            if gap > 0.0 {
+                ui.add_space(gap);
+            }
+        }
         match block {
             Block::Paragraph(p) => {
                 render_inline(ui, p, theme, base_size, Color32::TRANSPARENT, wrap_w);
@@ -270,9 +287,6 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
                     3 => base_size + 1.5,
                     _ => base_size + 0.5,
                 };
-                if idx > 0 {
-                    ui.add_space(space::S);
-                }
                 ui.add(
                     egui::Label::new(
                         RichText::new(text)
@@ -286,9 +300,6 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
                 lang: lang_name,
                 code,
             } => {
-                if idx > 0 {
-                    ui.add_space(2.0);
-                }
                 code_block(ui, lang_name, code, theme, content_w);
             }
             Block::Bullet { indent, text } => {
@@ -351,33 +362,26 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
                     });
             }
             Block::Table { headers, rows } => {
-                if idx > 0 {
-                    ui.add_space(space::S);
-                }
                 table(ui, headers, rows, theme, wrap_w);
-                if !last {
-                    ui.add_space(space::S);
-                }
             }
             Block::Rule => {
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 let (rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 1.0),
                     egui::Sense::hover(),
                 );
                 ui.painter().rect_filled(rect, 0.0, theme.border);
-                ui.add_space(4.0);
+                ui.add_space(2.0);
             }
-        }
-        if matches!(block, Block::Paragraph(_)) && !last {
-            ui.add_space(space::S);
         }
     }
 }
 
-/// Row height shared by every inline run, code included.
+/// Natural row height of body prose at `size`, matching egui's font metrics.
+/// Inline code intentionally leaves `line_height` unset so every run shares
+/// the row's real baseline instead of being centred in a taller custom line.
 pub fn base_row_height(size: f32) -> f32 {
-    (size * 1.55).round()
+    (size * 1.21 * 2.0).round() / 2.0
 }
 
 pub fn render_inline(
@@ -404,9 +408,10 @@ pub fn render_inline(
             InlineStyle::Italic => (font.clone(), theme.text_dim, background),
             InlineStyle::Link => (font.clone(), theme.syn_link, background),
         };
-        // One line height for every run: a taller inline-code box would lift
-        // the snippet off the surrounding baseline.
-        let line_h = base_row_height(base_size);
+        // Leave line_height to the font metrics: the row then takes prose's
+        // natural height and every run (inline code included) sits on the
+        // row's shared baseline. A custom line height centres each font in a
+        // taller box, which dropped code a pixel lower and added dead space.
         job.append(
             &text,
             0.0,
@@ -414,7 +419,6 @@ pub fn render_inline(
                 font_id,
                 color,
                 background: bg,
-                line_height: Some(line_h),
                 italics: style == InlineStyle::Italic,
                 underline: if style == InlineStyle::Link {
                     Stroke::new(1.0, theme.syn_link)
@@ -505,7 +509,6 @@ fn code_block(ui: &mut Ui, lang_name: &str, code: &str, theme: &Theme, width: f3
                         egui::TextFormat {
                             font_id: font.clone(),
                             color: theme::syntax_color(theme, span.tok),
-                            line_height: Some(18.0),
                             ..Default::default()
                         },
                     );
@@ -540,19 +543,22 @@ fn code_block(ui: &mut Ui, lang_name: &str, code: &str, theme: &Theme, width: f3
                     left: space::M as i8,
                     right: space::S as i8,
                     top: 2,
-                    bottom: space::M as i8,
+                    bottom: space::S as i8,
                 })
                 .show(ui, |ui| {
-                    ui.set_max_width(width - 2.0);
+                    ui.set_max_width(width - 20.0);
                     crate::ui::vscroll(ui, ("code", code_id))
                         .max_height(420.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(job).selectable(true));
+                            ui.add(
+                                egui::Label::new(job)
+                                    .wrap_mode(egui::TextWrapMode::Wrap)
+                                    .selectable(true),
+                            );
                         });
                 });
         });
-    ui.add_space(4.0);
 }
 
 fn table(ui: &mut Ui, headers: &[String], rows: &[Vec<String>], theme: &Theme, wrap_w: f32) {
@@ -767,5 +773,139 @@ After",
         let joined: String = runs.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(joined, "a * b and `open");
         assert!(runs.iter().all(|(_, s)| *s == InlineStyle::Plain));
+    }
+
+    fn render_shapes(text: &str, width: f32) -> Vec<egui::epaint::ClippedShape> {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(width + 40.0, 1600.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(width);
+                        render(ui, text, &crate::theme::DARK, 13.0, width);
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        shapes
+    }
+
+    fn text_galleys(shapes: &[egui::epaint::ClippedShape]) -> Vec<std::sync::Arc<egui::Galley>> {
+        let mut out = Vec::new();
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<std::sync::Arc<egui::Galley>>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.clone()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for shape in shapes {
+            walk(&shape.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn inline_code_shares_the_prose_baseline_and_row_height() {
+        let shapes = render_shapes("plain x `x` x tail", 300.0);
+        let galleys = text_galleys(&shapes);
+        let para = galleys
+            .iter()
+            .find(|g| g.text().contains("plain x"))
+            .expect("paragraph galley");
+        let mut code_seen = false;
+        for row in &para.rows {
+            let xs: Vec<_> = row.glyphs.iter().filter(|g| g.chr == 'x').collect();
+            if xs.is_empty() {
+                continue;
+            }
+            let prose_font_height = xs.iter().map(|g| g.font_height).fold(0.0f32, f32::max);
+            for g in &xs {
+                if g.font_height < prose_font_height - 0.1 {
+                    code_seen = true;
+                }
+                assert!(
+                    (g.line_height - g.font_height).abs() <= 0.05,
+                    "inline run uses a custom line height ({} vs font {})",
+                    g.line_height,
+                    g.font_height
+                );
+            }
+            let top = xs.iter().map(|g| g.pos.y).fold(f32::INFINITY, f32::min);
+            let bottom = xs.iter().map(|g| g.pos.y).fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                bottom - top <= 0.25,
+                "inline code sits {}px off the prose baseline",
+                bottom - top
+            );
+            assert!(
+                row.height() <= 17.0,
+                "inline row is {}px tall, taller than prose",
+                row.height()
+            );
+        }
+        assert!(code_seen, "the inline code run was laid out");
+    }
+
+    #[test]
+    fn fenced_code_rows_use_one_compact_line_height() {
+        let text = "```rust\nfn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n```";
+        let shapes = render_shapes(text, 320.0);
+        let galleys = text_galleys(&shapes);
+        let code = galleys
+            .iter()
+            .find(|g| g.text().contains("println!"))
+            .expect("code galley");
+        let heights: Vec<f32> = code.rows.iter().map(|r| r.height()).collect();
+        let lo = heights.iter().cloned().fold(f32::INFINITY, f32::min);
+        let hi = heights.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            hi <= 15.5,
+            "highlighted code rows are too tall: {heights:?}"
+        );
+        assert!(hi - lo <= 0.6, "code rows have mixed heights: {heights:?}");
+        for row in &code.rows {
+            for g in &row.glyphs {
+                assert!(
+                    (g.line_height - g.font_height).abs() <= 0.05,
+                    "code span uses a custom line height ({} vs font {})",
+                    g.line_height,
+                    g.font_height
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_wraps_long_inline_code_inside_the_width() {
+        let long = "module_path_".to_string() + &"x".repeat(180);
+        let text = format!("Before `{long}` after.");
+        let width = 220.0;
+        let shapes = render_shapes(&text, width);
+        for galley in text_galleys(&shapes) {
+            let w = galley.rect.width();
+            assert!(
+                w <= width + 0.5,
+                "markdown text is {w}px wide inside a {width}px column"
+            );
+        }
     }
 }
