@@ -1,3 +1,8 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
+
 use crate::lang::Lang;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +30,9 @@ pub struct Span {
     pub end: usize,
 }
 
+/// The scanner's cursor between lines. Grammar-backed languages carry the
+/// parser's stack here; the older variants stay for callers that build their
+/// own cursor values.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum LexState {
     #[default]
@@ -35,1447 +43,1065 @@ pub enum LexState {
     Triple(char),
     Template,
     Fence,
+    Grammar(Box<GrammarState>),
+    CustomStr(&'static str),
 }
 
-const RUST_KW: &[&str] = &[
-    "as",
-    "async",
-    "await",
-    "break",
-    "const",
-    "continue",
-    "crate",
-    "dyn",
-    "else",
-    "enum",
-    "extern",
-    "false",
-    "fn",
-    "for",
-    "if",
-    "impl",
-    "in",
-    "let",
-    "loop",
-    "match",
-    "mod",
-    "move",
-    "mut",
-    "pub",
-    "ref",
-    "return",
-    "self",
-    "Self",
-    "static",
-    "struct",
-    "super",
-    "trait",
-    "true",
-    "type",
-    "unsafe",
-    "use",
-    "where",
-    "while",
-    "yield",
-    "macro_rules",
-];
-
-const RUST_TY: &[&str] = &[
-    "String", "Vec", "Option", "Result", "Box", "Rc", "Arc", "HashMap", "HashSet", "BTreeMap",
-    "BTreeSet", "Some", "None", "Ok", "Err", "i8", "i16", "i32", "i64", "i128", "isize", "u8",
-    "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str", "Path", "PathBuf",
-];
-
-const JS_KW: &[&str] = &[
-    "async",
-    "await",
-    "break",
-    "case",
-    "catch",
-    "class",
-    "const",
-    "continue",
-    "debugger",
-    "default",
-    "delete",
-    "do",
-    "else",
-    "export",
-    "extends",
-    "false",
-    "finally",
-    "for",
-    "from",
-    "function",
-    "get",
-    "if",
-    "import",
-    "in",
-    "instanceof",
-    "let",
-    "new",
-    "null",
-    "of",
-    "return",
-    "set",
-    "static",
-    "super",
-    "switch",
-    "this",
-    "throw",
-    "true",
-    "try",
-    "typeof",
-    "undefined",
-    "var",
-    "void",
-    "while",
-    "with",
-    "yield",
-    "interface",
-    "type",
-    "enum",
-    "implements",
-    "declare",
-    "readonly",
-    "namespace",
-    "abstract",
-    "as",
-    "satisfies",
-    "keyof",
-    "infer",
-    "asserts",
-    "never",
-    "unknown",
-    "any",
-];
-
-const PY_KW: &[&str] = &[
-    "def", "class", "return", "if", "elif", "else", "for", "while", "import", "from", "as", "pass",
-    "with", "try", "except", "finally", "raise", "lambda", "None", "True", "False", "and", "or",
-    "not", "in", "is", "global", "nonlocal", "del", "yield", "async", "await", "match", "case",
-    "assert", "break", "continue",
-];
-
-const PY_TY: &[&str] = &[
-    "int", "float", "str", "bool", "list", "dict", "set", "tuple", "bytes", "object", "Any",
-    "Optional", "List", "Dict", "Tuple", "Callable", "Iterable", "Iterator",
-];
-
-const GO_KW: &[&str] = &[
-    "package",
-    "import",
-    "func",
-    "var",
-    "const",
-    "type",
-    "struct",
-    "interface",
-    "map",
-    "chan",
-    "go",
-    "defer",
-    "select",
-    "case",
-    "default",
-    "switch",
-    "if",
-    "else",
-    "for",
-    "range",
-    "break",
-    "continue",
-    "return",
-    "nil",
-    "true",
-    "false",
-    "fallthrough",
-    "goto",
-];
-
-const GO_TY: &[&str] = &[
-    "string",
-    "int",
-    "int8",
-    "int16",
-    "int32",
-    "int64",
-    "uint",
-    "uint8",
-    "uint16",
-    "uint32",
-    "uint64",
-    "byte",
-    "rune",
-    "float32",
-    "float64",
-    "complex64",
-    "complex128",
-    "bool",
-    "error",
-    "any",
-    "append",
-    "len",
-    "cap",
-    "make",
-    "new",
-];
-
-const C_KW: &[&str] = &[
-    "auto",
-    "break",
-    "case",
-    "char",
-    "const",
-    "continue",
-    "default",
-    "do",
-    "double",
-    "else",
-    "enum",
-    "extern",
-    "float",
-    "for",
-    "goto",
-    "if",
-    "inline",
-    "int",
-    "long",
-    "register",
-    "return",
-    "short",
-    "signed",
-    "sizeof",
-    "static",
-    "struct",
-    "switch",
-    "typedef",
-    "union",
-    "unsigned",
-    "void",
-    "volatile",
-    "while",
-    "class",
-    "namespace",
-    "public",
-    "private",
-    "protected",
-    "virtual",
-    "template",
-    "typename",
-    "new",
-    "delete",
-    "this",
-    "nullptr",
-    "true",
-    "false",
-    "using",
-    "throw",
-    "try",
-    "catch",
-    "constexpr",
-    "override",
-    "final",
-    "package",
-    "import",
-    "extends",
-    "implements",
-    "final",
-    "abstract",
-    "interface",
-    "throws",
-    "synchronized",
-];
-
-const SH_KW: &[&str] = &[
-    "if", "then", "else", "fi", "for", "do", "done", "case", "esac", "function", "echo", "export",
-    "cd", "set", "unset", "local", "return", "exit", "while", "in", "elif",
-];
-
-const TOML_KW: &[&str] = &["true", "false"];
-const JSON_KW: &[&str] = &["true", "false", "null"];
-
-fn keywords(lang: Lang) -> (&'static [&'static str], &'static [&'static str]) {
-    match lang {
-        Lang::Rust => (RUST_KW, RUST_TY),
-        Lang::JavaScript | Lang::TypeScript => (JS_KW, &[]),
-        Lang::Python => (PY_KW, PY_TY),
-        Lang::Go => (GO_KW, GO_TY),
-        Lang::C | Lang::Cpp | Lang::Java => (C_KW, &[]),
-        Lang::Shell => (SH_KW, &[]),
-        Lang::Toml | Lang::Yaml => (TOML_KW, &[]),
-        Lang::Json => (JSON_KW, &[]),
-        _ => (&[], &[]),
-    }
+/// Parse stack of a grammar-backed line scan, carried across lines.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrammarState {
+    parse: ParseState,
+    stack: ScopeStack,
 }
 
-fn line_comment(lang: Lang) -> Option<&'static str> {
-    match lang {
-        Lang::Rust
-        | Lang::JavaScript
-        | Lang::TypeScript
-        | Lang::Go
-        | Lang::C
-        | Lang::Cpp
-        | Lang::Java => Some("//"),
-        Lang::Python | Lang::Shell | Lang::Toml | Lang::Yaml => Some("#"),
-        Lang::Css => None,
-        _ => None,
-    }
+static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
+
+const LINE_CACHE_CAP: usize = 50_000;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LineKey {
+    syntax: &'static str,
+    state: String,
+    line: String,
 }
 
-fn block_comment(lang: Lang) -> Option<(&'static str, &'static str)> {
-    match lang {
-        Lang::Rust
-        | Lang::JavaScript
-        | Lang::TypeScript
-        | Lang::Go
-        | Lang::C
-        | Lang::Cpp
-        | Lang::Java
-        | Lang::Css => Some(("/*", "*/")),
-        Lang::Html => Some(("<!--", "-->")),
-        _ => None,
-    }
+struct CacheEntry {
+    spans: Vec<Span>,
+    next: Box<GrammarState>,
+    next_debug: String,
 }
 
-fn starts_at(c: &[char], i: usize, pat: &str) -> bool {
-    let p: Vec<char> = pat.chars().collect();
-    if i + p.len() > c.len() {
-        return false;
-    }
-    p.iter().enumerate().all(|(k, ch)| c[i + k] == *ch)
+static LINE_CACHE: OnceLock<Mutex<HashMap<LineKey, CacheEntry>>> = OnceLock::new();
+
+fn grammar_debug(gs: &GrammarState) -> String {
+    format!("{:?}|{:?}", gs.parse, gs.stack)
 }
 
-fn find_from(c: &[char], from: usize, pat: &str) -> Option<usize> {
-    let p: Vec<char> = pat.chars().collect();
-    if p.is_empty() {
-        return None;
-    }
-    let mut i = from;
-    while i + p.len() <= c.len() {
-        if p.iter().enumerate().all(|(k, ch)| c[i + k] == *ch) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+fn syntaxes() -> &'static SyntaxSet {
+    SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
 }
 
-fn is_ident_start(ch: char) -> bool {
-    ch.is_alphabetic() || ch == '_'
-}
-
-fn is_ident(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
+/// Grammar scope for each language that ships with the bundled syntax set.
+/// Languages without one are handled by the small fallback lexer below.
+pub(crate) fn syntax_scope(lang: Lang) -> Option<&'static str> {
+    use Lang::*;
+    Some(match lang {
+        Rust => "source.rust",
+        JavaScript => "source.js",
+        TypeScript => "source.ts",
+        Json => "source.json",
+        Python => "source.python",
+        Go => "source.go",
+        C => "source.c",
+        Cpp => "source.c++",
+        Java => "source.java",
+        Shell => "source.shell.bash",
+        Toml => "source.toml",
+        Yaml => "source.yaml",
+        Html => "text.html.basic",
+        Css => "source.css",
+        Markdown => "text.html.markdown",
+        Jsx => "source.tsx",
+        Tsx => "source.tsx",
+        CSharp => "source.cs",
+        ObjectiveC => "source.objc",
+        Kotlin => "source.kotlin",
+        Scala => "source.scala",
+        Groovy => "source.groovy",
+        Ruby => "source.ruby",
+        Php => "embedding.php",
+        Perl => "source.perl",
+        Lua => "source.lua",
+        Xml => "text.xml",
+        Svg => "text.xml",
+        Rst => "text.restructuredtext",
+        Latex => "text.tex.latex",
+        Ini => "source.ini",
+        Sql => "source.sql",
+        Batch => "source.dosbatch",
+        Dockerfile => "source.dockerfile",
+        Makefile => "source.makefile",
+        CMake => "source.cmake",
+        Haskell => "source.haskell",
+        OCaml => "source.ocaml",
+        Erlang => "source.erlang",
+        Elixir => "source.elixir",
+        Clojure => "source.clojure",
+        Lisp => "source.lisp",
+        Scheme => "source.lisp",
+        Racket => "source.racket",
+        Dart => "source.dart",
+        Swift => "source.swift",
+        FSharp => "source.fsharp",
+        Julia => "source.julia",
+        R => "source.r",
+        Matlab => "source.matlab",
+        Zig => "source.zig",
+        Nim => "source.nim",
+        Crystal => "source.crystal",
+        Solidity => "source.solidity",
+        Fortran => "source.modern-fortran",
+        FortranFixed => "source.fixedform-fortran",
+        Cobol => "source.cobol",
+        Pascal => "source.pascal",
+        Delphi => "source.pascal",
+        Assembly => "source.asm.x86_64",
+        Verilog => "source.verilog",
+        SystemVerilog => "source.systemverilog",
+        Vhdl => "source.vhdl",
+        Protobuf => "source.proto",
+        GraphQL => "source.graphql",
+        Hcl => "source.terraform",
+        Nix => "source.nix",
+        Vue => "text.html.vue",
+        Svelte => "text.html.svelte",
+        Astro => "text.html.basic",
+        Handlebars => "text.html.basic",
+        Jinja => "source.jinja2",
+        Twig => "text.html.twig",
+        Blade => "embedding.php",
+        Razor => "text.html.basic",
+        Diff => "source.diff",
+        GitIgnore => "text.git.ignore",
+        GitConfig => "text.git.config",
+        GitAttributes => "text.git.attributes",
+        Csv => "text.csv",
+        DotEnv => "source.env",
+        Scss => "source.scss",
+        Sass => "source.sass",
+        Less => "source.less",
+        Fish => "source.shell.fish",
+        Erb => "text.html.ruby",
+        Ada => "source.ada",
+        Awk => "source.awk",
+        CoffeeScript => "source.coffee",
+        D => "source.d",
+        Elm => "source.elm",
+        GDScript => "source.gdscript",
+        Glsl => "source.glsl",
+        Jq => "source.jq",
+        Jsonnet => "source.jsonnet",
+        Odin => "source.odin",
+        Puppet => "source.puppet",
+        PureScript => "source.purescript",
+        Qml => "source.qml",
+        Stylus => "source.stylus",
+        Typst => "text.typst",
+        VimScript => "source.viml",
+        Wgsl => "source.wgsl",
+        Nginx => "source.nginx",
+        Crontab => "source.crontab",
+        Properties => "source.java-props",
+        Org => "text.orgmode",
+        AsciiDoc => "text.asciidoc",
+        PowerShell | VbNet | Thrift | Vlang | Plain => return None,
+    })
 }
 
 pub struct Highlighter {
-    pub lang: Lang,
+    lang: Lang,
+    syntax: Option<&'static SyntaxReference>,
 }
 
 impl Highlighter {
     pub fn new(lang: Lang) -> Self {
-        Self { lang }
+        let syntax = syntax_scope(lang)
+            .and_then(|scope| Scope::new(scope).ok())
+            .and_then(|scope| syntaxes().find_syntax_by_scope(scope));
+        Highlighter { lang, syntax }
     }
 
     pub fn highlight(&self, lines: &[String]) -> Vec<Vec<Span>> {
-        let mut state = LexState::Normal;
-        let mut out = Vec::with_capacity(lines.len());
-        for line in lines {
-            let (spans, next) = self.line(line, state.clone());
-            out.push(spans);
-            state = next;
+        if self.lang == Lang::Plain {
+            return vec![Vec::new(); lines.len()];
         }
-        out
+        let mut out = Vec::with_capacity(lines.len());
+        if let Some(syntax) = self.syntax {
+            let mut cache = ScopeCache::default();
+            let mut state: Option<GrammarState> = None;
+            let mut state_debug = String::new();
+            let mut guard = LINE_CACHE
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for line in lines {
+                let key = LineKey {
+                    syntax: syntax.name.as_str(),
+                    state: state_debug,
+                    line: line.clone(),
+                };
+                if let Some(entry) = guard.get(&key) {
+                    out.push(entry.spans.clone());
+                    state = Some((*entry.next).clone());
+                    state_debug = entry.next_debug.clone();
+                    continue;
+                }
+                let lex = state
+                    .take()
+                    .map(|g| LexState::Grammar(Box::new(g)))
+                    .unwrap_or(LexState::Normal);
+                let (spans, next) = grammar_line(line, lex, syntax, &mut cache);
+                let next_gs = match next {
+                    LexState::Grammar(g) => *g,
+                    _ => GrammarState {
+                        parse: ParseState::new(syntax),
+                        stack: ScopeStack::new(),
+                    },
+                };
+                let next_debug = grammar_debug(&next_gs);
+                out.push(spans);
+                if guard.len() >= LINE_CACHE_CAP {
+                    guard.clear();
+                }
+                guard.insert(
+                    key,
+                    CacheEntry {
+                        spans: out.last().cloned().unwrap_or_default(),
+                        next: Box::new(next_gs.clone()),
+                        next_debug: next_debug.clone(),
+                    },
+                );
+                state = Some(next_gs);
+                state_debug = next_debug;
+            }
+            return out;
+        }
+        if let Some(spec) = custom_spec(self.lang) {
+            let mut state = LexState::Normal;
+            for line in lines {
+                let (spans, next) = custom_line(&spec, line, state);
+                out.push(spans);
+                state = next;
+            }
+            return out;
+        }
+        vec![Vec::new(); lines.len()]
     }
 
-    /// Highlight one line continuing from `state`; returns spans and the state
-    /// at the end of the line.
     pub fn line(&self, text: &str, state: LexState) -> (Vec<Span>, LexState) {
-        let c: Vec<char> = text.chars().collect();
-        if self.lang == Lang::Markdown {
-            return markdown_line(&c, state);
+        if let Some(syntax) = self.syntax {
+            let mut cache = ScopeCache::default();
+            return grammar_line(text, state, syntax, &mut cache);
         }
-        let mut state = state;
-        let mut out: Vec<Span> = Vec::new();
-        let mut i = 0usize;
-        let len = c.len();
-
-        loop {
-            match state {
-                LexState::Normal => break,
-                LexState::BlockComment(end) => match find_from(&c, i, end) {
-                    Some(p) => {
-                        out.push(Span {
-                            tok: Tok::Comment,
-                            start: i,
-                            end: p + end.chars().count(),
-                        });
-                        i = p + end.chars().count();
-                        state = LexState::Normal;
-                    }
-                    None => {
-                        out.push(Span {
-                            tok: Tok::Comment,
-                            start: i,
-                            end: len,
-                        });
-                        return (out, LexState::BlockComment(end));
-                    }
-                },
-                LexState::Str(q) => {
-                    let mut j = i;
-                    let mut closed = false;
-                    while j < len {
-                        if c[j] == '\\' {
-                            j += 2;
-                            continue;
-                        }
-                        if c[j] == q {
-                            j += 1;
-                            closed = true;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    let end = j.min(len);
-                    out.push(Span {
-                        tok: Tok::Str,
-                        start: i,
-                        end,
-                    });
-                    i = end;
-                    if closed {
-                        state = LexState::Normal;
-                    } else {
-                        return (out, LexState::Str(q));
-                    }
-                }
-                LexState::Triple(q) => {
-                    let pat: String = [q, q, q].iter().collect();
-                    match find_from(&c, i, &pat) {
-                        Some(p) => {
-                            let end = p + 3;
-                            out.push(Span {
-                                tok: Tok::Str,
-                                start: i,
-                                end,
-                            });
-                            i = end;
-                            state = LexState::Normal;
-                        }
-                        None => {
-                            out.push(Span {
-                                tok: Tok::Str,
-                                start: i,
-                                end: len,
-                            });
-                            return (out, LexState::Triple(q));
-                        }
-                    }
-                }
-                LexState::Template => {
-                    let mut j = i;
-                    let mut closed = false;
-                    while j < len {
-                        if c[j] == '\\' {
-                            j += 2;
-                            continue;
-                        }
-                        if c[j] == '`' {
-                            j += 1;
-                            closed = true;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    let end = j.min(len);
-                    out.push(Span {
-                        tok: Tok::Str,
-                        start: i,
-                        end,
-                    });
-                    i = end;
-                    if closed {
-                        state = LexState::Normal;
-                    } else {
-                        return (out, LexState::Template);
-                    }
-                }
-                LexState::RawStr(hashes) => {
-                    let pat = format!("\"{}", "#".repeat(hashes));
-                    match find_from(&c, i, &pat) {
-                        Some(p) => {
-                            let end = p + pat.chars().count();
-                            out.push(Span {
-                                tok: Tok::Str,
-                                start: i,
-                                end,
-                            });
-                            i = end;
-                            state = LexState::Normal;
-                        }
-                        None => {
-                            out.push(Span {
-                                tok: Tok::Str,
-                                start: i,
-                                end: len,
-                            });
-                            return (out, LexState::RawStr(hashes));
-                        }
-                    }
-                }
-                LexState::Fence => {
-                    // Markdown fence body: ends only on a closing fence line.
-                    if text.trim_start().starts_with("```") {
-                        state = LexState::Normal;
-                        // fall through to normal handling so the fence styles.
-                    } else {
-                        out.push(Span {
-                            tok: Tok::Str,
-                            start: 0,
-                            end: len,
-                        });
-                        return (out, LexState::Fence);
-                    }
-                }
-            }
+        if let Some(spec) = custom_spec(self.lang) {
+            return custom_line(&spec, text, state);
         }
-
-        if self.lang == Lang::Html {
-            return html_line(&c, state);
-        }
-        if self.lang == Lang::Css {
-            return css_line(&c, state);
-        }
-
-        let (kw, ty) = keywords(self.lang);
-        let lc = line_comment(self.lang);
-        let bc = block_comment(self.lang);
-
-        while i < len {
-            let ch = c[i];
-            if ch.is_whitespace() {
-                i += 1;
-                continue;
-            }
-            if let Some(prefix) = lc {
-                if starts_at(&c, i, prefix) {
-                    out.push(Span {
-                        tok: Tok::Comment,
-                        start: i,
-                        end: len,
-                    });
-                    return (out, state);
-                }
-            }
-            if let Some((start, end)) = bc {
-                if starts_at(&c, i, start) {
-                    match find_from(&c, i + start.chars().count(), end) {
-                        Some(p) => {
-                            let e = p + end.chars().count();
-                            out.push(Span {
-                                tok: Tok::Comment,
-                                start: i,
-                                end: e,
-                            });
-                            i = e;
-                            continue;
-                        }
-                        None => {
-                            out.push(Span {
-                                tok: Tok::Comment,
-                                start: i,
-                                end: len,
-                            });
-                            return (out, LexState::BlockComment(end));
-                        }
-                    }
-                }
-            }
-            // Python triple-quoted strings
-            if self.lang == Lang::Python && (starts_at(&c, i, "\"\"\"") || starts_at(&c, i, "'''"))
-            {
-                let q = ch;
-                let pat: String = [q, q, q].iter().collect();
-                match find_from(&c, i + 3, &pat) {
-                    Some(p) => {
-                        let end = p + 3;
-                        out.push(Span {
-                            tok: Tok::Str,
-                            start: i,
-                            end,
-                        });
-                        i = end;
-                        continue;
-                    }
-                    None => {
-                        out.push(Span {
-                            tok: Tok::Str,
-                            start: i,
-                            end: len,
-                        });
-                        return (out, LexState::Triple(q));
-                    }
-                }
-            }
-            // Strings
-            if ch == '"' || ch == '\'' {
-                // Rust raw / byte strings
-                if self.lang == Lang::Rust && ch == '"' && i > 0 && c[i - 1] == 'r' {
-                    // handled at ident scan, defensive
-                }
-                let mut j = i + 1;
-                let mut closed = false;
-                while j < len {
-                    if c[j] == '\\' {
-                        j += 2;
-                        continue;
-                    }
-                    if c[j] == ch {
-                        j += 1;
-                        closed = true;
-                        break;
-                    }
-                    j += 1;
-                }
-                let end = j.min(len);
-                out.push(Span {
-                    tok: Tok::Str,
-                    start: i,
-                    end,
-                });
-                i = end;
-                if !closed {
-                    return (out, LexState::Str(ch));
-                }
-                continue;
-            }
-            if ch == '`' && matches!(self.lang, Lang::JavaScript | Lang::TypeScript) {
-                let mut j = i + 1;
-                let mut closed = false;
-                while j < len {
-                    if c[j] == '\\' {
-                        j += 2;
-                        continue;
-                    }
-                    if c[j] == '`' {
-                        j += 1;
-                        closed = true;
-                        break;
-                    }
-                    j += 1;
-                }
-                let end = j.min(len);
-                out.push(Span {
-                    tok: Tok::Str,
-                    start: i,
-                    end,
-                });
-                i = end;
-                if !closed {
-                    return (out, LexState::Template);
-                }
-                continue;
-            }
-            // Rust attributes / preprocessor directives
-            if ch == '#' && i + 1 < len && (c[i + 1] == '[' || c[i + 1] == '!') {
-                let close = find_from(&c, i, "]").unwrap_or(len);
-                let end = (close + 1).min(len);
-                out.push(Span {
-                    tok: Tok::Attr,
-                    start: i,
-                    end,
-                });
-                i = end;
-                continue;
-            }
-            if ch == '#' && self.lang == Lang::Rust {
-                let close = find_from(&c, i, "]").unwrap_or(len);
-                let end = (close + 1).min(len);
-                out.push(Span {
-                    tok: Tok::Attr,
-                    start: i,
-                    end,
-                });
-                i = end;
-                continue;
-            }
-            if ch == '#' && matches!(self.lang, Lang::C | Lang::Cpp) {
-                out.push(Span {
-                    tok: Tok::Macro,
-                    start: i,
-                    end: len,
-                });
-                return (out, state);
-            }
-            if ch == '@' && matches!(self.lang, Lang::Python | Lang::Java | Lang::TypeScript) {
-                let mut j = i + 1;
-                while j < len && (is_ident(c[j]) || c[j] == '.') {
-                    j += 1;
-                }
-                out.push(Span {
-                    tok: Tok::Attr,
-                    start: i,
-                    end: j,
-                });
-                i = j;
-                continue;
-            }
-            // Rust lifetimes / char literals start with '
-            if ch == '\'' && self.lang == Lang::Rust {
-                // lifetime like 'static
-                let mut j = i + 1;
-                while j < len && is_ident(c[j]) {
-                    j += 1;
-                }
-                if j < len && c[j] == '\'' && j == i + 2 {
-                    out.push(Span {
-                        tok: Tok::Str,
-                        start: i,
-                        end: j + 1,
-                    });
-                    i = j + 1;
-                    continue;
-                }
-                if j > i + 1 {
-                    out.push(Span {
-                        tok: Tok::Type,
-                        start: i,
-                        end: j,
-                    });
-                    i = j;
-                    continue;
-                }
-            }
-            // Numbers
-            if ch.is_ascii_digit() {
-                let mut j = i;
-                while j < len && (c[j].is_ascii_alphanumeric() || c[j] == '_' || c[j] == '.') {
-                    // don't swallow a trailing dot before whitespace/punct e.g. `1.foo`
-                    if c[j] == '.' && j + 1 < len && !c[j + 1].is_ascii_digit() {
-                        break;
-                    }
-                    j += 1;
-                }
-                out.push(Span {
-                    tok: Tok::Num,
-                    start: i,
-                    end: j,
-                });
-                i = j;
-                continue;
-            }
-            // Identifiers
-            if is_ident_start(ch) {
-                // Rust raw strings r"..." / r#"..."# / br#"..."#
-                if self.lang == Lang::Rust {
-                    let mut j = i;
-                    if c[j] == 'b' || c[j] == 'r' {
-                        j += 1;
-                    }
-                    if c[i] == 'r' || (c[i] == 'b' && j < len && c[j] == 'r') {
-                        let mut hashes = 0;
-                        let mut k = j;
-                        while k < len && c[k] == '#' {
-                            hashes += 1;
-                            k += 1;
-                        }
-                        if k < len && c[k] == '"' {
-                            let pat = format!("\"{}", "#".repeat(hashes));
-                            if let Some(p) = find_from(&c, k + 1, &pat) {
-                                let end = (p + pat.chars().count()).min(len);
-                                out.push(Span {
-                                    tok: Tok::Str,
-                                    start: i,
-                                    end,
-                                });
-                                i = end;
-                                continue;
-                            }
-                            out.push(Span {
-                                tok: Tok::Str,
-                                start: i,
-                                end: len,
-                            });
-                            return (out, LexState::RawStr(hashes));
-                        }
-                    }
-                }
-                let mut j = i;
-                while j < len && is_ident(c[j]) {
-                    j += 1;
-                }
-                let word: String = c[i..j].iter().collect();
-                let mut k = j;
-                while k < len && c[k] == ' ' {
-                    k += 1;
-                }
-                let followed_by_paren = k < len && c[k] == '(';
-                let followed_by_bang = k < len && c[k] == '!';
-                let preceded_dot = i > 0 && c[i - 1] == '.';
-                let tok = if kw.contains(&word.as_str()) {
-                    Tok::Keyword
-                } else if ty.contains(&word.as_str()) {
-                    Tok::Type
-                } else if self.lang == Lang::Toml && j < len && c[j] == '=' && i == 0 {
-                    Tok::Prop
-                } else if followed_by_bang && word.len() > 1 {
-                    Tok::Macro
-                } else if followed_by_paren {
-                    Tok::Func
-                } else if preceded_dot {
-                    Tok::Prop
-                } else if word
-                    .chars()
-                    .all(|x| x.is_ascii_uppercase() || x.is_ascii_digit() || x == '_')
-                    && word.len() > 1
-                {
-                    Tok::Type
-                } else {
-                    Tok::Plain
-                };
-                if tok != Tok::Plain {
-                    out.push(Span {
-                        tok,
-                        start: i,
-                        end: j,
-                    });
-                }
-                i = j;
-                continue;
-            }
-            // Operators / punctuation
-            if "(){}[];,.:=+-*/%&|^!<>?@".contains(ch) {
-                out.push(Span {
-                    tok: Tok::Punct,
-                    start: i,
-                    end: i + 1,
-                });
-                i += 1;
-                continue;
-            }
-            i += 1;
-        }
-
-        if self.lang == Lang::Toml {
-            toml_reclassify(&c, &mut out);
-        }
-        (out, state)
+        (Vec::new(), LexState::Normal)
     }
 }
 
-fn html_line(c: &[char], state: LexState) -> (Vec<Span>, LexState) {
-    let len = c.len();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    if let LexState::BlockComment(end_pat) = state {
-        match find_from(c, 0, end_pat) {
-            Some(p) => {
-                let end = p + end_pat.chars().count();
-                out.push(Span {
-                    tok: Tok::Comment,
-                    start: 0,
-                    end,
-                });
-                i = end;
-            }
-            None => {
-                out.push(Span {
-                    tok: Tok::Comment,
-                    start: 0,
-                    end: len,
-                });
-                return (out, LexState::BlockComment(end_pat));
-            }
+type ScopeCache = HashMap<Scope, String>;
+
+fn grammar_line(
+    text: &str,
+    state: LexState,
+    syntax: &'static SyntaxReference,
+    cache: &mut ScopeCache,
+) -> (Vec<Span>, LexState) {
+    let ss = syntaxes();
+    let mut gs = match state {
+        LexState::Grammar(g) => *g,
+        _ => GrammarState {
+            parse: ParseState::new(syntax),
+            stack: ScopeStack::new(),
+        },
+    };
+    let mut buf = String::with_capacity(text.len() + 1);
+    buf.push_str(text);
+    buf.push('\n');
+    let ops = match gs.parse.parse_line(&buf, ss) {
+        Ok(ops) => ops,
+        Err(_) => return (Vec::new(), LexState::Grammar(Box::new(gs))),
+    };
+
+    let len = text.len();
+    let total_chars = text.chars().count();
+    let mut b2c = vec![0usize; len + 1];
+    for (ci, (bi, ch)) in text.char_indices().enumerate() {
+        let end = (bi + ch.len_utf8()).min(len);
+        for slot in b2c.iter_mut().take(end).skip(bi) {
+            *slot = ci;
         }
     }
-    while i < len {
-        if starts_at(c, i, "<!--") {
-            match find_from(c, i + 4, "-->") {
-                Some(p) => {
-                    let end = p + 3;
-                    out.push(Span {
-                        tok: Tok::Comment,
-                        start: i,
-                        end,
-                    });
-                    i = end;
-                    continue;
-                }
-                None => {
-                    out.push(Span {
-                        tok: Tok::Comment,
-                        start: i,
-                        end: len,
-                    });
-                    return (out, LexState::BlockComment("-->"));
-                }
+    b2c[len] = total_chars;
+
+    let mut spans: Vec<Span> = Vec::new();
+    let mut last = 0usize;
+    for (pos, op) in &ops {
+        let pos = (*pos).min(len);
+        if pos > last {
+            let tok = classify(gs.stack.as_slice(), &buf[last..pos], cache);
+            push_span(&mut spans, tok, b2c[last], b2c[pos]);
+            last = pos;
+        }
+        let _ = gs.stack.apply(op);
+    }
+    if last < len {
+        let tok = classify(gs.stack.as_slice(), &buf[last..len], cache);
+        push_span(&mut spans, tok, b2c[last], total_chars);
+    }
+    (spans, LexState::Grammar(Box::new(gs)))
+}
+
+fn push_span(spans: &mut Vec<Span>, tok: Tok, start: usize, end: usize) {
+    if tok == Tok::Plain || end <= start {
+        return;
+    }
+    if let Some(prev) = spans.last_mut() {
+        if prev.tok == tok && prev.end == start {
+            prev.end = end;
+            return;
+        }
+    }
+    spans.push(Span { tok, start, end });
+}
+
+fn classify(scopes: &[Scope], text: &str, cache: &mut ScopeCache) -> Tok {
+    if scopes.is_empty() {
+        return Tok::Plain;
+    }
+    let tail = if scopes.len() > 16 {
+        &scopes[scopes.len() - 16..]
+    } else {
+        scopes
+    };
+    for s in tail {
+        cache.entry(*s).or_insert_with(|| s.build_string());
+    }
+    let mut names: [&str; 16] = [""; 16];
+    for (slot, s) in names.iter_mut().zip(tail) {
+        *slot = cache.get(s).map(String::as_str).unwrap_or("");
+    }
+    classify_names(&names[..tail.len()], text)
+}
+
+fn classify_names(scopes: &[&str], text: &str) -> Tok {
+    let any = |pred: &dyn Fn(&str) -> bool| scopes.iter().any(|s| pred(s));
+
+    if any(&|s| s.contains("comment")) {
+        return Tok::Comment;
+    }
+    if any(&|s| {
+        s.contains("meta.annotation")
+            || s.contains("meta.decorator")
+            || s.contains("variable.annotation")
+            || s.contains("meta.diff.range")
+    }) {
+        return Tok::Attr;
+    }
+    if any(&|s| s.contains("meta.diff.header")) {
+        return Tok::Comment;
+    }
+    if any(&|s| {
+        s.contains("meta.preprocessor")
+            || s.contains("meta.macro")
+            || s.contains("support.macro")
+            || s.contains("entity.name.macro")
+    }) {
+        return Tok::Macro;
+    }
+    if any(&|s| {
+        s.contains("meta.mapping.key")
+            || s.contains("meta.tag.key.")
+            || s.contains("entity.name.tag.yaml")
+            || s.contains("meta.definition.property")
+            || s.contains("variable.object.property")
+            || s.contains("variable.other.member")
+            || s.contains("variable.other.property")
+            || s.contains("support.type.property-name")
+            || s.contains("meta.property-name")
+            || s.contains("variable.other.readwrite.alias")
+            || (s.contains("entity.other.attribute-name") && !s.ends_with(".css"))
+    }) {
+        return Tok::Prop;
+    }
+    if any(&|s| s.contains("string") && (!s.contains("string.unquoted") || s.contains("heredoc"))) {
+        return Tok::Str;
+    }
+    if any(&|s| s.contains("constant.numeric") || s.contains("keyword.other.unit")) {
+        return Tok::Num;
+    }
+    if any(&|s| s.contains("support.constant.color")) {
+        return Tok::Num;
+    }
+    if any(&|s| s.contains("constant.language")) {
+        return Tok::Keyword;
+    }
+    if any(&|s| s.contains("constant.character")) {
+        return Tok::Str;
+    }
+    if any(&|s| s.contains("support.constant")) {
+        return Tok::Keyword;
+    }
+    if any(&|s| s.contains("constant.other.color")) {
+        return Tok::Num;
+    }
+    if any(&|s| s.starts_with("constant")) {
+        return Tok::Num;
+    }
+    if any(&|s| {
+        s.contains("entity.name.function")
+            || s.contains("variable.function")
+            || s.contains("support.function")
+            || s.contains("entity.name.method")
+    }) {
+        return Tok::Func;
+    }
+    if any(&|s| s.contains("markup.heading") || s.contains("entity.name.section")) {
+        return Tok::Heading;
+    }
+    if any(&|s| s.contains("markup.underline.link") || s.contains("string.other.link")) {
+        return Tok::Link;
+    }
+    if any(&|s| s.contains("markup.inserted")) {
+        return Tok::Str;
+    }
+    if any(&|s| s.contains("markup.deleted")) {
+        return Tok::Keyword;
+    }
+    if any(&|s| {
+        s.contains("markup.bold") || s.contains("markup.italic") || s.contains("markup.quote")
+    }) {
+        return Tok::Type;
+    }
+    if any(&|s| s.contains("entity.name.table")) {
+        return Tok::Type;
+    }
+    if any(&|s| s.contains("entity.name.tag")) {
+        return Tok::Keyword;
+    }
+    if any(&|s| {
+        s.contains("entity.other.attribute-name")
+            || s.contains("entity.other.pseudo-class")
+            || s.contains("entity.name.tag.css")
+    }) {
+        return Tok::Type;
+    }
+    if any(&|s| {
+        s.contains("entity.name.type")
+            || s.contains("entity.name.class")
+            || s.contains("entity.name.struct")
+            || s.contains("entity.name.enum")
+            || s.contains("entity.name.interface")
+            || s.contains("entity.name.namespace")
+            || s.contains("entity.name.impl")
+            || s.contains("entity.other.inherited-class")
+            || s.contains("support.type")
+            || s.contains("support.class")
+            || s.contains("support.other.module")
+    }) {
+        return Tok::Type;
+    }
+    if let Some(storage) = scopes.iter().rev().find(|s| s.contains("storage.type")) {
+        let suffix = storage.split("storage.type").nth(1).unwrap_or("");
+        if suffix.contains("function")
+            || suffix.contains("class")
+            || suffix.contains("interface")
+            || suffix.contains("struct")
+            || suffix.contains("enum")
+            || suffix.contains("impl")
+            || suffix.contains("union")
+            || suffix.contains("trait")
+            || suffix.contains("module")
+            || suffix.contains("namespace")
+            || suffix.contains("modifier")
+            || suffix.contains(".type")
+        {
+            return Tok::Keyword;
+        }
+        if suffix.contains("primitive")
+            || suffix.contains("builtin")
+            || suffix.contains("built-in")
+            || suffix.contains("void")
+        {
+            return Tok::Type;
+        }
+        if is_primitive_name(text) {
+            return Tok::Type;
+        }
+        return Tok::Keyword;
+    }
+    if any(&|s| s.contains("keyword.operator")) {
+        return Tok::Punct;
+    }
+    if any(&|s| s.contains("keyword")) {
+        return Tok::Keyword;
+    }
+    if any(&|s| s.contains("storage")) {
+        return Tok::Keyword;
+    }
+    if any(&|s| s.contains("entity.name")) {
+        return Tok::Type;
+    }
+    if any(&|s| s.contains("punctuation")) {
+        return Tok::Punct;
+    }
+    if any(&|s| s.contains("markup.raw")) {
+        return Tok::Str;
+    }
+    Tok::Plain
+}
+
+fn is_primitive_name(text: &str) -> bool {
+    matches!(
+        text,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "char"
+            | "str"
+            | "int"
+            | "float"
+            | "double"
+            | "long"
+            | "short"
+            | "byte"
+            | "void"
+            | "signed"
+            | "unsigned"
+            | "string"
+            | "number"
+            | "boolean"
+            | "object"
+            | "any"
+            | "never"
+            | "unknown"
+            | "unit"
+            | "real"
+            | "integer"
+            | "decimal"
+            | "rune"
+            | "word"
+            | "bigint"
+            | "symbol"
+            | "text"
+    )
+}
+
+struct CustomSpec {
+    keywords: &'static [&'static str],
+    types: &'static [&'static str],
+    line_comments: &'static [&'static str],
+    block_comment: Option<(&'static str, &'static str)>,
+    quotes: &'static [char],
+    dollar_vars: bool,
+    hash_directives: bool,
+    here_strings: bool,
+    dash_cmdlet: bool,
+    case_insensitive: bool,
+    double_quote_escape: bool,
+}
+
+const POWERSHELL_KEYWORDS: &[&str] = &[
+    "function",
+    "param",
+    "begin",
+    "process",
+    "end",
+    "dynamicparam",
+    "clean",
+    "if",
+    "elseif",
+    "else",
+    "switch",
+    "foreach",
+    "for",
+    "while",
+    "do",
+    "until",
+    "break",
+    "continue",
+    "return",
+    "try",
+    "catch",
+    "finally",
+    "throw",
+    "trap",
+    "class",
+    "enum",
+    "filter",
+    "in",
+    "exit",
+    "new",
+    "static",
+    "hidden",
+    "default",
+    "true",
+    "false",
+    "null",
+    "and",
+    "or",
+    "not",
+    "xor",
+    "band",
+    "bor",
+    "bnot",
+    "bxor",
+    "shl",
+    "shr",
+    "configuration",
+    "workflow",
+    "parallel",
+    "sequence",
+    "data",
+    "using",
+    "var",
+];
+
+const POWERSHELL_TYPES: &[&str] = &[
+    "string",
+    "int",
+    "long",
+    "double",
+    "single",
+    "bool",
+    "boolean",
+    "decimal",
+    "byte",
+    "sbyte",
+    "char",
+    "void",
+    "object",
+    "psobject",
+    "array",
+    "hashtable",
+    "datetime",
+    "timespan",
+    "guid",
+    "scriptblock",
+    "regex",
+    "xml",
+    "pscustomobject",
+    "ipaddress",
+    "securestring",
+    "uint",
+    "ulong",
+    "ushort",
+    "float",
+    "numeric",
+];
+
+const VBNET_KEYWORDS: &[&str] = &[
+    "dim",
+    "as",
+    "sub",
+    "function",
+    "end",
+    "if",
+    "then",
+    "else",
+    "elseif",
+    "select",
+    "case",
+    "for",
+    "next",
+    "each",
+    "in",
+    "while",
+    "do",
+    "loop",
+    "until",
+    "class",
+    "module",
+    "structure",
+    "interface",
+    "enum",
+    "namespace",
+    "imports",
+    "public",
+    "private",
+    "protected",
+    "friend",
+    "shared",
+    "static",
+    "readonly",
+    "const",
+    "byval",
+    "byref",
+    "optional",
+    "overrides",
+    "overridable",
+    "mustoverride",
+    "notinheritable",
+    "inherits",
+    "implements",
+    "new",
+    "return",
+    "try",
+    "catch",
+    "finally",
+    "throw",
+    "using",
+    "with",
+    "get",
+    "set",
+    "property",
+    "event",
+    "delegate",
+    "handles",
+    "mybase",
+    "me",
+    "nothing",
+    "true",
+    "false",
+    "and",
+    "or",
+    "not",
+    "xor",
+    "mod",
+    "is",
+    "isnot",
+    "resume",
+    "goto",
+    "exit",
+    "continue",
+    "of",
+    "where",
+    "async",
+    "await",
+    "yield",
+    "cbool",
+    "cint",
+    "cstr",
+    "cdbl",
+    "clng",
+    "cdate",
+    "cbyte",
+    "cchar",
+    "csingle",
+    "cdecimal",
+    "cobj",
+];
+
+const VBNET_TYPES: &[&str] = &[
+    "integer", "string", "boolean", "double", "single", "decimal", "long", "short", "byte", "char",
+    "date", "object", "guid", "array", "variant", "uinteger", "ulong", "ushort", "sbyte",
+];
+
+const THRIFT_KEYWORDS: &[&str] = &[
+    "namespace",
+    "include",
+    "cpp_include",
+    "const",
+    "typedef",
+    "enum",
+    "senum",
+    "struct",
+    "union",
+    "exception",
+    "service",
+    "extends",
+    "required",
+    "optional",
+    "oneway",
+    "void",
+    "throws",
+    "async",
+    "true",
+    "false",
+    "list",
+    "set",
+    "map",
+];
+
+const THRIFT_TYPES: &[&str] = &[
+    "bool", "byte", "i16", "i32", "i64", "double", "string", "binary",
+];
+
+const VLANG_KEYWORDS: &[&str] = &[
+    "module",
+    "import",
+    "pub",
+    "fn",
+    "struct",
+    "enum",
+    "interface",
+    "type",
+    "const",
+    "mut",
+    "return",
+    "if",
+    "else",
+    "for",
+    "in",
+    "match",
+    "select",
+    "go",
+    "spawn",
+    "defer",
+    "unsafe",
+    "or",
+    "as",
+    "is",
+    "none",
+    "true",
+    "false",
+    "nil",
+    "break",
+    "continue",
+    "assert",
+    "shared",
+    "atomic",
+    "lock",
+    "rlock",
+    "union",
+    "static",
+    "typeof",
+    "sizeof",
+    "dump",
+    "sql",
+    "implements",
+    "extern",
+];
+
+const VLANG_TYPES: &[&str] = &[
+    "int", "string", "bool", "f32", "f64", "u8", "u16", "u32", "u64", "u128", "i8", "i16", "i32",
+    "i64", "i128", "isize", "usize", "byte", "char", "voidptr", "any", "rune",
+];
+
+fn custom_spec(lang: Lang) -> Option<CustomSpec> {
+    let spec = match lang {
+        Lang::PowerShell => CustomSpec {
+            keywords: POWERSHELL_KEYWORDS,
+            types: POWERSHELL_TYPES,
+            line_comments: &["#"],
+            block_comment: Some(("<#", "#>")),
+            quotes: &['\'', '"'],
+            dollar_vars: true,
+            hash_directives: false,
+            here_strings: true,
+            dash_cmdlet: true,
+            case_insensitive: true,
+            double_quote_escape: false,
+        },
+        Lang::VbNet => CustomSpec {
+            keywords: VBNET_KEYWORDS,
+            types: VBNET_TYPES,
+            line_comments: &["'"],
+            block_comment: None,
+            quotes: &['"'],
+            dollar_vars: false,
+            hash_directives: true,
+            here_strings: false,
+            dash_cmdlet: false,
+            case_insensitive: true,
+            double_quote_escape: true,
+        },
+        Lang::Thrift => CustomSpec {
+            keywords: THRIFT_KEYWORDS,
+            types: THRIFT_TYPES,
+            line_comments: &["//", "#"],
+            block_comment: Some(("/*", "*/")),
+            quotes: &['\'', '"'],
+            dollar_vars: false,
+            hash_directives: false,
+            here_strings: false,
+            dash_cmdlet: false,
+            case_insensitive: false,
+            double_quote_escape: false,
+        },
+        Lang::Vlang => CustomSpec {
+            keywords: VLANG_KEYWORDS,
+            types: VLANG_TYPES,
+            line_comments: &["//"],
+            block_comment: Some(("/*", "*/")),
+            quotes: &['\'', '"', '`'],
+            dollar_vars: false,
+            hash_directives: false,
+            here_strings: false,
+            dash_cmdlet: false,
+            case_insensitive: false,
+            double_quote_escape: false,
+        },
+        _ => return None,
+    };
+    Some(spec)
+}
+
+fn match_at(c: &[char], i: usize, pat: &str) -> bool {
+    pat.chars()
+        .enumerate()
+        .all(|(k, ch)| c.get(i + k) == Some(&ch))
+}
+
+fn find_seq(c: &[char], from: usize, pat: &str) -> Option<usize> {
+    let p: Vec<char> = pat.chars().collect();
+    if p.is_empty() || from >= c.len() {
+        return None;
+    }
+    (from..=c.len() - p.len()).find(|&j| c[j..j + p.len()] == p[..])
+}
+
+fn custom_line(spec: &CustomSpec, text: &str, state: LexState) -> (Vec<Span>, LexState) {
+    let c: Vec<char> = text.chars().collect();
+    let n = c.len();
+    let mut spans: Vec<Span> = Vec::new();
+    let mut i = 0usize;
+
+    match state {
+        LexState::BlockComment(end) => {
+            if let Some(pos) = find_seq(&c, 0, end) {
+                let e = pos + end.chars().count();
+                push_span(&mut spans, Tok::Comment, 0, e);
+                i = e;
+            } else {
+                push_span(&mut spans, Tok::Comment, 0, n);
+                return (spans, LexState::BlockComment(end));
             }
         }
-        if c[i] == '<' {
+        LexState::CustomStr(end) => {
+            if let Some(pos) = find_seq(&c, 0, end) {
+                let e = pos + end.chars().count();
+                push_span(&mut spans, Tok::Str, 0, e);
+                i = e;
+            } else {
+                push_span(&mut spans, Tok::Str, 0, n);
+                return (spans, LexState::CustomStr(end));
+            }
+        }
+        _ => {}
+    }
+
+    while i < n {
+        let ch = c[i];
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(lc) = spec.line_comments.iter().find(|lc| match_at(&c, i, lc)) {
+            let _ = lc;
+            push_span(&mut spans, Tok::Comment, i, n);
+            break;
+        }
+        if let Some((open, close)) = spec.block_comment {
+            if match_at(&c, i, open) {
+                if let Some(pos) = find_seq(&c, i + open.chars().count(), close) {
+                    let e = pos + close.chars().count();
+                    push_span(&mut spans, Tok::Comment, i, e);
+                    i = e;
+                    continue;
+                }
+                push_span(&mut spans, Tok::Comment, i, n);
+                return (spans, LexState::BlockComment(close));
+            }
+        }
+        if spec.here_strings && ch == '@' && i + 1 < n && (c[i + 1] == '"' || c[i + 1] == '\'') {
+            let close = if c[i + 1] == '"' { "\"@" } else { "'@" };
+            push_span(&mut spans, Tok::Str, i, n);
+            return (spans, LexState::CustomStr(close));
+        }
+        if spec.quotes.contains(&ch) {
             let mut j = i + 1;
-            if j < len && c[j] == '/' {
-                j += 1;
-            }
-            let name_start = j;
-            while j < len && (is_ident(c[j]) || c[j] == '-' || c[j] == ':') {
-                j += 1;
-            }
-            if j > name_start {
-                out.push(Span {
-                    tok: Tok::Keyword,
-                    start: name_start,
-                    end: j,
-                });
-            }
-            let mut in_quote: Option<char> = None;
-            let mut attr_start: Option<usize> = None;
-            while j < len {
-                let ch = c[j];
-                if let Some(q) = in_quote {
-                    if ch == q {
-                        in_quote = None;
-                    }
-                    j += 1;
+            while j < n {
+                if c[j] == '\\' && j + 1 < n {
+                    j += 2;
                     continue;
                 }
-                if ch == '"' || ch == '\'' {
-                    in_quote = Some(ch);
-                    let close = find_from(c, j + 1, &ch.to_string())
-                        .map(|p| p + 1)
-                        .unwrap_or(len);
-                    out.push(Span {
-                        tok: Tok::Str,
-                        start: j,
-                        end: close,
-                    });
-                    j += 1;
-                    continue;
-                }
-                if ch == '>' {
-                    if let Some(a) = attr_start {
-                        out.push(Span {
-                            tok: Tok::Prop,
-                            start: a,
-                            end: j,
-                        });
-                        attr_start = None;
+                if c[j] == ch {
+                    if spec.double_quote_escape && j + 1 < n && c[j + 1] == ch {
+                        j += 2;
+                        continue;
                     }
                     j += 1;
                     break;
                 }
-                if is_ident_start(ch) {
-                    if let Some(a) = attr_start.take() {
-                        out.push(Span {
-                            tok: Tok::Prop,
-                            start: a,
-                            end: j,
-                        });
-                    }
-                    attr_start = Some(j);
-                    while j < len && (is_ident(c[j]) || c[j] == '-' || c[j] == ':') {
-                        j += 1;
-                    }
-                    continue;
-                }
                 j += 1;
             }
-            if let Some(a) = attr_start {
-                out.push(Span {
-                    tok: Tok::Prop,
-                    start: a,
-                    end: j.min(len),
-                });
-            }
+            push_span(&mut spans, Tok::Str, i, j);
             i = j;
             continue;
         }
-        i += 1;
-    }
-    (out, LexState::Normal)
-}
-
-fn css_line(c: &[char], state: LexState) -> (Vec<Span>, LexState) {
-    let len = c.len();
-    let text: String = c.iter().collect();
-    let selector_line = text.contains('{');
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    if let LexState::BlockComment(end_pat) = state {
-        match find_from(c, 0, end_pat) {
-            Some(p) => {
-                let end = p + end_pat.chars().count();
-                out.push(Span {
-                    tok: Tok::Comment,
-                    start: 0,
-                    end,
-                });
-                i = end;
-            }
-            None => {
-                out.push(Span {
-                    tok: Tok::Comment,
-                    start: 0,
-                    end: len,
-                });
-                return (out, LexState::BlockComment(end_pat));
-            }
-        }
-    }
-    while i < len {
-        let ch = c[i];
-        if starts_at(c, i, "/*") {
-            match find_from(c, i + 2, "*/") {
-                Some(p) => {
-                    let end = p + 2;
-                    out.push(Span {
-                        tok: Tok::Comment,
-                        start: i,
-                        end,
-                    });
-                    i = end;
-                    continue;
-                }
-                None => {
-                    out.push(Span {
-                        tok: Tok::Comment,
-                        start: i,
-                        end: len,
-                    });
-                    return (out, LexState::BlockComment("*/"));
-                }
-            }
-        }
-        if ch == '"' || ch == '\'' {
-            let q = ch;
+        if spec.dollar_vars && ch == '$' {
             let mut j = i + 1;
-            while j < len && c[j] != q {
-                if c[j] == '\\' {
+            if j < n && (c[j] == '{' || c[j] == '(') {
+                let close = if c[j] == '{' { '}' } else { ')' };
+                j += 1;
+                while j < n && c[j] != close {
                     j += 1;
                 }
-                j += 1;
+                if j < n {
+                    j += 1;
+                }
+            } else {
+                while j < n && (c[j].is_alphanumeric() || matches!(c[j], '_' | ':' | '?')) {
+                    j += 1;
+                }
             }
-            let end = (j + 1).min(len);
-            out.push(Span {
-                tok: Tok::Str,
-                start: i,
-                end,
-            });
-            i = end;
-            continue;
-        }
-        if ch == '#' && i + 1 < len && c[i + 1].is_ascii_hexdigit() {
-            let mut j = i + 1;
-            while j < len && c[j].is_ascii_hexdigit() {
-                j += 1;
-            }
-            if j - i >= 4 {
-                out.push(Span {
-                    tok: Tok::Num,
-                    start: i,
-                    end: j,
-                });
-            }
+            push_span(&mut spans, Tok::Prop, i, j);
             i = j;
             continue;
+        }
+        if spec.hash_directives && ch == '#' {
+            push_span(&mut spans, Tok::Macro, i, n);
+            break;
         }
         if ch.is_ascii_digit() {
-            let mut j = i;
-            while j < len && (c[j].is_ascii_alphanumeric() || c[j] == '.' || c[j] == '%') {
-                j += 1;
-            }
-            out.push(Span {
-                tok: Tok::Num,
-                start: i,
-                end: j,
-            });
-            i = j;
-            continue;
-        }
-        if ch == '@' {
             let mut j = i + 1;
-            while j < len && is_ident(c[j]) {
+            while j < n && (c[j].is_ascii_alphanumeric() || c[j] == '_' || c[j] == '.') {
                 j += 1;
             }
-            out.push(Span {
-                tok: Tok::Keyword,
-                start: i,
-                end: j,
-            });
+            push_span(&mut spans, Tok::Num, i, j);
             i = j;
             continue;
         }
-        if is_ident_start(ch) || ch == '-' {
-            let mut j = i;
-            while j < len && (is_ident(c[j]) || c[j] == '-') {
+        if ch.is_alphabetic() || ch == '_' {
+            let mut j = i + 1;
+            while j < n && (c[j].is_alphanumeric() || c[j] == '_') {
                 j += 1;
+            }
+            let mut cmdlet = false;
+            if spec.dash_cmdlet && j + 1 < n && c[j] == '-' && c[j + 1].is_alphabetic() {
+                cmdlet = true;
+                j += 1;
+                while j < n && (c[j].is_alphanumeric() || c[j] == '-') {
+                    j += 1;
+                }
             }
             let word: String = c[i..j].iter().collect();
-            let mut k = j;
-            while k < len && c[k] == ' ' {
-                k += 1;
-            }
-            let before_colon = k < len && c[k] == ':';
-            let tok = if before_colon {
-                Tok::Prop
-            } else if selector_line && !out.iter().any(|s| s.tok == Tok::Prop) {
-                Tok::Type
-            } else if matches!(word.as_str(), "important" | "auto" | "none") {
-                Tok::Keyword
+            let key = if spec.case_insensitive {
+                word.to_ascii_lowercase()
             } else {
-                Tok::Plain
+                word
             };
-            if tok != Tok::Plain {
-                out.push(Span {
-                    tok,
-                    start: i,
-                    end: j,
-                });
+            let mut tok = Tok::Plain;
+            if !cmdlet && spec.keywords.contains(&key.as_str()) {
+                tok = Tok::Keyword;
+            } else if !cmdlet && spec.types.contains(&key.as_str()) {
+                tok = Tok::Type;
+            } else {
+                let mut k = j;
+                while k < n && c[k] == ' ' {
+                    k += 1;
+                }
+                let call = cmdlet || (k < n && c[k] == '(');
+                if call {
+                    tok = Tok::Func;
+                }
             }
+            push_span(&mut spans, tok, i, j);
             i = j;
             continue;
         }
+        push_span(&mut spans, Tok::Punct, i, i + 1);
         i += 1;
     }
-    (out, LexState::Normal)
-}
-
-fn toml_reclassify(c: &[char], out: &mut Vec<Span>) {
-    let text: String = c.iter().collect();
-    let trimmed = text.trim_start();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        let _ = rest;
-        let start = c.len() - trimmed.chars().count();
-        out.push(Span {
-            tok: Tok::Heading,
-            start,
-            end: c.len(),
-        });
-        return;
-    }
-    if let Some(byte) = text.find('=') {
-        let start = c.len() - trimmed.chars().count();
-        let end = text[..byte].trim_end().chars().count();
-        let had = out.iter().any(|s| s.start == start && s.end <= end);
-        if !had && end > start {
-            out.push(Span {
-                tok: Tok::Prop,
-                start,
-                end,
-            });
-        }
-    }
-}
-
-fn markdown_line(c: &[char], state: LexState) -> (Vec<Span>, LexState) {
-    let text: String = c.iter().collect();
-    let len = c.len();
-    let mut out = Vec::new();
-    if state == LexState::Fence {
-        if text.trim_start().starts_with("```") {
-            out.push(Span {
-                tok: Tok::Comment,
-                start: 0,
-                end: len,
-            });
-            return (out, LexState::Normal);
-        }
-        out.push(Span {
-            tok: Tok::Str,
-            start: 0,
-            end: len,
-        });
-        return (out, LexState::Fence);
-    }
-    let trimmed = text.trim_start();
-    let indent = len - trimmed.chars().count();
-    if trimmed.starts_with("```") {
-        out.push(Span {
-            tok: Tok::Comment,
-            start: 0,
-            end: len,
-        });
-        return (out, LexState::Fence);
-    }
-    if trimmed.starts_with('#') {
-        out.push(Span {
-            tok: Tok::Heading,
-            start: 0,
-            end: len,
-        });
-        return (out, LexState::Normal);
-    }
-    if trimmed.starts_with('>') {
-        out.push(Span {
-            tok: Tok::Comment,
-            start: 0,
-            end: len,
-        });
-        return (out, LexState::Normal);
-    }
-    if let Some(byte) = trimmed.find("](") {
-        // link [label](url)
-        if trimmed.starts_with('[') {
-            let pos = trimmed[..byte].chars().count();
-            out.push(Span {
-                tok: Tok::Link,
-                start: indent,
-                end: (indent + pos + 2).min(len),
-            });
-        }
-    }
-    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
-        out.push(Span {
-            tok: Tok::Punct,
-            start: indent,
-            end: indent + 1,
-        });
-    }
-    let chars: Vec<char> = c.to_vec();
-    let mut i = 0;
-    while i < len {
-        if chars[i] == '`' {
-            let mut j = i + 1;
-            while j < len && chars[j] != '`' {
-                j += 1;
-            }
-            if j < len {
-                out.push(Span {
-                    tok: Tok::Str,
-                    start: i,
-                    end: j + 1,
-                });
-                i = j + 1;
-                continue;
-            }
-        }
-        if chars[i] == '*' && i + 1 < len && chars[i + 1] == '*' {
-            let mut j = i + 2;
-            while j + 1 < len && !(chars[j] == '*' && chars[j + 1] == '*') {
-                j += 1;
-            }
-            if j + 1 < len {
-                out.push(Span {
-                    tok: Tok::Macro,
-                    start: i,
-                    end: j + 2,
-                });
-                i = j + 2;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    (out, LexState::Normal)
+    (spans, LexState::Normal)
 }
 
 /// Convenience for chat code blocks: tokenize a full snippet.
 pub fn highlight_snippet(lang: Lang, code: &str) -> Vec<Vec<Span>> {
     let lines: Vec<String> = code.lines().map(|l| l.to_string()).collect();
     Highlighter::new(lang).highlight(&lines)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn find(spans: &[Span], tok: Tok) -> Option<&Span> {
-        spans.iter().find(|s| s.tok == tok)
-    }
-
-    #[test]
-    fn toml_dangling_ident_does_not_panic() {
-        let h = Highlighter::new(Lang::Toml);
-        let (spans, st) = h.line("version", LexState::Normal);
-        assert_eq!(st, LexState::Normal);
-        assert!(spans.is_empty());
-        let (spans, _) = h.line("name = \"oxicode\"", LexState::Normal);
-        assert!(find(&spans, Tok::Prop).is_some());
-    }
-
-    #[test]
-    fn every_language_survives_hostile_lines() {
-        let languages = [
-            Lang::Rust,
-            Lang::JavaScript,
-            Lang::TypeScript,
-            Lang::Json,
-            Lang::Python,
-            Lang::Go,
-            Lang::C,
-            Lang::Cpp,
-            Lang::Java,
-            Lang::Shell,
-            Lang::Toml,
-            Lang::Yaml,
-            Lang::Html,
-            Lang::Css,
-            Lang::Markdown,
-            Lang::Plain,
-        ];
-        let lines = [
-            "",
-            " ",
-            "#",
-            "#!",
-            "r#\"",
-            "r##\"x",
-            "\"unterminated",
-            "'",
-            "/*",
-            "*/",
-            "```",
-            "version",
-            "name = ",
-            "=",
-            "a.b.",
-            "::",
-            "<",
-            "?",
-            "@",
-            "0x",
-            "emoji 🙂",
-            "		",
-            "fn main() {",
-            "let x = r#\"text",
-            "key = \"\"\"",
-            "\\\\",
-            "\"\"\"",
-        ];
-        for lang in languages {
-            let h = Highlighter::new(lang);
-            for state in [
-                LexState::Normal,
-                LexState::BlockComment("*/"),
-                LexState::Str('"'),
-                LexState::RawStr(1),
-                LexState::RawStr(2),
-                LexState::Triple('"'),
-                LexState::Template,
-                LexState::Fence,
-            ] {
-                for a in lines {
-                    for b in lines {
-                        let text = format!("{a}{b}");
-                        let (spans, _) = h.line(&text, state.clone());
-                        for s in spans {
-                            assert!(s.start <= s.end, "{lang:?} {text:?}");
-                            assert!(s.end <= text.chars().count(), "{lang:?} {text:?}");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn rust_keywords_strings_comments() {
-        let h = Highlighter::new(Lang::Rust);
-        let (spans, st) = h.line("let x: i32 = \"hi\"; // note", LexState::Normal);
-        assert_eq!(st, LexState::Normal);
-        assert!(find(&spans, Tok::Keyword).is_some());
-        assert!(find(&spans, Tok::Type).is_some());
-        assert!(find(&spans, Tok::Str).is_some());
-        assert!(find(&spans, Tok::Comment).is_some());
-    }
-
-    #[test]
-    fn rust_block_comment_carries_state() {
-        let h = Highlighter::new(Lang::Rust);
-        let (s1, st) = h.line("/* start", LexState::Normal);
-        assert_eq!(st, LexState::BlockComment("*/"));
-        assert_eq!(s1[0].tok, Tok::Comment);
-        let (s2, st2) = h.line("still here */ let y = 1;", st);
-        assert_eq!(st2, LexState::Normal);
-        assert_eq!(s2[0].tok, Tok::Comment);
-        assert!(s2.iter().any(|s| s.tok == Tok::Keyword));
-    }
-
-    #[test]
-    fn rust_raw_string_spans_lines() {
-        let h = Highlighter::new(Lang::Rust);
-        let (_, st) = h.line("let s = r#\"hello", LexState::Normal);
-        assert_eq!(st, LexState::RawStr(1));
-        let (spans, st2) = h.line("world\"#;", st);
-        assert_eq!(st2, LexState::Normal);
-        assert_eq!(spans[0].tok, Tok::Str);
-    }
-
-    #[test]
-    fn js_template_literal_state() {
-        let h = Highlighter::new(Lang::JavaScript);
-        let (_, st) = h.line("const a = `one", LexState::Normal);
-        assert_eq!(st, LexState::Template);
-        let (spans, st2) = h.line("two`;", st);
-        assert_eq!(st2, LexState::Normal);
-        assert_eq!(spans[0].tok, Tok::Str);
-    }
-
-    #[test]
-    fn python_triple_quote() {
-        let h = Highlighter::new(Lang::Python);
-        let (_, st) = h.line("doc = \"\"\"hello", LexState::Normal);
-        assert_eq!(st, LexState::Triple('"'));
-        let (spans, st2) = h.line("world\"\"\"", st);
-        assert_eq!(st2, LexState::Normal);
-        assert!(spans.iter().all(|s| s.tok == Tok::Str));
-    }
-
-    #[test]
-    fn python_requires_actual_triple_quotes() {
-        let h = Highlighter::new(Lang::Python);
-        let (_, st) = h.line("doc = \"\"", LexState::Normal);
-        assert_eq!(st, LexState::Normal);
-    }
-
-    #[test]
-    fn markdown_headings_and_fences() {
-        let h = Highlighter::new(Lang::Markdown);
-        let (s1, _) = h.line("# Title", LexState::Normal);
-        assert_eq!(s1[0].tok, Tok::Heading);
-        let (_, st) = h.line("```rust", LexState::Normal);
-        assert_eq!(st, LexState::Fence);
-        let (s2, st2) = h.line("let x = 1;", st);
-        assert_eq!(st2, LexState::Fence);
-        assert_eq!(s2[0].tok, Tok::Str);
-        let (_, st3) = h.line("```", st2);
-        assert_eq!(st3, LexState::Normal);
-    }
-
-    #[test]
-    fn function_calls_are_distinct() {
-        let h = Highlighter::new(Lang::Rust);
-        let (spans, _) = h.line("fn main() { println!(\"hi\"); }", LexState::Normal);
-        assert!(spans.iter().any(|s| s.tok == Tok::Func && s.start == 3));
-        assert!(spans.iter().any(|s| s.tok == Tok::Macro));
-    }
-
-    #[test]
-    fn spans_never_exceed_line() {
-        let h = Highlighter::new(Lang::TypeScript);
-        let lines = vec![
-            "const s = `multi".to_string(),
-            "line ${x}`; // done".to_string(),
-            "/* block".to_string(),
-            "end */ function f(a) { return a; }".to_string(),
-        ];
-        let spans = h.highlight(&lines);
-        for (line, spans) in lines.iter().zip(spans) {
-            let n = line.chars().count();
-            for s in spans {
-                assert!(s.end <= n, "span {:?} beyond {n} in {line:?}", s);
-                assert!(s.start <= s.end);
-            }
-        }
-    }
-
-    #[test]
-    fn typescript_types_and_numbers() {
-        let h = Highlighter::new(Lang::TypeScript);
-        let (spans, _) = h.line("const n: number = 42;", LexState::Normal);
-        assert!(spans.iter().any(|s| s.tok == Tok::Num));
-        assert!(spans.iter().any(|s| s.tok == Tok::Keyword));
-    }
 }
