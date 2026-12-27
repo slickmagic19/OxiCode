@@ -1659,6 +1659,7 @@ _Exported from OxiCode_
                     self.agent.active = Some(id.clone());
                     self.agent.messages.clear();
                     self.agent.todos.clear();
+                    self.agent.run_error = None;
                     self.agent.run = crate::agent::RunStatus::Idle;
                     self.agent.messages_loading = true;
                     self.agent_cmd.send(Cmd::SelectSession(id));
@@ -1669,6 +1670,7 @@ _Exported from OxiCode_
                     if self.agent.active.as_deref() == Some(id.as_str()) {
                         self.agent.active = None;
                         self.agent.messages.clear();
+                        self.agent.run_error = None;
                     }
                     self.agent_cmd.send(Cmd::Refresh);
                 }
@@ -1715,6 +1717,15 @@ _Exported from OxiCode_
                             self.toast("Agent run finished".to_string(), false);
                             self.ping_window();
                         }
+                    }
+                }
+                Ev::RunFailed { session, message } => {
+                    if self.agent.active.as_deref() == Some(session.as_str())
+                        || self.agent.active.is_none()
+                    {
+                        self.agent.run = RunStatus::Idle;
+                        self.agent.run_error = Some(message);
+                        self.agent_ui.stick_bottom = true;
                     }
                 }
                 Ev::Log(line) => {
@@ -1765,6 +1776,7 @@ _Exported from OxiCode_
                         self.agent.messages.clear();
                         self.agent.todos.clear();
                         self.agent.messages_loading = true;
+                        self.agent.run_error = None;
                     }
                     self.agent.active = Some(id.clone());
                     self.agent.run = crate::agent::RunStatus::Idle;
@@ -1871,6 +1883,7 @@ _Exported from OxiCode_
                     self.agent_ui.composer.clear();
                     self.agent_ui.stick_bottom = true;
                     self.agent.error = None;
+                    self.agent.run_error = None;
                     self.agent_cmd.send(Cmd::Send {
                         text,
                         model: self.settings.model.clone(),
@@ -1976,6 +1989,7 @@ _Exported from OxiCode_
                     {
                         self.agent_ui.stick_bottom = true;
                         self.agent.error = None;
+                        self.agent.run_error = None;
                         self.agent_cmd.send(Cmd::Send {
                             text,
                             model: self.settings.model.clone(),
@@ -2021,7 +2035,10 @@ _Exported from OxiCode_
                     self.settings.agent = Some(name);
                     self.save_user_settings();
                 }
-                AgentAction::ClearError => self.agent.error = None,
+                AgentAction::ClearError => {
+                    self.agent.error = None;
+                    self.agent.run_error = None;
+                }
                 AgentAction::OpenSettings => self.settings_open = true,
                 AgentAction::Suggest(text) => {
                     self.agent_ui.composer = text;
