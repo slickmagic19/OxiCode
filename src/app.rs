@@ -327,6 +327,55 @@ struct FsPrompt {
     value: String,
 }
 
+/// What closing a tab does: prompt when the buffer differs from disk, or close
+/// straight away when there is nothing to lose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseDecision {
+    Confirm,
+    CloseNow,
+}
+
+fn close_decision(buffer: &Buffer) -> CloseDecision {
+    if buffer.dirty {
+        CloseDecision::Confirm
+    } else {
+        CloseDecision::CloseNow
+    }
+}
+
+/// Draw one tab's close control. The X is always hit-testable, so a dirty tab
+/// can still be closed; while the buffer is dirty and the pointer is not on the
+/// button, the unsaved dot takes the X's place.
+fn tab_close_control(ui: &mut Ui, idx: usize, rect: egui::Rect, dirty: bool) -> bool {
+    let close_resp = ui.interact(rect, ui.scope_id().with(("tab-close", idx)), Sense::click());
+    let hovered = close_resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(4),
+            Color32::from_white_alpha(10),
+        );
+    }
+    if dirty && !hovered {
+        ui.painter()
+            .circle_filled(rect.center(), 3.0, theme::active().accent);
+    } else {
+        icons::paint(
+            ui.painter(),
+            rect.shrink(5.0),
+            Icon::Close,
+            if hovered {
+                theme::active().text
+            } else {
+                theme::active().text_faint
+            },
+            1.0,
+        );
+    }
+    close_resp.clicked()
+}
+
 impl OxiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let user_settings = Settings::load();
@@ -578,8 +627,7 @@ impl OxiApp {
                 .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
             {
                 if self.open[idx].buffer.text() != text {
-                    self.open[idx].buffer.reload(&text);
-                    self.open[idx].buffer.dirty = true;
+                    self.open[idx].buffer.restore_unsaved(&text);
                     restored += 1;
                 }
             }
@@ -1256,7 +1304,6 @@ _Exported from OxiCode_
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 file.buffer.reload(&text);
-                file.buffer.dirty = false;
                 file.buffer.mark_saved();
                 file.disk_mtime = std::fs::metadata(&path)
                     .ok()
@@ -1398,10 +1445,13 @@ _Exported from OxiCode_
     }
 
     fn request_close(&mut self, idx: usize) {
-        match self.open.get(idx) {
-            Some(f) if f.buffer.dirty => self.close_confirm = Some(idx),
-            Some(_) => self.close_tab(idx),
-            None => {}
+        let Some(f) = self.open.get(idx) else {
+            return;
+        };
+        if close_decision(&f.buffer) == CloseDecision::Confirm {
+            self.close_confirm = Some(idx);
+        } else {
+            self.close_tab(idx);
         }
     }
 
@@ -4055,49 +4105,8 @@ _Exported from OxiCode_
                             pos2(rect.right() - 16.0, rect.center().y),
                             vec2(18.0, 18.0),
                         );
-                        if dirty {
-                            ui.painter().circle_filled(
-                                close_rect.center(),
-                                3.0,
-                                theme::active().accent,
-                            );
-                        }
-                        if !dirty || resp.hovered() {
-                            let close_resp = ui.interact(
-                                close_rect,
-                                ui.scope_id().with(("tab-close", idx)),
-                                Sense::click(),
-                            );
-                            if close_resp.hovered() && !dirty {
-                                ui.painter().rect_filled(
-                                    close_rect,
-                                    egui::CornerRadius::same(4),
-                                    Color32::from_white_alpha(10),
-                                );
-                            }
-                            if !dirty || close_resp.hovered() {
-                                icons::paint(
-                                    ui.painter(),
-                                    close_rect.shrink(5.0),
-                                    Icon::Close,
-                                    if close_resp.hovered() {
-                                        theme::active().text
-                                    } else {
-                                        theme::active().text_faint
-                                    },
-                                    1.0,
-                                );
-                            }
-                            if dirty && close_resp.hovered() {
-                                ui.painter().rect_filled(
-                                    close_rect,
-                                    egui::CornerRadius::same(4),
-                                    Color32::from_white_alpha(10),
-                                );
-                            }
-                            if close_resp.clicked() {
-                                close = Some(idx);
-                            }
+                        if tab_close_control(ui, idx, close_rect, dirty) {
+                            close = Some(idx);
                         }
                         if resp.clicked() {
                             if ui.input(|i| i.modifiers.command) && self.second.is_some() {
@@ -6856,7 +6865,8 @@ fn chrome_icon(ui: &mut Ui, rect: egui::Rect, icon: Icon, tip: &str) -> egui::Re
 
 #[cfg(test)]
 mod tests {
-    use super::NavHistory;
+    use super::{close_decision, tab_close_control, CloseDecision, NavHistory};
+    use crate::editor::{Buffer, Pos};
     use std::path::PathBuf;
 
     fn hist(paths: &[&str]) -> NavHistory {
@@ -6928,5 +6938,118 @@ mod tests {
     fn unknown_languages_report_no_formatter() {
         let path = std::path::Path::new("notes.txt");
         assert!(super::format_source(path, "hello").is_err());
+    }
+
+    #[test]
+    fn close_skips_confirm_after_undoing_back_to_saved() {
+        let mut b = Buffer::from_text(Some(PathBuf::from("t.rs")), "let x = 1;");
+        assert_eq!(close_decision(&b), CloseDecision::CloseNow);
+        b.set_cursor(Pos::new(0, 9), false);
+        b.insert_text_at(" // edit", 1.0);
+        assert_eq!(close_decision(&b), CloseDecision::Confirm);
+        assert!(b.undo());
+        assert_eq!(
+            close_decision(&b),
+            CloseDecision::CloseNow,
+            "an undone edit leaves nothing to prompt about"
+        );
+        assert!(b.redo());
+        assert_eq!(close_decision(&b), CloseDecision::Confirm);
+    }
+
+    fn headless() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        ctx
+    }
+
+    fn drive(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        rect: egui::Rect,
+        dirty: bool,
+    ) -> (Vec<egui::FullOutput>, Vec<bool>) {
+        let center = rect.center();
+        let frames: Vec<Vec<egui::Event>> = vec![
+            vec![],
+            vec![egui::Event::PointerMoved(center)],
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        ];
+        let mut outputs = Vec::new();
+        let mut clicks = Vec::new();
+        for events in frames {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let mut clicked = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                clicked = tab_close_control(ui, 0, rect, dirty);
+            });
+            out.textures_delta.clear();
+            outputs.push(out);
+            clicks.push(clicked);
+        }
+        (outputs, clicks)
+    }
+
+    fn dot_count(out: &egui::FullOutput, center: egui::Pos2) -> usize {
+        let accent = crate::theme::active().accent;
+        out.shapes
+            .iter()
+            .filter(|s| match &s.shape {
+                egui::Shape::Circle(c) => {
+                    c.fill == accent
+                        && (c.radius - 3.0).abs() < 0.01
+                        && (c.center - center).length() < 0.01
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    #[test]
+    fn dirty_tab_shows_dot_and_close_is_still_clickable() {
+        let ctx = headless();
+        let size = egui::vec2(120.0, 40.0);
+        let rect = egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(18.0, 18.0));
+        let (outputs, clicks) = drive(&ctx, size, rect, true);
+        assert!(
+            dot_count(&outputs[0], rect.center()) >= 1,
+            "a dirty tab shows the unsaved dot while the pointer is away"
+        );
+        assert!(
+            clicks.iter().any(|c| *c),
+            "clicking the close control on a dirty tab must register a close"
+        );
+    }
+
+    #[test]
+    fn clean_tab_has_no_dot_and_closes() {
+        let ctx = headless();
+        let size = egui::vec2(120.0, 40.0);
+        let rect = egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(18.0, 18.0));
+        let (outputs, clicks) = drive(&ctx, size, rect, false);
+        assert_eq!(dot_count(&outputs[0], rect.center()), 0);
+        assert!(clicks.iter().any(|c| *c));
     }
 }

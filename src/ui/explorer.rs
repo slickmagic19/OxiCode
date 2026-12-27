@@ -131,6 +131,8 @@ pub enum CreateAction {
 struct Look<'a> {
     theme: &'a Theme,
     active: Option<&'a Path>,
+    /// Paths of open buffers that differ from disk, for the tree's unsaved dots.
+    dirty: &'a HashSet<&'a Path>,
 }
 
 /// Everything the tree needs beyond its own state: how to draw, which file is
@@ -197,7 +199,12 @@ pub fn show_tree(
     if !tree.root_open {
         return out;
     }
-    let look = Look { theme, active };
+    let dirty: HashSet<&Path> = editors.iter().filter(|e| e.dirty).map(|e| e.path).collect();
+    let look = Look {
+        theme,
+        active,
+        dirty: &dirty,
+    };
 
     crate::ui::vscroll(ui, "explorer-scroll")
         .auto_shrink([false, false])
@@ -464,7 +471,9 @@ fn show_entry(
         1.1,
     );
     let text_x = icon_x + 12.0;
-    let available = (rect.right() - text_x - 8.0).max(24.0);
+    let dirty = !entry.is_dir && look.dirty.contains(entry.path.as_path());
+    let dot_x = rect.right() - sidebar::PAD - 4.0;
+    let available = (rect.right() - text_x - 8.0 - if dirty { 12.0 } else { 0.0 }).max(24.0);
     ui.painter().text(
         pos2(text_x, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -476,6 +485,10 @@ fn show_entry(
             theme.text_dim
         },
     );
+    if dirty {
+        ui.painter()
+            .circle_filled(pos2(dot_x, rect.center().y), 3.0, theme.accent);
+    }
 
     let resp = resp.on_hover_text(&entry.name);
     let mut out = None;
@@ -1145,4 +1158,101 @@ fn hit_row(ui: &mut Ui, hit: &SearchHit, theme: &Theme) -> bool {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{show_tree, EditorRef, TreeState, TreeStyle};
+    use std::path::Path;
+
+    fn headless() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        ctx
+    }
+
+    fn fixture(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("oxicode-explorer-dirty-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "hello").unwrap();
+        dir
+    }
+
+    fn accent_dots(out: &egui::FullOutput, dir: &Path) -> usize {
+        let accent = crate::theme::active().accent;
+        let row_center = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.fill == accent && (c.radius - 3.0).abs() < 0.01 => {
+                    Some(c.center)
+                }
+                _ => None,
+            })
+            .inspect(|center| {
+                assert!(
+                    center.x > 60.0,
+                    "dot should sit at the right of the tree row, not in the icon gutter: {center:?} in {dir:?}"
+                );
+            })
+            .count();
+        row_center
+    }
+
+    fn render(dirty: bool, tag: &str) -> (egui::FullOutput, std::path::PathBuf) {
+        let dir = fixture(tag);
+        let path = dir.join("notes.txt");
+        let mut tree = TreeState::default();
+        tree.open_editors_open = false;
+        let ctx = headless();
+        let size = egui::vec2(260.0, 160.0);
+        let mut out = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let editors = [EditorRef {
+                path: &path,
+                name: "notes.txt",
+                dirty,
+            }];
+            let mut produced = ctx.run_ui(input, |ui| {
+                let _ = show_tree(
+                    ui,
+                    &dir,
+                    &mut tree,
+                    TreeStyle {
+                        theme: &crate::theme::DARK,
+                        active: None,
+                        show_editors: false,
+                    },
+                    &editors,
+                    &mut None,
+                );
+            });
+            produced.textures_delta.clear();
+            out = Some(produced);
+        }
+        (out.unwrap(), dir)
+    }
+
+    #[test]
+    fn explorer_marks_dirty_open_file_with_a_dot() {
+        let (out, dir) = render(true, "dirty");
+        assert!(
+            accent_dots(&out, &dir) >= 1,
+            "tree row for a dirty buffer shows an unsaved dot"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explorer_has_no_dot_for_clean_file() {
+        let (out, dir) = render(false, "clean");
+        assert_eq!(accent_dots(&out, &dir), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

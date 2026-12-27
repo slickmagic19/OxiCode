@@ -53,7 +53,12 @@ pub struct Buffer {
     /// Further carets, each a (start, end) range in document order. Empty for
     /// the ordinary single-caret buffer.
     pub extras: Vec<(Pos, Pos)>,
+    /// Whether the buffer differs from the content last loaded from or written
+    /// to disk. Kept in sync by edits, undo/redo and saves.
     pub dirty: bool,
+    /// The document as last loaded, saved or reverted, used to recompute
+    /// [`Buffer::dirty`] after edits and history moves.
+    saved: Vec<String>,
     pub scroll_y: f32,
     pub rev: u64,
     pub lang: Lang,
@@ -176,6 +181,7 @@ impl Buffer {
         };
         let indent_unit = detect_indent(&lines);
         let tab_width = indent_unit.len().clamp(1, 8);
+        let saved = lines.clone();
         Self {
             path,
             lines,
@@ -183,6 +189,7 @@ impl Buffer {
             anchor: None,
             extras: Vec::new(),
             dirty: false,
+            saved,
             scroll_y: 0.0,
             rev: 1,
             lang,
@@ -295,10 +302,17 @@ impl Buffer {
 
     fn touched(&mut self) {
         self.rev += 1;
-        self.dirty = true;
+        self.sync_dirty();
+    }
+
+    /// Recompute the unsaved flag from the actual difference against the saved
+    /// content, so undoing back to what is on disk reads clean again.
+    fn sync_dirty(&mut self) {
+        self.dirty = self.lines != self.saved;
     }
 
     pub fn mark_saved(&mut self) {
+        self.saved = self.lines.clone();
         self.dirty = false;
         self.last_kind = None;
     }
@@ -1331,8 +1345,8 @@ impl Buffer {
         self.cursor = self.clamp_pos(snap.cursor);
         self.anchor = snap.anchor;
         self.extras.clear();
-        self.dirty = true;
         self.rev += 1;
+        self.sync_dirty();
         self.last_kind = None;
         true
     }
@@ -1361,14 +1375,13 @@ impl Buffer {
         self.cursor = self.clamp_pos(snap.cursor);
         self.anchor = snap.anchor;
         self.extras.clear();
-        self.dirty = true;
         self.rev += 1;
+        self.sync_dirty();
         self.last_kind = None;
         true
     }
 
-    /// Replace the whole document after an external change (agent edit).
-    pub fn reload(&mut self, text: &str) {
+    fn set_lines(&mut self, text: &str) {
         self.lines = text
             .split('\n')
             .map(|l| l.trim_end_matches('\r').to_string())
@@ -1376,14 +1389,35 @@ impl Buffer {
         if self.lines.is_empty() {
             self.lines.push(String::new());
         }
+    }
+
+    /// Replace the whole document after an external change (agent edit).
+    pub fn reload(&mut self, text: &str) {
+        self.set_lines(text);
         self.cursor = self.clamp_pos(self.cursor);
         self.anchor = None;
+        self.saved = self.lines.clone();
         self.dirty = false;
         self.rev += 1;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.undo_bytes = 0;
         self.redo_bytes = 0;
+    }
+
+    /// Restore unsaved text on top of the on-disk baseline (crash recovery),
+    /// so the dirty flag and undo-to-saved keep matching that baseline.
+    pub fn restore_unsaved(&mut self, text: &str) {
+        self.set_lines(text);
+        self.cursor = self.clamp_pos(self.cursor);
+        self.anchor = None;
+        self.rev += 1;
+        self.sync_dirty();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.undo_bytes = 0;
+        self.redo_bytes = 0;
+        self.last_kind = None;
     }
 
     pub fn position_label(&self) -> String {
@@ -1740,6 +1774,89 @@ three"
         assert!(b.redo());
         assert_eq!(b.text(), "abc");
         assert!(!b.redo());
+    }
+
+    #[test]
+    fn undoing_back_to_saved_content_clears_dirty() {
+        let mut b = buf("hello");
+        b.set_cursor(Pos::new(0, 5), false);
+        b.insert_text_at(" world", 1.0);
+        assert_eq!(b.text(), "hello world");
+        assert!(b.dirty);
+        assert!(b.undo());
+        assert_eq!(b.text(), "hello");
+        assert!(!b.dirty, "undo back to the saved text is clean");
+    }
+
+    #[test]
+    fn redo_after_undo_to_saved_dirties_again() {
+        let mut b = buf("hello");
+        b.set_cursor(Pos::new(0, 5), false);
+        b.insert_text_at(" world", 1.0);
+        assert!(b.undo());
+        assert!(!b.dirty);
+        assert!(b.redo());
+        assert_eq!(b.text(), "hello world");
+        assert!(b.dirty, "redo restores the difference from disk");
+    }
+
+    #[test]
+    fn undo_partway_stays_dirty_until_saved() {
+        let mut b = buf("one");
+        b.set_cursor(Pos::new(0, 3), false);
+        b.insert_text_at(" two", 1.0);
+        b.insert_text_at(" three", 2.0);
+        assert!(b.undo());
+        assert_eq!(b.text(), "one two");
+        assert!(b.dirty, "still differs from the saved text");
+        assert!(b.undo());
+        assert_eq!(b.text(), "one");
+        assert!(!b.dirty);
+    }
+
+    #[test]
+    fn saving_moves_the_clean_baseline() {
+        let mut b = buf("one");
+        b.set_cursor(Pos::new(0, 3), false);
+        b.insert_text_at(" two", 1.0);
+        b.mark_saved();
+        assert!(!b.dirty, "a save clears the flag");
+        assert!(b.undo());
+        assert_eq!(b.text(), "one");
+        assert!(b.dirty, "undoing past a save differs from what was written");
+        assert!(b.redo());
+        assert!(!b.dirty, "redoing to the saved text is clean");
+    }
+
+    #[test]
+    fn new_edit_after_undoing_to_saved_dirties_again() {
+        let mut b = buf("hello");
+        b.set_cursor(Pos::new(0, 5), false);
+        b.insert_text_at("!", 1.0);
+        assert!(b.undo());
+        assert!(!b.dirty);
+        b.set_cursor(Pos::new(0, 5), false);
+        b.insert_char('?');
+        assert!(b.dirty);
+    }
+
+    #[test]
+    fn recorded_text_can_be_clean_on_a_new_buffer() {
+        let mut b = buf("x");
+        b.reload("x");
+        assert!(!b.dirty);
+        b.reload("y");
+        assert!(!b.dirty, "a reload adopts the file as the clean baseline");
+    }
+
+    #[test]
+    fn crash_recovery_keeps_the_disk_baseline() {
+        let mut b = buf("saved");
+        b.restore_unsaved("unsaved edit");
+        assert!(b.dirty);
+        assert_eq!(b.text(), "unsaved edit");
+        b.reload("saved");
+        assert!(!b.dirty);
     }
 
     #[test]
