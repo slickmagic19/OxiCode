@@ -32,18 +32,24 @@ fn text_width(panel_w: f32) -> f32 {
 }
 
 /// How many rows the prompt needs at this panel width, clamped to the card.
+/// Mirrors the text field's own wrap and trailing-whitespace handling so the
+/// card is sized for the rows the field actually lays out.
 fn rows_for(ctx: &egui::Context, text: &str, panel_w: f32) -> usize {
     if text.trim().is_empty() {
         return MIN_ROWS;
     }
+    let font_id = crate::theme::ui_font(13.5);
+    let line_height = ctx.fonts_mut(|f| f.row_height(&font_id));
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = text_width(panel_w);
+    job.keep_trailing_whitespace = true;
     job.append(
         text,
         0.0,
         egui::TextFormat {
-            font_id: crate::theme::ui_font(13.5),
+            font_id,
             color: Color32::WHITE,
+            line_height: Some(line_height),
             ..Default::default()
         },
     );
@@ -54,6 +60,24 @@ fn rows_for(ctx: &egui::Context, text: &str, panel_w: f32) -> usize {
 /// Height of the card itself (attachments excluded).
 pub fn card_height(ctx: &egui::Context, state: &AgentUi, panel_w: f32) -> f32 {
     PAD_TOP + rows_for(ctx, &state.composer, panel_w) as f32 * ROW_H + FOOTER_H
+}
+
+/// The box the scrolling text field lives in, in panel coordinates. The field
+/// never paints outside this rect; prompts taller than `MAX_ROWS` scroll here.
+pub fn text_area(
+    ctx: &egui::Context,
+    state: &AgentUi,
+    panel: egui::Rect,
+    card_top: f32,
+) -> egui::Rect {
+    let rows = rows_for(ctx, &state.composer, panel.width());
+    let box_left = panel.left() + PANEL_INSET;
+    let box_right = panel.right() - PANEL_INSET;
+    let top = card_top + PAD_TOP;
+    egui::Rect::from_min_max(
+        egui::pos2(box_left + TEXT_INSET_LEFT, top),
+        egui::pos2(box_right - TEXT_INSET_RIGHT, top + rows as f32 * ROW_H),
+    )
 }
 
 /// Total height the composer needs inside the panel, attachments included.
@@ -133,11 +157,7 @@ pub fn composer(
     let inner_left = box_rect.left() + TEXT_INSET_LEFT;
     let inner_right = box_rect.right() - TEXT_INSET_RIGHT;
     let rows = rows_for(ui.ctx(), &state.composer, rect.width());
-    let text_rect = egui::Rect::from_min_max(
-        egui::pos2(inner_left, box_rect.top() + PAD_TOP),
-        egui::pos2(inner_right, box_rect.bottom() - FOOTER_H),
-    );
-    let _ = rows;
+    let text_rect = text_area(ui.ctx(), state, rect, top);
     let mut text_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(text_rect)
@@ -185,21 +205,32 @@ pub fn composer(
         actions.push(AgentAction::PasteClipboard);
     }
 
-    let edit = text_ui.add(
-        egui::TextEdit::multiline(&mut state.composer)
-            .id(id)
-            .frame(egui::Frame::NONE)
-            .desired_width(text_rect.width())
-            .desired_rows(2)
-            .hint_text(
-                egui::RichText::new("Ask, build, refactor…")
-                    .size(13.5)
-                    .color(theme.text_faint),
+    // The field grows with the prompt but the viewport is pinned to the card:
+    // anything past the last visible row scrolls inside `text_rect`, so it can
+    // never paint over the footer chips or the send control.
+    let edit = egui::ScrollArea::vertical()
+        .id_salt(("composer-scroll", id))
+        .max_width(text_rect.width())
+        .max_height(text_rect.height())
+        .auto_shrink(false)
+        .show(&mut text_ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut state.composer)
+                    .id(id)
+                    .frame(egui::Frame::NONE)
+                    .desired_width(ui.available_width())
+                    .desired_rows(rows)
+                    .hint_text(
+                        egui::RichText::new("Ask, build, refactor…")
+                            .size(13.5)
+                            .color(theme.text_faint),
+                    )
+                    .font(crate::theme::ui_font(13.5))
+                    .text_color(theme.text)
+                    .margin(Vec2::ZERO),
             )
-            .font(crate::theme::ui_font(13.5))
-            .text_color(theme.text)
-            .margin(Vec2::ZERO),
-    );
+        })
+        .inner;
     if state.focus_composer {
         edit.request_focus();
         state.focus_composer = false;
