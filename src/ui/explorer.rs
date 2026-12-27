@@ -158,6 +158,21 @@ pub fn show_tree(
     editors: &[EditorRef<'_>],
     new: &mut Option<NewEntry>,
 ) -> TreeOutcome {
+    let gap = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let out = show_tree_rows(ui, root, tree, style, editors, new);
+    ui.spacing_mut().item_spacing.y = gap;
+    out
+}
+
+fn show_tree_rows(
+    ui: &mut Ui,
+    root: &Path,
+    tree: &mut TreeState,
+    style: TreeStyle<'_>,
+    editors: &[EditorRef<'_>],
+    new: &mut Option<NewEntry>,
+) -> TreeOutcome {
     let theme = style.theme;
     let active = style.active;
     let mut out = TreeOutcome::default();
@@ -165,22 +180,25 @@ pub fn show_tree(
     // Open editors, like VS Code's "OPEN EDITORS" block. The header is always
     // there so the tree below never jumps when the first tab opens.
     if style.show_editors {
-        if sidebar::section_title(ui, "Open Editors", tree.open_editors_open, false, theme) {
-            tree.open_editors_open = !tree.open_editors_open;
-        }
-        if tree.open_editors_open {
-            for editor in editors {
-                let mut row = EditorRow {
-                    name: editor.name,
-                    dirty: editor.dirty,
-                    selected: active == Some(editor.path),
-                    theme,
-                };
-                if let Some(a) = row.show(ui, editor.path) {
-                    out.action = Some(a);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if sidebar::section_title(ui, "Open Editors", tree.open_editors_open, false, theme) {
+                tree.open_editors_open = !tree.open_editors_open;
+            }
+            if tree.open_editors_open {
+                for editor in editors {
+                    let mut row = EditorRow {
+                        name: editor.name,
+                        dirty: editor.dirty,
+                        selected: active == Some(editor.path),
+                        theme,
+                    };
+                    if let Some(a) = row.show(ui, editor.path) {
+                        out.action = Some(a);
+                    }
                 }
             }
-        }
+        });
     }
 
     let title = root
@@ -218,13 +236,7 @@ pub fn show_tree(
                 }
             }
             let entries = tree.children_of(root).clone();
-            let has_both = entries.iter().any(|e| e.is_dir) && entries.iter().any(|e| !e.is_dir);
-            let mut prev_dir = true;
             for entry in entries {
-                if !entry.is_dir && prev_dir && has_both {
-                    ui.add_space(6.0);
-                }
-                prev_dir = entry.is_dir;
                 if let Some(a) = show_entry(ui, &entry, 0, tree, look) {
                     out.action = Some(a);
                 }
@@ -826,6 +838,7 @@ pub fn show_search(
     crate::ui::vscroll(ui, "search-results")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             let mut i = 0usize;
             while i < state.results.len() {
                 let start = i;
@@ -1162,7 +1175,7 @@ fn hit_row(ui: &mut Ui, hit: &SearchHit, theme: &Theme) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{show_tree, EditorRef, TreeState, TreeStyle};
+    use super::{show_search, show_tree, EditorRef, SearchHit, SearchState, TreeState, TreeStyle};
     use std::path::Path;
 
     fn headless() -> egui::Context {
@@ -1253,6 +1266,198 @@ mod tests {
     fn explorer_has_no_dot_for_clean_file() {
         let (out, dir) = render(false, "clean");
         assert_eq!(accent_dots(&out, &dir), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn label_centers(out: &egui::FullOutput) -> Vec<(String, f32)> {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_string(),
+                    t.pos.y + t.galley.size().y * 0.5,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn center_of(labels: &[(String, f32)], text: &str, nth: usize) -> f32 {
+        labels
+            .iter()
+            .filter(|(t, _)| t == text)
+            .nth(nth)
+            .unwrap_or_else(|| panic!("label {text:?} #{nth} was not painted"))
+            .1
+    }
+
+    fn assert_pitch(labels: &[(String, f32)], names: &[(&str, usize)], what: &str) {
+        let ys: Vec<f32> = names
+            .iter()
+            .map(|&(name, nth)| center_of(labels, name, nth))
+            .collect();
+        for pair in ys.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(
+                (gap - 22.0).abs() < 0.5,
+                "{what}: rows should sit on a 22 px rhythm, got {gap:.2} px between {pair:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_and_folder_rows_share_a_uniform_22px_rhythm() {
+        let dir = std::env::temp_dir().join("oxicode-explorer-rhythm");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        for rel in [
+            "assets/logo.png",
+            "src/main.rs",
+            "NeckflixLive.zip",
+            "notes.txt",
+            "readme.md",
+        ] {
+            std::fs::write(dir.join(rel), "x").unwrap();
+        }
+        let main = dir.join("src/main.rs");
+        let zip = dir.join("NeckflixLive.zip");
+        let notes = dir.join("notes.txt");
+        let mut tree = TreeState::default();
+        tree.open.insert(dir.join("src"));
+        let ctx = headless();
+        let size = egui::vec2(320.0, 620.0);
+        let mut out = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let editors = [
+                super::EditorRef {
+                    path: &main,
+                    name: "main.rs",
+                    dirty: true,
+                },
+                super::EditorRef {
+                    path: &zip,
+                    name: "NeckflixLive.zip",
+                    dirty: true,
+                },
+                super::EditorRef {
+                    path: &notes,
+                    name: "notes.txt",
+                    dirty: false,
+                },
+            ];
+            let mut produced = ctx.run_ui(input, |ui| {
+                let _ = show_tree(
+                    ui,
+                    &dir,
+                    &mut tree,
+                    TreeStyle {
+                        theme: &crate::theme::DARK,
+                        active: Some(&main),
+                        show_editors: true,
+                    },
+                    &editors,
+                    &mut None,
+                );
+            });
+            produced.textures_delta.clear();
+            out = Some(produced);
+        }
+        let labels = label_centers(&out.unwrap());
+
+        // Open Editors: title and its file rows run on one 22 px rhythm.
+        assert_pitch(
+            &labels,
+            &[
+                ("OPEN EDITORS", 0),
+                ("main.rs", 0),
+                ("NeckflixLive.zip", 0),
+                ("notes.txt", 0),
+            ],
+            "Open Editors",
+        );
+
+        // Explorer tree: folder rows, nested file rows and top-level file rows
+        // (including the archive) all share that same rhythm.
+        let root_name = dir.file_name().unwrap().to_string_lossy().to_uppercase();
+        assert_pitch(
+            &labels,
+            &[
+                (&root_name, 0),
+                ("assets", 0),
+                ("src", 0),
+                ("main.rs", 1),
+                ("NeckflixLive.zip", 1),
+                ("notes.txt", 1),
+                ("readme.md", 0),
+            ],
+            "explorer tree",
+        );
+        // Every explorer row sits at the same height and same pitch as the
+        // folder rows, measured from the painted centrelines.
+        let folder_y = center_of(&labels, "assets", 0);
+        let file_y = center_of(&labels, "NeckflixLive.zip", 1);
+        assert!(
+            (file_y - folder_y - 66.0).abs() < 0.5,
+            "archive row should sit exactly three 22 px rows below the first folder row"
+        );
+
+        // The Open Editors file rows keep the same pitch as the tree rows.
+        let editor_gap =
+            center_of(&labels, "NeckflixLive.zip", 0) - center_of(&labels, "main.rs", 0);
+        let tree_gap = center_of(&labels, "src", 0) - center_of(&labels, "assets", 0);
+        assert!(
+            (editor_gap - tree_gap).abs() < 0.5,
+            "Open Editors pitch {editor_gap:.2} differs from tree pitch {tree_gap:.2}"
+        );
+
+        // Search results: file group headers and hit rows share the rhythm.
+        let hit = |rel: &str, line: usize, text: &str| SearchHit {
+            path: dir.join(rel),
+            rel: rel.to_string(),
+            line,
+            col: 0,
+            len: 5,
+            text: text.to_string(),
+        };
+        let mut search = SearchState {
+            query: "alpha".into(),
+            searched: true,
+            results: vec![
+                hit("src/main.rs", 1, "alpha one"),
+                hit("src/main.rs", 2, "alpha two"),
+                hit("notes.txt", 3, "beta alpha three"),
+            ],
+            ..Default::default()
+        };
+        let mut out = None;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut produced = ctx.run_ui(input, |ui| {
+                let _ = show_search(ui, &mut search, Some(&dir), &crate::theme::DARK);
+            });
+            produced.textures_delta.clear();
+            out = Some(produced);
+        }
+        let labels = label_centers(&out.unwrap());
+        assert_pitch(
+            &labels,
+            &[
+                ("main.rs", 0),
+                ("alpha one", 0),
+                ("alpha two", 0),
+                ("notes.txt", 0),
+                ("beta alpha three", 0),
+            ],
+            "search results",
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
