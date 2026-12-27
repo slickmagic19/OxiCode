@@ -757,6 +757,10 @@ fn detection_matrix_extensions() {
         ("settings.ini", Ini),
         ("settings.cfg", Ini),
         ("app.conf", Ini),
+        ("app.rb", Ruby),
+        ("lib/util.pl", Perl),
+        ("Mod.pm", Perl),
+        ("doc.pod", Perl),
         ("query.sql", Sql),
         ("schema.ddl", Sql),
         ("script.ps1", PowerShell),
@@ -915,6 +919,9 @@ fn detection_matrix_special_filenames() {
         (".editorconfig", Ini),
         (".pylintrc", Ini),
         ("nginx.conf", Nginx),
+        ("Procfile", Shell),
+        (".environment", Plain),
+        (".env.production", DotEnv),
         ("CMakeLists.txt.in", Plain),
         ("custom.cmake.in", CMake),
         ("app.blade.php", Blade),
@@ -1280,4 +1287,50 @@ fn labels_stay_unique() {
         assert!(!l.label().is_empty());
     }
     assert!(labels.len() >= 110);
+}
+
+#[test]
+fn wave2_qa_regressions_are_fixed() {
+    let yaml = "raw: |\n  text here\nnext: 1\nfolded: >\n  more text\n";
+    assert!(tokens(Lang::Yaml, yaml)
+        .iter()
+        .any(|(t, w)| *t == Tok::Str && w.contains("text here")));
+    assert!(tokens(Lang::Yaml, yaml)
+        .iter()
+        .any(|(t, w)| *t == Tok::Str && w.contains("more text")));
+
+    let ini = "[section]\nkey=value\n; comment\n";
+    assert!(tokens(Lang::Ini, ini)
+        .iter()
+        .any(|(t, w)| *t == Tok::Heading && w.contains("section")));
+    has_word(Lang::Ini, ini, Tok::Keyword, "key");
+
+    let scss = "// c\n$x: 1px;\n.a { color: $x; }\n";
+    has_word(Lang::Scss, scss, Tok::Comment, "// c");
+    has_word(Lang::Scss, scss, Tok::Prop, "color");
+    assert!(tokens(Lang::Scss, scss)
+        .iter()
+        .any(|(t, w)| *t == Tok::Prop && w.contains("$x")));
+
+    // Cosmetic nits.
+    let py = "def f():\n    \"\"\"doc\n    string\"\"\"\n    pass\n";
+    assert!(tokens(Lang::Python, py)
+        .iter()
+        .any(|(t, w)| *t == Tok::Str && w.contains("doc")));
+    assert!(!tokens(Lang::Python, py)
+        .iter()
+        .any(|(t, w)| *t == Tok::Comment && w.contains("doc")));
+    assert!(tokens(Lang::Css, "a { color: red; }\n")
+        .iter()
+        .any(|(t, w)| *t == Tok::Type && w == "red"));
+    assert!(tokens(Lang::Elixir, "def f(x), do: x + 1\n")
+        .iter()
+        .any(|(t, w)| *t == Tok::Keyword && w == "do:"));
+    assert!(tokens(Lang::Java, "@Override\npublic void run() {}\n")
+        .iter()
+        .any(|(t, w)| *t == Tok::Attr && w == "@Override"));
+    let dock = "FROM alpine\nRUN cargo build\n";
+    assert!(tokens(Lang::Dockerfile, dock)
+        .iter()
+        .any(|(t, w)| *t == Tok::Keyword && w == "RUN"));
 }

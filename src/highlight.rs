@@ -341,7 +341,37 @@ fn grammar_line(
         let tok = classify(gs.stack.as_slice(), &buf[last..len], cache);
         push_span(&mut spans, tok, b2c[last], total_chars);
     }
+    trim_trailing_whitespace(&mut spans, text);
     (spans, LexState::Grammar(Box::new(gs)))
+}
+
+fn trim_trailing_whitespace(spans: &mut Vec<Span>, text: &str) {
+    if spans.is_empty() {
+        return;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
+    for mut s in spans.drain(..) {
+        while s.end > s.start
+            && chars
+                .get(s.end - 1)
+                .map(|c| c.is_whitespace())
+                .unwrap_or(false)
+        {
+            s.end -= 1;
+        }
+        if s.end <= s.start {
+            continue;
+        }
+        if let Some(prev) = merged.last_mut() {
+            if prev.tok == s.tok && prev.end == s.start {
+                prev.end = s.end;
+                continue;
+            }
+        }
+        merged.push(s);
+    }
+    *spans = merged;
 }
 
 fn push_span(spans: &mut Vec<Span>, tok: Tok, start: usize, end: usize) {
@@ -379,6 +409,9 @@ fn classify(scopes: &[Scope], text: &str, cache: &mut ScopeCache) -> Tok {
 fn classify_names(scopes: &[&str], text: &str) -> Tok {
     let any = |pred: &dyn Fn(&str) -> bool| scopes.iter().any(|s| pred(s));
 
+    if any(&|s| s.contains("comment.block.documentation.python")) {
+        return Tok::Str;
+    }
     if any(&|s| s.contains("comment")) {
         return Tok::Comment;
     }
@@ -409,6 +442,8 @@ fn classify_names(scopes: &[&str], text: &str) -> Tok {
             || s.contains("variable.object.property")
             || s.contains("variable.other.member")
             || s.contains("variable.other.property")
+            || s.contains("variable.other.sass")
+            || s.contains("variable.declaration.sass")
             || s.contains("support.type.property-name")
             || s.contains("meta.property-name")
             || s.contains("variable.other.readwrite.alias")
@@ -416,16 +451,21 @@ fn classify_names(scopes: &[&str], text: &str) -> Tok {
     }) {
         return Tok::Prop;
     }
-    if any(&|s| s.contains("string") && (!s.contains("string.unquoted") || s.contains("heredoc"))) {
+    if any(&|s| {
+        s.contains("string")
+            && (!s.contains("string.unquoted")
+                || s.contains("heredoc")
+                || s.contains("string.unquoted.block"))
+    }) {
         return Tok::Str;
     }
     if any(&|s| s.contains("constant.numeric") || s.contains("keyword.other.unit")) {
         return Tok::Num;
     }
     if any(&|s| s.contains("support.constant.color")) {
-        return Tok::Num;
+        return Tok::Type;
     }
-    if any(&|s| s.contains("constant.language")) {
+    if any(&|s| s.contains("constant.language") || s.contains("constant.other.keywords")) {
         return Tok::Keyword;
     }
     if any(&|s| s.contains("constant.character")) {
@@ -448,7 +488,11 @@ fn classify_names(scopes: &[&str], text: &str) -> Tok {
     }) {
         return Tok::Func;
     }
-    if any(&|s| s.contains("markup.heading") || s.contains("entity.name.section")) {
+    if any(&|s| {
+        s.contains("markup.heading")
+            || s.contains("entity.name.section")
+            || s.contains("entity.section")
+    }) {
         return Tok::Heading;
     }
     if any(&|s| s.contains("markup.underline.link") || s.contains("string.other.link")) {
@@ -938,7 +982,7 @@ fn match_at(c: &[char], i: usize, pat: &str) -> bool {
 
 fn find_seq(c: &[char], from: usize, pat: &str) -> Option<usize> {
     let p: Vec<char> = pat.chars().collect();
-    if p.is_empty() || from >= c.len() {
+    if p.is_empty() || from >= c.len() || p.len() > c.len() {
         return None;
     }
     (from..=c.len() - p.len()).find(|&j| c[j..j + p.len()] == p[..])
@@ -1104,4 +1148,326 @@ fn custom_line(spec: &CustomSpec, text: &str, state: LexState) -> (Vec<Span>, Le
 pub fn highlight_snippet(lang: Lang, code: &str) -> Vec<Vec<Span>> {
     let lines: Vec<String> = code.lines().map(|l| l.to_string()).collect();
     Highlighter::new(lang).highlight(&lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find(spans: &[Span], tok: Tok) -> Option<&Span> {
+        spans.iter().find(|s| s.tok == tok)
+    }
+
+    fn words(h: &Highlighter, text: &str) -> Vec<(Tok, String)> {
+        let (spans, _) = h.line(text, LexState::Normal);
+        let chars: Vec<char> = text.chars().collect();
+        spans
+            .into_iter()
+            .map(|s| (s.tok, chars[s.start..s.end].iter().collect()))
+            .collect()
+    }
+
+    #[test]
+    fn toml_dangling_ident_does_not_panic() {
+        let h = Highlighter::new(Lang::Toml);
+        let (spans, _) = h.line("version", LexState::Normal);
+        assert!(spans.iter().all(|s| s.start <= s.end && s.end <= 7));
+        let (spans, _) = h.line("name = \"oxicode\"", LexState::Normal);
+        assert!(find(&spans, Tok::Prop).is_some());
+        assert!(find(&spans, Tok::Str).is_some());
+    }
+
+    #[test]
+    fn every_language_survives_hostile_lines() {
+        let languages = [
+            Lang::Rust,
+            Lang::JavaScript,
+            Lang::TypeScript,
+            Lang::Json,
+            Lang::Python,
+            Lang::Go,
+            Lang::C,
+            Lang::Cpp,
+            Lang::Java,
+            Lang::Shell,
+            Lang::Toml,
+            Lang::Yaml,
+            Lang::Html,
+            Lang::Css,
+            Lang::Markdown,
+            Lang::Plain,
+            Lang::Ruby,
+            Lang::Perl,
+            Lang::Kotlin,
+            Lang::PowerShell,
+        ];
+        let lines = [
+            "",
+            " ",
+            "#",
+            "#!",
+            "r#\"",
+            "r##\"x",
+            "\"unterminated",
+            "'",
+            "/*",
+            "*/",
+            "```",
+            "version",
+            "name = ",
+            "=",
+            "a.b.",
+            "::",
+            "<",
+            "?",
+            "@",
+            "0x",
+            "emoji 🙂",
+            "\t\t",
+            "fn main() {",
+            "let x = r#\"text",
+            "key = \"\"\"",
+            "\\\\",
+            "\"\"\"",
+        ];
+        let legacy_states = [
+            LexState::Normal,
+            LexState::BlockComment("*/"),
+            LexState::Str('"'),
+            LexState::RawStr(1),
+            LexState::RawStr(2),
+            LexState::Triple('"'),
+            LexState::Template,
+            LexState::Fence,
+        ];
+        for lang in languages {
+            let h = Highlighter::new(lang);
+            for state in &legacy_states {
+                for a in lines {
+                    let (spans, _) = h.line(a, state.clone());
+                    let n = a.chars().count();
+                    for s in spans {
+                        assert!(s.start <= s.end, "{lang:?} {a:?}");
+                        assert!(s.end <= n, "{lang:?} {a:?}");
+                    }
+                }
+            }
+            for a in lines {
+                for b in lines {
+                    let text = format!("{a}{b}");
+                    let (spans, _) = h.line(&text, LexState::Normal);
+                    let n = text.chars().count();
+                    for s in spans {
+                        assert!(s.start <= s.end, "{lang:?} {text:?}");
+                        assert!(s.end <= n, "{lang:?} {text:?}");
+                    }
+                    let lines_vec = vec![a.to_string(), b.to_string()];
+                    for (line, spans) in lines_vec.iter().zip(h.highlight(&lines_vec)) {
+                        let n = line.chars().count();
+                        for s in spans {
+                            assert!(s.start <= s.end, "{lang:?} {line:?}");
+                            assert!(s.end <= n, "{lang:?} {line:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rust_keywords_strings_comments() {
+        let h = Highlighter::new(Lang::Rust);
+        let (spans, _) = h.line("let x: i32 = \"hi\"; // note", LexState::Normal);
+        assert!(find(&spans, Tok::Keyword).is_some());
+        assert!(find(&spans, Tok::Type).is_some());
+        assert!(find(&spans, Tok::Str).is_some());
+        assert!(find(&spans, Tok::Comment).is_some());
+    }
+
+    #[test]
+    fn rust_block_comment_carries_state() {
+        let h = Highlighter::new(Lang::Rust);
+        let (s1, st) = h.line("/* start", LexState::Normal);
+        assert_ne!(st, LexState::Normal);
+        assert_eq!(s1[0].tok, Tok::Comment);
+        let (s2, _) = h.line("still here */ let y = 1;", st);
+        assert_eq!(s2[0].tok, Tok::Comment);
+        assert!(s2.iter().any(|s| s.tok == Tok::Keyword));
+        assert!(s2.iter().any(|s| s.tok == Tok::Num));
+    }
+
+    #[test]
+    fn rust_raw_string_spans_lines() {
+        let h = Highlighter::new(Lang::Rust);
+        let (_, st) = h.line("let s = r#\"hello", LexState::Normal);
+        assert_ne!(st, LexState::Normal);
+        let (spans, _) = h.line("world\"#;", st);
+        assert_eq!(spans[0].tok, Tok::Str);
+    }
+
+    #[test]
+    fn js_template_literal_state() {
+        let h = Highlighter::new(Lang::JavaScript);
+        let (_, st) = h.line("const a = `one", LexState::Normal);
+        assert_ne!(st, LexState::Normal);
+        let (spans, _) = h.line("two`;", st);
+        assert_eq!(spans[0].tok, Tok::Str);
+    }
+
+    #[test]
+    fn python_triple_quote() {
+        let h = Highlighter::new(Lang::Python);
+        let (_, st) = h.line("doc = \"\"\"hello", LexState::Normal);
+        assert_ne!(st, LexState::Normal);
+        let (spans, _) = h.line("world\"\"\"", st);
+        assert!(!spans.is_empty());
+        assert!(spans.iter().all(|s| s.tok == Tok::Str));
+    }
+
+    #[test]
+    fn python_requires_actual_triple_quotes() {
+        let h = Highlighter::new(Lang::Python);
+        let (spans, st) = h.line("doc = \"\"", LexState::Normal);
+        assert!(spans.iter().any(|s| s.tok == Tok::Str));
+        let (next, _) = h.line("x = 1", st);
+        assert!(!next.iter().any(|s| s.tok == Tok::Str));
+    }
+
+    #[test]
+    fn markdown_headings_and_fences() {
+        let h = Highlighter::new(Lang::Markdown);
+        let (s1, _) = h.line("# Title", LexState::Normal);
+        assert_eq!(s1[0].tok, Tok::Heading);
+        let lines = vec![
+            "```rust".to_string(),
+            "let x = 1;".to_string(),
+            "```".to_string(),
+            "```unknown".to_string(),
+            "plain body".to_string(),
+            "```".to_string(),
+        ];
+        let spans = h.highlight(&lines);
+        assert!(spans[1].iter().any(|s| s.tok == Tok::Keyword));
+        assert!(spans[1].iter().any(|s| s.tok == Tok::Num));
+        assert!(spans[4].iter().any(|s| s.tok == Tok::Str));
+    }
+
+    #[test]
+    fn function_calls_are_distinct() {
+        let h = Highlighter::new(Lang::Rust);
+        let (spans, _) = h.line("fn main() { println!(\"hi\"); }", LexState::Normal);
+        assert!(spans.iter().any(|s| s.tok == Tok::Func && s.start == 3));
+        assert!(spans.iter().any(|s| s.tok == Tok::Macro));
+    }
+
+    #[test]
+    fn spans_never_exceed_line() {
+        let h = Highlighter::new(Lang::TypeScript);
+        let lines = vec![
+            "const s = `multi".to_string(),
+            "line ${x}`; // done".to_string(),
+            "/* block".to_string(),
+            "end */ function f(a) { return a; }".to_string(),
+        ];
+        let spans = h.highlight(&lines);
+        for (line, spans) in lines.iter().zip(spans) {
+            let n = line.chars().count();
+            for s in spans {
+                assert!(s.end <= n, "span {:?} beyond {n} in {line:?}", s);
+                assert!(s.start <= s.end);
+            }
+        }
+    }
+
+    #[test]
+    fn typescript_types_and_numbers() {
+        let h = Highlighter::new(Lang::TypeScript);
+        let (spans, _) = h.line("const n: number = 42;", LexState::Normal);
+        assert!(spans.iter().any(|s| s.tok == Tok::Num));
+        assert!(spans.iter().any(|s| s.tok == Tok::Keyword));
+        assert!(spans.iter().any(|s| s.tok == Tok::Type));
+    }
+
+    #[test]
+    fn yaml_block_scalar_is_string() {
+        let h = Highlighter::new(Lang::Yaml);
+        let lines = vec![
+            "raw: |".to_string(),
+            "  text here".to_string(),
+            "next: 1".to_string(),
+        ];
+        let spans = h.highlight(&lines);
+        assert!(spans[1].iter().any(|s| s.tok == Tok::Str));
+        assert!(spans[0].iter().any(|s| s.tok == Tok::Prop));
+        assert!(spans[2].iter().any(|s| s.tok == Tok::Prop));
+    }
+
+    #[test]
+    fn ini_section_is_a_heading() {
+        let h = Highlighter::new(Lang::Ini);
+        let found = words(&h, "[section]");
+        assert!(found
+            .iter()
+            .any(|(t, w)| *t == Tok::Heading && w.contains("section")));
+    }
+
+    #[test]
+    fn scss_variables_are_props() {
+        let h = Highlighter::new(Lang::Scss);
+        let found = words(&h, ".a { color: $x; }");
+        assert!(found
+            .iter()
+            .any(|(t, w)| *t == Tok::Prop && w.contains("$x")));
+        assert!(found.iter().any(|(t, w)| *t == Tok::Prop && w == "color"));
+    }
+
+    #[test]
+    fn trailing_whitespace_is_not_colored() {
+        let h = Highlighter::new(Lang::Java);
+        let found = words(&h, "@Override ");
+        assert!(found
+            .iter()
+            .any(|(t, w)| *t == Tok::Attr && w == "@Override"));
+        let hd = Highlighter::new(Lang::Dockerfile);
+        let lines = vec!["FROM alpine".to_string(), "RUN cargo build".to_string()];
+        let spans = hd.highlight(&lines);
+        let chars: Vec<char> = lines[1].chars().collect();
+        assert!(spans[1]
+            .iter()
+            .any(|s| s.tok == Tok::Keyword
+                && chars[s.start..s.end].iter().collect::<String>() == "RUN"));
+    }
+
+    #[test]
+    fn python_docstrings_are_strings() {
+        let h = Highlighter::new(Lang::Python);
+        let (spans, _) = h.line("\"\"\"docstring\"\"\"", LexState::Normal);
+        assert!(spans.iter().any(|s| s.tok == Tok::Str));
+        assert!(!spans.iter().any(|s| s.tok == Tok::Comment));
+    }
+
+    #[test]
+    fn css_named_colors_are_types() {
+        let h = Highlighter::new(Lang::Css);
+        let found = words(&h, "a { color: red; }");
+        assert!(found.iter().any(|(t, w)| *t == Tok::Type && w == "red"));
+        assert!(found.iter().any(|(t, w)| *t == Tok::Prop && w == "color"));
+    }
+
+    #[test]
+    fn elixir_keyword_atoms_are_keywords() {
+        let h = Highlighter::new(Lang::Elixir);
+        let found = words(&h, "def f(x), do: x + 1");
+        assert!(found.iter().any(|(t, w)| *t == Tok::Keyword && w == "do:"));
+        assert!(found.iter().any(|(t, w)| *t == Tok::Num && w == "1"));
+    }
+
+    #[test]
+    fn legacy_lex_state_values_are_accepted() {
+        let h = Highlighter::new(Lang::Rust);
+        let (spans, _) = h.line("fn a() {}", LexState::BlockComment("*/"));
+        assert!(spans.iter().any(|s| s.tok == Tok::Keyword));
+        let (spans, _) = h.line("", LexState::Str('"'));
+        assert!(spans.is_empty());
+    }
 }

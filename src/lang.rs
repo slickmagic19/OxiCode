@@ -478,6 +478,10 @@ const BY_EXT: &[(&str, Lang)] = &[
     ("tsv", Lang::Csv),
     ("env", Lang::DotEnv),
     ("erb", Lang::Erb),
+    ("rb", Lang::Ruby),
+    ("pl", Lang::Perl),
+    ("pm", Lang::Perl),
+    ("pod", Lang::Perl),
     ("ru", Lang::Ruby),
     ("rake", Lang::Ruby),
     ("gemspec", Lang::Ruby),
@@ -667,6 +671,9 @@ const BY_ALIAS: &[(&str, Lang)] = &[
     ("ruby", Lang::Ruby),
     ("php", Lang::Php),
     ("perl", Lang::Perl),
+    ("pl", Lang::Perl),
+    ("pm", Lang::Perl),
+    ("pod", Lang::Perl),
     ("lua", Lang::Lua),
     ("swift", Lang::Swift),
     ("dart", Lang::Dart),
@@ -749,12 +756,18 @@ fn detect_special(name: &str) -> Option<Lang> {
         | "capfile" | "snapfile" | "scanfile" | "rantfile" | "puppetfile" | "pkgbuild"
         | "ebuild" | "config.ru" => Ruby,
         "jenkinsfile" => Groovy,
+        "procfile" => Shell,
         "go.mod" | "go.work" => Go,
         "httpd.conf" | "apache2.conf" | "mime.types" | "fastcgi_params" | "scgi_params"
         | "uwsgi_params" => Ini,
         "crontab" => Crontab,
         _ => {
-            if name.starts_with(".env") || name == "env" || name.ends_with(".env") {
+            if name == ".env"
+                || name.starts_with(".env.")
+                || name.ends_with(".env")
+                || name == "env"
+                || name == ".envrc"
+            {
                 DotEnv
             } else {
                 return None;
