@@ -558,7 +558,43 @@ impl WrapLayout {
     }
 }
 
+/// Tab stops the editor draws and wraps with.
+const TAB_STOPS: usize = 4;
+
+/// Points a line's continuation rows are indented when it wraps: VS Code's
+/// default `wrappingIndent: "same"` repeats the line's own leading
+/// whitespace, capped so a deeply indented line still has room to wrap.
+fn wrap_indent(chars: &[char], char_w: f32, wrap_w: f32) -> f32 {
+    let mut col = 0usize;
+    for ch in chars {
+        match ch {
+            ' ' => col += 1,
+            '\t' => col = (col / TAB_STOPS + 1) * TAB_STOPS,
+            _ => break,
+        }
+    }
+    if col == 0 || wrap_w <= 0.0 {
+        return 0.0;
+    }
+    (col as f32 * char_w).min(wrap_w * 0.4)
+}
+
+/// Lay out a wrapped job with its continuation rows at `indent`.
+fn finish_job(
+    ctx: &egui::Context,
+    mut job: egui::text::LayoutJob,
+    indent: f32,
+) -> std::sync::Arc<egui::Galley> {
+    if indent > 0.0 {
+        if let Some(first) = job.sections.first_mut() {
+            first.wrap_indent = indent;
+        }
+    }
+    ctx.fonts_mut(|f| f.layout_job(job))
+}
+
 /// Lay out every line at `width` and remember where each one starts.
+#[allow(clippy::too_many_arguments)]
 fn build_wrap(
     ctx: &egui::Context,
     buffer: &Buffer,
@@ -567,6 +603,7 @@ fn build_wrap(
     size: f32,
     row_h: f32,
     folds: &FoldState,
+    char_w: f32,
 ) -> WrapLayout {
     let mut tops = Vec::with_capacity(buffer.line_count());
     let mut heights = Vec::with_capacity(buffer.line_count());
@@ -591,7 +628,7 @@ fn build_wrap(
                 ..Default::default()
             },
         );
-        let galley = ctx.fonts_mut(|f| f.layout_job(job));
+        let galley = finish_job(ctx, job, wrap_indent(&chars, char_w, width));
         let h = galley.size().y.max(row_h);
         tops.push(y);
         heights.push(h);
@@ -619,6 +656,7 @@ fn line_galley(
     font: &FontId,
     row_h: f32,
     width: f32,
+    char_w: f32,
 ) -> std::sync::Arc<egui::Galley> {
     let chars = buffer.line_chars(line);
     let map = char_map(&chars, 4);
@@ -666,7 +704,7 @@ fn line_galley(
         let rest: String = expanded.chars().skip(cursor).collect();
         push(&mut job, &rest, theme.text);
     }
-    ctx.fonts_mut(|f| f.layout_job(job))
+    finish_job(ctx, job, wrap_indent(&chars, char_w, width))
 }
 
 /// Rectangles covering `from..to` (buffer columns) inside a wrapped galley.
@@ -688,12 +726,13 @@ fn range_rows(
         let a = from_c.max(start);
         let b = to_c.min(end);
         if b > a {
-            let x0 = row.glyphs[a - start].pos.x;
+            // Glyph positions are row-relative; a wrapped row starts at its
+            // own x (the continuation indent) and covers its own band of y.
+            let first = &row.glyphs[a - start];
             let last = &row.glyphs[b - start - 1];
-            let x1 = last.pos.x + last.advance_width;
-            let y0 = row.glyphs[a - start].pos.y - last.font_ascent;
-            let y1 = y0 + row.glyphs[a - start].line_height;
-            out.push((x0, x1.max(x0 + 1.0), y0, y1));
+            let x0 = row.pos.x + first.pos.x;
+            let x1 = row.pos.x + last.pos.x + last.advance_width;
+            out.push((x0, x1.max(x0 + 1.0), row.min_y(), row.max_y()));
         }
     }
     out
@@ -777,6 +816,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 style.font_size,
                 row_h,
                 &file.view.folds,
+                char_w,
             ));
         }
     } else {
@@ -989,6 +1029,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                     let shift = ui.input(|i| i.modifiers.shift);
                     buffer.set_cursor(pos, shift);
                     view.drop_goal();
+                    view.wrap_affinity = false;
                     let dbl = view
                         .last_click
                         .map(|(t, prev)| now - t < 0.35 && prev == pos)
@@ -1025,6 +1066,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                         wrap_w,
                     );
                     buffer.set_cursor(pos, true);
+                    view.wrap_affinity = false;
                     view.last_input = now;
                 }
             }
@@ -1185,6 +1227,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                         font: font.clone(),
                         row_h,
                         width: wrap_w,
+                        char_w,
                     }),
                 },
             );
@@ -1192,17 +1235,15 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
 
         // A folded block that holds the caret or a find match opens itself, the
         // way VS Code reveals what you are working on.
-        if wrap.is_none() {
-            let caret_line = buffer.cursor.line;
-            if view.folds.hidden(caret_line) {
-                view.folds.unfold_here(caret_line);
-            }
-            if view.find_open {
-                let found = view.find_matches.get(view.find_index).map(|(s, _)| s.line);
-                if let Some(line) = found {
-                    if view.folds.hidden(line) {
-                        view.folds.unfold_here(line);
-                    }
+        let caret_line = buffer.cursor.line;
+        if view.folds.hidden(caret_line) {
+            view.folds.unfold_here(caret_line);
+        }
+        if view.find_open {
+            let found = view.find_matches.get(view.find_index).map(|(s, _)| s.line);
+            if let Some(line) = found {
+                if view.folds.hidden(line) {
+                    view.folds.unfold_here(line);
                 }
             }
         }
@@ -1240,6 +1281,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                         &font,
                         row_h,
                         wrap_w,
+                        char_w,
                     );
                     let chars = buffer.line_chars(caret_line);
                     let map = char_map(&chars, 4);
@@ -1936,7 +1978,17 @@ fn paint_wrapped(
         );
         if view.folds.is_folded(line) {
             let chars = buffer.line_chars(line);
-            let galley = line_galley(ui.ctx(), buffer, spans, line, theme, font, row_h, wrap_w);
+            let galley = line_galley(
+                ui.ctx(),
+                buffer,
+                spans,
+                line,
+                theme,
+                font,
+                row_h,
+                wrap_w,
+                char_w,
+            );
             let _ = chars;
             let badge = Rect::from_min_size(
                 pos2(
@@ -1976,7 +2028,17 @@ fn paint_wrapped(
         if view.folds.hidden(line) {
             continue;
         }
-        let galley = line_galley(ui.ctx(), buffer, spans, line, theme, font, row_h, wrap_w);
+        let galley = line_galley(
+            ui.ctx(),
+            buffer,
+            spans,
+            line,
+            theme,
+            font,
+            row_h,
+            wrap_w,
+            char_w,
+        );
         let top = top_of(line);
         let chars = buffer.line_chars(line);
 
@@ -2109,6 +2171,7 @@ fn paint_wrapped(
             font,
             row_h,
             wrap_w,
+            char_w,
         );
         let chars = buffer.line_chars(end.line);
         if start != end {
@@ -2174,7 +2237,17 @@ fn paint_wrapped(
         if marks.is_empty() {
             continue;
         }
-        let galley = line_galley(ui.ctx(), buffer, spans, line, theme, font, row_h, wrap_w);
+        let galley = line_galley(
+            ui.ctx(),
+            buffer,
+            spans,
+            line,
+            theme,
+            font,
+            row_h,
+            wrap_w,
+            char_w,
+        );
         let map = char_map(&chars, 4);
         let top = top_of(line);
         for (col, depth) in marks {
@@ -2206,8 +2279,17 @@ fn paint_wrapped(
             );
             if !buffer.line(*line).is_empty() {
                 let indent = indent_of(buffer.line(*line)) as f32 * char_w;
-                let galley =
-                    line_galley(ui.ctx(), buffer, spans, *line, theme, font, row_h, wrap_w);
+                let galley = line_galley(
+                    ui.ctx(),
+                    buffer,
+                    spans,
+                    *line,
+                    theme,
+                    font,
+                    row_h,
+                    wrap_w,
+                    char_w,
+                );
                 painter.with_clip_rect(row_rect).galley(
                     pos2(text_rect.left() + indent, y),
                     galley,
@@ -2283,7 +2365,17 @@ fn hit_test(
     let chars = buffer.line_chars(line);
     let map = char_map(&chars, 4);
     if let Some(w) = wrap {
-        let galley = line_galley(ui.ctx(), buffer, spans, line, theme, font, row_h, wrap_w);
+        let galley = line_galley(
+            ui.ctx(),
+            buffer,
+            spans,
+            line,
+            theme,
+            font,
+            row_h,
+            wrap_w,
+            char_w,
+        );
         let local = egui::vec2(
             pointer.x - text_rect.left(),
             local_y - w.tops.get(line).copied().unwrap_or(0.0),
@@ -2590,6 +2682,7 @@ struct WrapRows {
     font: FontId,
     row_h: f32,
     width: f32,
+    char_w: f32,
 }
 
 impl WrapRows {
@@ -2608,7 +2701,7 @@ impl WrapRows {
                 ..Default::default()
             },
         );
-        self.ctx.fonts_mut(|f| f.layout_job(job))
+        finish_job(&self.ctx, job, wrap_indent(chars, self.char_w, self.width))
     }
 }
 
@@ -3325,6 +3418,7 @@ mod tests {
             font,
             row_h: 18.0,
             width: advance * cells + 0.5,
+            char_w: advance,
         }
     }
 
@@ -4251,5 +4345,235 @@ target column",
         assert!(again.hidden(2));
         assert!(!again.hidden(4));
         assert_eq!(again.total_rows(), 3);
+    }
+
+    fn rows_of(galley: &egui::Galley) -> Vec<String> {
+        galley
+            .rows
+            .iter()
+            .map(|row| row.glyphs.iter().map(|g| g.chr).collect::<String>())
+            .collect()
+    }
+
+    #[test]
+    fn word_wrap_breaks_at_word_boundaries() {
+        let rows = wrap_rows(12.0);
+        let chars: Vec<char> = "alpha beta gamma delta epsilon".chars().collect();
+        let galley = rows.galley(&chars);
+        assert_eq!(
+            rows_of(&galley),
+            vec!["alpha beta ", "gamma delta ", "epsilon"],
+            "rows fill the width and break after the space before the next word"
+        );
+        for row in &galley.rows {
+            assert!(
+                row.rect().max.x <= rows.width + 1.0,
+                "row overflows the wrap width: {:?} of {}",
+                row.rect(),
+                rows.width
+            );
+        }
+    }
+
+    #[test]
+    fn word_wrap_breaks_after_punctuation_separators() {
+        let rows = wrap_rows(8.0);
+        let chars: Vec<char> = "some/path/to/file".chars().collect();
+        let galley = rows.galley(&chars);
+        assert_eq!(
+            rows_of(&galley),
+            vec!["some/", "path/to/", "file"],
+            "a word is never cut where a separator fits"
+        );
+    }
+
+    #[test]
+    fn a_token_longer_than_the_row_breaks_inside_itself() {
+        let rows = wrap_rows(10.0);
+        let chars: Vec<char> = "short abcdefghijklmnop tail".chars().collect();
+        assert_eq!(
+            rows_of(&rows.galley(&chars)),
+            vec!["short ", "abcdefghij", "klmnop ", "tail"],
+            "only the oversized token is split, and only once it fills the row"
+        );
+        let unbreakable: Vec<char> = "abcdefghijklmnop".chars().collect();
+        assert_eq!(
+            rows_of(&rows.galley(&unbreakable)),
+            vec!["abcdefghij", "klmnop"]
+        );
+    }
+
+    #[test]
+    fn wrapped_rows_repeat_the_lines_indentation() {
+        let rows = wrap_rows(24.0);
+        let chars: Vec<char> = "\tif value.matches(pattern) && other_value {"
+            .chars()
+            .collect();
+        let galley = rows.galley(&chars);
+        assert!(galley.rows.len() > 1, "the line wraps");
+        let indent = rows.char_w * 4.0;
+        assert_eq!(galley.rows[0].pos.x, 0.0);
+        for row in &galley.rows[1..] {
+            assert!(
+                (row.pos.x - indent).abs() < 0.01,
+                "continuation rows repeat the tab-expanded indent: {:?}",
+                row.pos.x
+            );
+            assert!(
+                row.rect().max.x <= rows.width + 0.01,
+                "indented row overflows: {:?}",
+                row.rect()
+            );
+        }
+        let flat: Vec<char> = "if value.matches(pattern) && other_value {"
+            .chars()
+            .collect();
+        for row in rows.galley(&flat).rows.iter().skip(1) {
+            assert_eq!(
+                row.pos.x, 0.0,
+                "no leading whitespace, no continuation indent"
+            );
+        }
+    }
+
+    #[test]
+    fn deep_indentation_is_capped_so_wrapped_text_keeps_room() {
+        let rows = wrap_rows(20.0);
+        let text = format!("{}let value = compute(alpha, beta, gamma);", " ".repeat(40));
+        let chars: Vec<char> = text.chars().collect();
+        let galley = rows.galley(&chars);
+        assert!(galley.rows.len() > 2);
+        let cap = rows.width * 0.4;
+        for row in &galley.rows[1..] {
+            assert!(
+                (row.pos.x - cap).abs() < 0.5,
+                "continuation indent is capped at 40% of the width: {:?}",
+                row.pos.x
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_spaces_keep_their_cells_when_wrapping() {
+        let rows = wrap_rows(10.0);
+        let chars: Vec<char> = "alpha beta   ".chars().collect();
+        let galley = rows.galley(&chars);
+        let joined: String = rows_of(&galley).concat();
+        assert_eq!(joined, "alpha beta   ", "no character is dropped");
+        let total: usize = galley
+            .rows
+            .iter()
+            .map(|r| usize::from(r.char_count_excluding_newline()))
+            .sum();
+        assert_eq!(total, chars.len());
+        let end = galley.pos_from_cursor(egui::text::CCursor::new(chars.len()));
+        let last = galley.rows.last().unwrap();
+        assert!(
+            end.min.y >= last.min_y() - 0.01,
+            "the caret after the trailing spaces sits on the last row"
+        );
+    }
+
+    #[test]
+    fn selection_rectangles_follow_each_wrapped_row() {
+        let rows = wrap_rows(16.0);
+        let chars: Vec<char> = "\tlet total = alpha + beta;".chars().collect();
+        let galley = rows.galley(&chars);
+        assert!(galley.rows.len() >= 2, "the line wraps");
+        let rects = range_rows(&galley, &chars, 0, chars.len());
+        assert_eq!(
+            rects.len(),
+            galley.rows.len(),
+            "a selection covers every wrapped row"
+        );
+        let indent = rows.char_w * 4.0;
+        for (i, (x0, x1, y0, y1)) in rects.iter().enumerate() {
+            let row = &galley.rows[i];
+            assert!(
+                (*y0 - row.min_y()).abs() < 0.01 && (*y1 - row.max_y()).abs() < 0.01,
+                "row {i} rectangle covers the row's own band: {y0}..{y1} vs {}..{}",
+                row.min_y(),
+                row.max_y()
+            );
+            assert!(
+                *y0 >= row.pos.y - 0.01 && *y1 <= row.pos.y + row.size.y + 0.01,
+                "row {i} rectangle stays inside its row"
+            );
+            assert!(*x1 <= rows.width + 1.0, "row {i} rectangle overflows: {x1}");
+            if i > 0 {
+                assert!(
+                    *x0 >= indent - 0.01,
+                    "row {i} rectangle starts at the continuation indent: {x0}"
+                );
+            }
+        }
+        let first = range_rows(&galley, &chars, 0, 4);
+        assert!(
+            !first.is_empty() && first.iter().all(|r| r.2 < rows.row_h),
+            "a selection in the first word stays on the first row"
+        );
+    }
+
+    #[test]
+    fn hit_testing_and_the_caret_agree_on_wrapped_rows() {
+        let rows = wrap_rows(16.0);
+        let chars: Vec<char> = "\tlet answer = compute(alpha, beta);".chars().collect();
+        let map = char_map(&chars, 4);
+        let galley = rows.galley(&chars);
+        assert!(galley.rows.len() >= 2, "the line wraps");
+        for col in 0..chars.len() {
+            let exp = map[col];
+            let (row, x) = caret_row(&galley, exp, true);
+            let placed = &galley.rows[row];
+            let probe = vec2(
+                placed.pos.x + x + rows.char_w * 0.25,
+                (placed.min_y() + placed.max_y()) * 0.5,
+            );
+            let hit: usize = galley.cursor_from_pos(probe).index.into();
+            assert_eq!(
+                hit, exp,
+                "clicking on the caret's own cell lands on column {col} (row {row})"
+            );
+        }
+    }
+
+    #[test]
+    fn wrap_layout_heights_match_the_painted_wrapped_rows() {
+        let ctx = context();
+        let font = crate::theme::mono_font(12.5);
+        let (row_h, char_w) = ctx.fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, '0')));
+        let row_h = row_h.max(10.0);
+        let char_w = char_w.max(4.0);
+        let text = "fn main() {\n\tlet total = arguments.into_iter().filter(|a| a.valid()).fold(0, |acc, a| acc + a.value());\n    short\n}\n";
+        let buffer = Buffer::from_text(Some(std::path::PathBuf::from("wrap.rs")), text);
+        let folds = FoldState::default();
+        let width = char_w * 30.0 + 0.5;
+        let layout = build_wrap(&ctx, &buffer, &font, width, 12.5, row_h, &folds, char_w);
+        let spans = vec![Vec::new(); buffer.line_count()];
+        for line in 0..buffer.line_count() {
+            let painted = line_galley(
+                &ctx,
+                &buffer,
+                &spans,
+                line,
+                &crate::theme::DARK,
+                &font,
+                row_h,
+                width,
+                char_w,
+            );
+            let want = painted.size().y.max(row_h);
+            assert!(
+                (layout.heights()[line] - want).abs() <= 0.51,
+                "line {line}: cached height {} but painted rows {} need {want}",
+                layout.heights()[line],
+                painted.rows.len()
+            );
+        }
+        assert!(layout.heights()[1] > row_h * 1.5, "the long line wraps");
+        assert!(
+            (layout.heights()[2] - row_h).abs() <= 0.51,
+            "short line keeps one row"
+        );
     }
 }
