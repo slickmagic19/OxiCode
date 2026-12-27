@@ -4006,11 +4006,7 @@ _Exported from OxiCode_
                                 icon: Icon::File,
                                 color: theme::active().text_faint,
                             });
-                        let icon_color = if active {
-                            icon.color
-                        } else {
-                            icon.color.gamma_multiply(0.8)
-                        };
+                        let icon_color = crate::file_icons::tab_icon_color(icon, active);
                         icons::paint(
                             ui.painter(),
                             egui::Rect::from_min_size(

@@ -82,7 +82,9 @@ impl FileIcon {
 
 const RUST_FILE: FileIcon = FileIcon::new(Icon::FileRs, RUST);
 const JS_FILE: FileIcon = FileIcon::new(Icon::FileJs, JAVASCRIPT);
+const JSX_FILE: FileIcon = FileIcon::new(Icon::FileJsx, JAVASCRIPT);
 const TS_FILE: FileIcon = FileIcon::new(Icon::FileTs, TYPESCRIPT);
+const TSX_FILE: FileIcon = FileIcon::new(Icon::FileTsx, TYPESCRIPT);
 const PYTHON_FILE: FileIcon = FileIcon::new(Icon::FilePy, PYTHON);
 const GO_FILE: FileIcon = FileIcon::new(Icon::FileGo, GO);
 const C_FILE: FileIcon = FileIcon::new(Icon::FileC, C_LANG);
@@ -170,253 +172,33 @@ pub fn for_name(name: &str) -> FileIcon {
         .unwrap_or(&lower);
     let ext = base.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     if ext.is_empty() {
-        return special_bare(base).unwrap_or_else(fallback);
+        return fallback();
     }
     by_extension(ext).unwrap_or_else(fallback)
 }
 
-fn special_name(lower: &str) -> Option<FileIcon> {
-    // Path-like input: only look at the final component.
-    let base = lower
-        .rsplit(|c| c == '/' || c == '\\')
-        .next()
-        .unwrap_or(lower);
-    if base != lower {
-        return special_name(base);
-    }
-    let exact =
-        match lower {
-            "cargo.toml" => RUST_FILE,
-            "cargo.lock"
-            | "go.sum"
-            | "go.work.sum"
-            | "flake.lock"
-            | "poetry.lock"
-            | "pipfile.lock"
-            | "composer.lock"
-            | "gemfile.lock"
-            | "package-lock.json"
-            | "npm-shrinkwrap.json"
-            | "pnpm-lock.yaml"
-            | "yarn.lock"
-            | "bun.lock"
-            | "bun.lockb"
-            | "mix.lock"
-            | "podfile.lock"
-            | "pubspec.lock"
-            | "uv.lock"
-            | "pdm.lock"
-            | "deno.lock" => LOCK_FILE,
-            "package.json" => JS_FILE,
-            "tsconfig.json" => TS_FILE,
-            "jsconfig.json" => JS_FILE,
-            "dockerfile"
-            | "containerfile"
-            | "docker-compose.yml"
-            | "docker-compose.yaml"
-            | "compose.yml"
-            | "compose.yaml" => DOCKER_FILE,
-            "makefile" | "gnumakefile" | "bsdmakefile" | "makefile.am" | "makefile.in"
-            | "justfile" => MAKE_FILE,
-            "cmakelists.txt" | "cmakecache.txt" => CMAKE_FILE,
-            "gemfile" | "rakefile" | "podfile" | "vagrantfile" | "brewfile" | "fastfile"
-            | "appfile" => RUBY_FILE,
-            "go.mod" | "go.work" => GO_FILE,
-            "pipfile"
-            | "pyproject.toml"
-            | "requirements.txt"
-            | "requirements.in"
-            | "requirements-dev.txt"
-            | "constraints.txt" => PYTHON_FILE,
-            "pom.xml" | "build.gradle" | "settings.gradle" | "gradle.properties" => JAVA_FILE,
-            "build.gradle.kts" | "settings.gradle.kts" => KOTLIN_FILE,
-            "composer.json" => PHP_FILE,
-            "package.swift" => CODE_FILE,
-            "deno.json" | "deno.jsonc" => TS_FILE,
-            "procfile" | ".editorconfig" | ".npmrc" | ".yarnrc" | ".prettierrc"
-            | ".prettierrc.json" | ".prettierrc.yml" | ".eslintrc" | ".eslintrc.json"
-            | ".babelrc" | ".browserslistrc" | ".nvmrc" | ".tool-versions" | ".stylelintrc"
-            | ".gitpod.yml" | "netlify.toml" | "vercel.json" => CONFIG_FILE,
-            ".gitignore" | ".gitattributes" | ".gitmodules" | ".gitconfig" | ".mailmap" => GIT_FILE,
-            ".dockerignore" => DOCKER_FILE,
-            ".bashrc" | ".bash_profile" | ".bash_login" | ".bash_logout" | ".zshrc"
-            | ".zprofile" | ".zshenv" | ".profile" | ".kshrc" => SHELL_FILE,
-            "license" | "licence" | "license.md" | "license.txt" | "licence.md" | "copying"
-            | "copying.txt" | "unlicense" => LICENSE_FILE,
-            "readme" | "readme.md" | "readme.markdown" | "readme.txt" | "readme.rst"
-            | "readme.org" | "changelog" | "changelog.md" | "changes.md" | "history.md"
-            | "contributing" | "contributing.md" | "code_of_conduct.md" | "security.md"
-            | "authors" | "authors.md" => README_FILE,
-            _ => {
-                if let Some(icon) = special_prefix(lower) {
-                    return Some(icon);
-                }
-                return None;
-            }
-        };
-    Some(exact)
-}
-
-fn special_prefix(lower: &str) -> Option<FileIcon> {
-    if lower == ".env" || lower.starts_with(".env.") || lower == ".envrc" {
-        return Some(ENV_FILE);
-    }
-    if lower.starts_with("dockerfile.") || lower.starts_with("dockerfile-") {
-        return Some(DOCKER_FILE);
-    }
-    if lower.starts_with("docker-compose.") || lower.starts_with("compose.") {
-        return Some(DOCKER_FILE);
-    }
-    if lower.starts_with("makefile.") {
-        return Some(MAKE_FILE);
-    }
-    if lower.starts_with("tsconfig.") && lower.ends_with(".json") {
-        return Some(TS_FILE);
-    }
-    if lower.starts_with("jsconfig.") && lower.ends_with(".json") {
-        return Some(JS_FILE);
-    }
-    if lower.starts_with("readme.") {
-        return Some(README_FILE);
-    }
-    if lower.starts_with("license.") || lower.starts_with("licence.") {
-        return Some(LICENSE_FILE);
-    }
-    if lower.starts_with("requirements") && lower.ends_with(".txt") {
-        return Some(PYTHON_FILE);
-    }
-    if lower.starts_with(".eslintrc.") || lower.starts_with(".prettierrc.") {
-        return Some(CONFIG_FILE);
-    }
-    if lower.ends_with(".cmake.in") {
-        return Some(CMAKE_FILE);
-    }
-    if lower.ends_with(".blade.php") {
-        return Some(PHP_FILE);
-    }
-    if lower.ends_with(".d.ts") {
-        return Some(TS_FILE);
-    }
-    if lower == ".ruby-version" || lower == ".rubocop.yml" {
-        return Some(RUBY_FILE);
-    }
-    if lower == ".python-version" {
-        return Some(PYTHON_FILE);
-    }
-    None
-}
-
-/// Extension-less names that are still recognized (for robustness when a name
-/// has no extension but is not one of the exact special files).
-fn special_bare(lower: &str) -> Option<FileIcon> {
-    match lower {
-        "dockerfile" | "containerfile" => Some(DOCKER_FILE),
-        "makefile" | "gnumakefile" => Some(MAKE_FILE),
-        "gemfile" | "rakefile" => Some(RUBY_FILE),
-        "readme" | "license" | "licence" | "copying" => special_name(lower),
-        "cargo" | "main" => None,
-        _ => None,
-    }
-}
-
-fn by_extension(ext: &str) -> Option<FileIcon> {
-    Some(match ext {
-        "rs" => RUST_FILE,
-        "c" | "h" | "m" | "mm" => C_FILE,
-        "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "ipp" | "inl" | "tcc" => {
-            CPP_FILE
-        }
-        "cs" | "csx" => CSHARP_FILE,
-        "java" | "jsp" => JAVA_FILE,
-        "kt" | "kts" => KOTLIN_FILE,
-        "scala" | "sc" | "sbt" => SCALA_FILE,
-        "groovy" | "gradle" => GROOVY_FILE,
-        "go" => GO_FILE,
-        "py" | "pyi" | "pyw" | "pyx" | "pxd" | "pyc" | "pyo" => PYTHON_FILE,
-        "rb" | "rbw" | "rake" | "gemspec" | "ru" | "erb" => RUBY_FILE,
-        "php" | "php3" | "php4" | "php5" | "php7" | "php8" | "phtml" | "phps" => PHP_FILE,
-        "pl" | "pm" | "pod" => CODE_FILE,
-        "lua" => CODE_FILE,
-        "js" | "mjs" | "cjs" => JS_FILE,
-        "jsx" => FileIcon::new(Icon::FileJsx, JAVASCRIPT),
-        "ts" | "mts" | "cts" => TS_FILE,
-        "tsx" => FileIcon::new(Icon::FileTsx, TYPESCRIPT),
-        "json" | "jsonc" | "json5" | "jsonl" | "ndjson" | "geojson" | "webmanifest" | "map"
-        | "avsc" => JSON_FILE,
-        "html" | "htm" | "xhtml" | "shtml" | "svelte" | "astro" | "hbs" | "handlebars"
-        | "mustache" | "ejs" | "pug" | "jade" | "haml" | "liquid" | "twig" | "jinja" | "jinja2"
-        | "j2" | "njk" | "blade" => HTML_FILE,
-        "vue" => VUE_FILE,
-        "css" => CSS_FILE,
-        "scss" | "sass" => SCSS_FILE,
-        "less" | "styl" => CSS_FILE,
-        "xml" | "xsl" | "xslt" | "xsd" | "plist" | "csproj" | "vbproj" | "fsproj" | "props"
-        | "targets" | "resx" | "rss" | "atom" | "xaml" | "axaml" | "xacro" | "urdf" => XML_FILE,
-        "svg" => SVG_FILE,
-        "md" | "markdown" | "mdx" | "mkd" | "mdown" | "mdwn" | "rst" | "rest" | "adoc"
-        | "asciidoc" | "org" => MARKDOWN_FILE,
-        "tex" | "latex" | "ltx" | "sty" | "cls" | "bib" => MATH_FILE,
-        "yaml" | "yml" => YAML_FILE,
-        "toml" => TOML_FILE,
-        "ini" | "cfg" | "conf" | "config" | "properties" | "prefs" | "rc" | "env" | "dotenv"
-        | "reg" | "m4" | "ac" | "am" => {
-            if matches!(ext, "ini") {
-                INI_FILE
-            } else {
-                CONFIG_FILE
-            }
-        }
-        "sql" | "psql" | "mysql" | "plsql" | "ddl" | "dml" => SQL_FILE,
-        "sh" | "bash" | "zsh" | "fish" | "ksh" | "csh" | "tcsh" | "ash" | "dash" => SHELL_FILE,
-        "ps1" | "psm1" | "psd1" => POWERSHELL_FILE,
-        "bat" | "cmd" | "btm" => BATCH_FILE,
-        "mk" | "mak" | "make" => MAKE_FILE,
-        "cmake" => CMAKE_FILE,
-        "diff" | "patch" | "rej" => DIFF_FILE,
-        "csv" | "tsv" => CSV_FILE,
-        "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" => SHEET_FILE,
-        "ppt" | "pptx" | "odp" => SLIDES_FILE,
-        "doc" | "docx" | "odt" | "rtf" | "pages" | "ps" => DOC_FILE,
-        "pdf" => PDF_FILE,
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tif" | "tiff" | "avif"
-        | "heic" | "heif" | "psd" | "ai" | "eps" | "raw" | "cr2" | "nef" => IMAGE_FILE,
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "mid" | "midi" | "wma"
-        | "aiff" | "aif" => AUDIO_FILE,
-        "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg" | "3gp"
-        | "ogv" => VIDEO_FILE,
-        "zip" => ZIP_FILE,
-        "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz" | "7z" | "rar" | "zst" | "lz4"
-        | "lzma" | "jar" | "war" | "ear" | "cab" | "iso" | "dmg" | "deb" | "rpm" | "apk" => {
-            ARCHIVE_FILE
-        }
-        "ttf" | "otf" | "woff" | "woff2" | "eot" | "fon" | "fnt" => FONT_FILE,
-        "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" | "dbf" | "parquet" | "realm" | "lmdb" => {
-            DATABASE_FILE
-        }
-        "ipynb" | "rmd" | "qmd" => NOTEBOOK_FILE,
-        "lock" | "lockb" => LOCK_FILE,
-        "log" | "out" | "err" | "trace" => LOG_FILE,
-        "txt" | "text" | "nfo" | "srt" | "vtt" | "sub" | "md5" | "sha1" | "sha256" => TEXT_FILE,
-        "pem" | "key" | "crt" | "cer" | "p12" | "pfx" | "pub" | "gpg" | "asc" | "sig" | "csr"
-        | "jks" => KEY_FILE,
-        "tf" | "tfvars" | "hcl" | "nomad" | "nix" => TERRAFORM_FILE,
-        "swift" | "dart" | "zig" | "nim" | "cr" | "v" | "sol" | "vb" | "vbs" => CODE_FILE,
-        "hs" | "lhs" | "ml" | "mli" | "fs" | "fsi" | "fsx" | "ex" | "exs" | "erl" | "hrl"
-        | "clj" | "cljs" | "cljc" | "edn" | "lisp" | "lsp" | "el" | "scm" | "ss" | "rkt"
-        | "pas" | "pp" | "dpr" | "dfm" | "cob" | "cbl" | "cpy" | "asm" | "s" | "nasm" | "vh"
-        | "sv" | "svh" | "vhd" | "vhdl" | "proto" | "graphql" | "gql" | "thrift" => FUNCTION_FILE,
-        "r" | "jl" | "f" | "for" | "f90" | "f95" | "f03" | "f08" | "mat" => SCIENCE_FILE,
-        _ => return None,
-    })
-}
-
 /// Icon for a language variant, driven only by the public `Lang::label()`.
 pub fn for_lang(lang: crate::lang::Lang) -> FileIcon {
-    let label = lang.label().to_ascii_lowercase();
-    match label.as_str() {
+    for_label(lang.label())
+}
+
+/// Icon for a human-readable language label, case-insensitively. Unknown
+/// labels use a small alias pass before falling back to the neutral file.
+pub fn for_label(label: &str) -> FileIcon {
+    let lower = label.trim().to_ascii_lowercase();
+    if let Some(icon) = label_exact(&lower) {
+        return icon;
+    }
+    for_label_alias(&lower).unwrap_or_else(fallback)
+}
+
+fn label_exact(lower: &str) -> Option<FileIcon> {
+    Some(match lower {
         "rust" => RUST_FILE,
         "javascript" | "js" => JS_FILE,
+        "javascript (jsx)" | "jsx" => JSX_FILE,
         "typescript" | "ts" => TS_FILE,
+        "typescript (tsx)" | "tsx" => TSX_FILE,
         "json" | "jsonc" | "json5" => JSON_FILE,
         "python" | "py" => PYTHON_FILE,
         "go" | "golang" => GO_FILE,
@@ -435,36 +217,50 @@ pub fn for_lang(lang: crate::lang::Lang) -> FileIcon {
         "html" => HTML_FILE,
         "vue" => VUE_FILE,
         "css" => CSS_FILE,
-        "scss" | "sass" | "less" => SCSS_FILE,
+        "scss" | "sass" => SCSS_FILE,
+        "less" | "stylus" => CSS_FILE,
         "markdown" | "mdx" | "md" => MARKDOWN_FILE,
+        "restructuredtext" | "rst" | "org" | "asciidoc" | "adoc" => MARKDOWN_FILE,
         "plain" | "plain text" | "text" => PLAIN_FILE,
         "xml" => XML_FILE,
         "svg" => SVG_FILE,
+        "latex" | "tex" | "typst" => MATH_FILE,
+        "ini" | "nginx" => INI_FILE,
+        "properties" | "crontab" => CONFIG_FILE,
         "sql" => SQL_FILE,
         "dockerfile" | "docker" => DOCKER_FILE,
         "makefile" | "make" => MAKE_FILE,
         "cmake" => CMAKE_FILE,
-        "git" => GIT_FILE,
+        "git ignore" | "git config" | "git attributes" | "git" => GIT_FILE,
         "diff" | "patch" => DIFF_FILE,
         "csv" => CSV_FILE,
-        "ini" => INI_FILE,
-        "ruby" => RUBY_FILE,
-        "php" => PHP_FILE,
-        "swift" | "dart" => CODE_FILE,
+        "dotenv" => ENV_FILE,
+        "ruby" | "erb" => RUBY_FILE,
+        "php" | "blade" => PHP_FILE,
+        "objective-c" | "objectivec" => C_FILE,
+        "perl" | "lua" | "swift" | "dart" | "vb.net" | "vb" | "zig" | "nim" | "crystal"
+        | "solidity" | "awk" | "coffeescript" | "d" | "gdscript" | "glsl" | "jq" | "jsonnet"
+        | "odin" | "qml" | "vim script" | "wgsl" => CODE_FILE,
+        "v" | "verilog" | "systemverilog" | "haskell" | "ocaml" | "erlang" | "elixir"
+        | "clojure" | "lisp" | "scheme" | "racket" | "f#" | "cobol" | "pascal" | "delphi"
+        | "assembly" | "vhdl" | "protocol buffers" | "graphql" | "thrift" | "ada" | "elm"
+        | "puppet" | "purescript" => FUNCTION_FILE,
+        "julia" | "r" | "matlab" | "fortran" | "fortran (fixed form)" => SCIENCE_FILE,
         "terraform" | "terraform hcl" | "hcl" | "nix" => TERRAFORM_FILE,
-        _ => for_lang_alias(&label).unwrap_or_else(fallback),
-    }
+        "svelte" | "astro" | "handlebars" | "jinja" | "twig" | "razor" => HTML_FILE,
+        _ => return None,
+    })
 }
 
-/// Handles labels seam A adds that are not in the base table, using
-/// case-insensitive substring matching so new variants degrade to the right
-/// family instead of the generic file glyph.
-fn for_lang_alias(label: &str) -> Option<FileIcon> {
+/// Handles labels added after this table was written, using case-insensitive
+/// substring matching so new variants degrade to the right family instead of
+/// the generic file glyph.
+fn for_label_alias(label: &str) -> Option<FileIcon> {
     let contains = |needle: &str| label.contains(needle);
-    if contains("typescript") || label == "tsx" || label == "jsx" {
+    if contains("typescript") {
         return Some(TS_FILE);
     }
-    if contains("javascript") || label == "jsx" {
+    if contains("javascript") {
         return Some(JS_FILE);
     }
     if contains("json") {
@@ -517,16 +313,16 @@ fn for_lang_alias(label: &str) -> Option<FileIcon> {
     if contains("vue") {
         return Some(VUE_FILE);
     }
-    if contains("scss") || contains("sass") || contains("less") {
+    if contains("scss") || contains("sass") || contains("less") || contains("stylus") {
         return Some(SCSS_FILE);
     }
     if contains("css") {
         return Some(CSS_FILE);
     }
-    if contains("markdown") || contains("restructured") || label == "rst" {
+    if contains("markdown") || contains("restructured") || contains("asciidoc") {
         return Some(MARKDOWN_FILE);
     }
-    if contains("latex") || label == "tex" {
+    if contains("latex") {
         return Some(MATH_FILE);
     }
     if contains("yaml") {
@@ -550,11 +346,11 @@ fn for_lang_alias(label: &str) -> Option<FileIcon> {
     if contains("docker") {
         return Some(DOCKER_FILE);
     }
-    if contains("make") {
-        return Some(MAKE_FILE);
-    }
     if contains("cmake") {
         return Some(CMAKE_FILE);
+    }
+    if contains("make") {
+        return Some(MAKE_FILE);
     }
     if contains("xml") {
         return Some(XML_FILE);
@@ -571,10 +367,36 @@ fn for_lang_alias(label: &str) -> Option<FileIcon> {
     if contains("csv") {
         return Some(CSV_FILE);
     }
+    if contains("proto") || contains("graphql") || contains("thrift") {
+        return Some(FUNCTION_FILE);
+    }
+    if contains("terraform") || contains("hcl") || contains("nix") {
+        return Some(TERRAFORM_FILE);
+    }
     if contains("ini") {
         return Some(INI_FILE);
     }
-    if contains("perl") || contains("lua") || contains("protobuf") || contains("graphql") {
+    if contains("propert") || contains("config") || contains("cron") {
+        return Some(CONFIG_FILE);
+    }
+    if contains("perl")
+        || contains("lua")
+        || contains("zig")
+        || contains("nim")
+        || contains("crystal")
+        || contains("solidity")
+        || contains("dart")
+        || contains("swift")
+        || contains("awk")
+        || contains("coffee")
+        || contains("gdscript")
+        || contains("glsl")
+        || contains("jsonnet")
+        || contains("odin")
+        || contains("qml")
+        || contains("vim")
+        || contains("wgsl")
+    {
         return Some(CODE_FILE);
     }
     if contains("haskell")
@@ -593,24 +415,556 @@ fn for_lang_alias(label: &str) -> Option<FileIcon> {
         || contains("pascal")
         || contains("delphi")
         || contains("cobol")
-        || contains("thrift")
-        || contains("solidity")
-        || contains("zig")
-        || contains("nim")
-        || contains("crystal")
+        || contains("ada")
+        || contains("elm")
+        || contains("puppet")
+        || contains("purescript")
+        || contains("typst")
     {
         return Some(FUNCTION_FILE);
     }
-    if contains("julia")
-        || contains("matlab")
-        || contains("fortran")
-        || label == "r"
-        || contains("ada")
-    {
+    if contains("julia") || contains("matlab") || contains("fortran") || label == "r" {
         return Some(SCIENCE_FILE);
     }
-    if contains("terraform") || contains("hcl") || contains("nix") {
-        return Some(TERRAFORM_FILE);
+    None
+}
+
+/// Extension-to-label table mirroring the highlighter's detection, so the icon
+/// for `for_path("x.ext")` and `for_lang(detect("x.ext"))` always agree.
+const EXT_LABELS: &[(&str, &str)] = &[
+    ("rs", "Rust"),
+    ("js", "JavaScript"),
+    ("mjs", "JavaScript"),
+    ("cjs", "JavaScript"),
+    ("jsx", "JavaScript (JSX)"),
+    ("ts", "TypeScript"),
+    ("mts", "TypeScript"),
+    ("cts", "TypeScript"),
+    ("tsx", "TypeScript (TSX)"),
+    ("json", "JSON"),
+    ("jsonc", "JSON"),
+    ("json5", "JSON"),
+    ("ipynb", "JSON"),
+    ("geojson", "JSON"),
+    ("webmanifest", "JSON"),
+    ("py", "Python"),
+    ("pyi", "Python"),
+    ("pyw", "Python"),
+    ("pyx", "Python"),
+    ("pxd", "Python"),
+    ("pxi", "Python"),
+    ("go", "Go"),
+    ("c", "C"),
+    ("h", "C"),
+    ("cc", "C++"),
+    ("cpp", "C++"),
+    ("cxx", "C++"),
+    ("c++", "C++"),
+    ("hpp", "C++"),
+    ("hh", "C++"),
+    ("hxx", "C++"),
+    ("h++", "C++"),
+    ("ipp", "C++"),
+    ("inl", "C++"),
+    ("ino", "C++"),
+    ("cs", "C#"),
+    ("csx", "C#"),
+    ("mm", "Objective-C"),
+    ("java", "Java"),
+    ("kt", "Kotlin"),
+    ("kts", "Kotlin"),
+    ("scala", "Scala"),
+    ("sc", "Scala"),
+    ("sbt", "Scala"),
+    ("groovy", "Groovy"),
+    ("gvy", "Groovy"),
+    ("gradle", "Groovy"),
+    ("sh", "Shell"),
+    ("bash", "Shell"),
+    ("zsh", "Shell"),
+    ("ash", "Shell"),
+    ("ksh", "Shell"),
+    ("fish", "Fish"),
+    ("toml", "TOML"),
+    ("tml", "TOML"),
+    ("yml", "YAML"),
+    ("yaml", "YAML"),
+    ("html", "HTML"),
+    ("htm", "HTML"),
+    ("xhtml", "HTML"),
+    ("shtml", "HTML"),
+    ("css", "CSS"),
+    ("scss", "SCSS"),
+    ("sass", "Sass"),
+    ("less", "Less"),
+    ("styl", "Stylus"),
+    ("stylus", "Stylus"),
+    ("md", "Markdown"),
+    ("markdown", "Markdown"),
+    ("mdown", "Markdown"),
+    ("mkd", "Markdown"),
+    ("mdx", "Markdown"),
+    ("rst", "reStructuredText"),
+    ("rest", "reStructuredText"),
+    ("tex", "LaTeX"),
+    ("ltx", "LaTeX"),
+    ("sty", "LaTeX"),
+    ("cls", "LaTeX"),
+    ("bib", "LaTeX"),
+    ("ini", "INI"),
+    ("cfg", "INI"),
+    ("conf", "INI"),
+    ("reg", "INI"),
+    ("desktop", "INI"),
+    ("editorconfig", "INI"),
+    ("properties", "Properties"),
+    ("sql", "SQL"),
+    ("ddl", "SQL"),
+    ("dml", "SQL"),
+    ("ps1", "PowerShell"),
+    ("psm1", "PowerShell"),
+    ("psd1", "PowerShell"),
+    ("ps1xml", "PowerShell"),
+    ("bat", "Batch"),
+    ("cmd", "Batch"),
+    ("dockerfile", "Dockerfile"),
+    ("mk", "Makefile"),
+    ("mak", "Makefile"),
+    ("make", "Makefile"),
+    ("cmake", "CMake"),
+    ("hs", "Haskell"),
+    ("lhs", "Haskell"),
+    ("ml", "OCaml"),
+    ("mli", "OCaml"),
+    ("mll", "OCaml"),
+    ("mly", "OCaml"),
+    ("erl", "Erlang"),
+    ("hrl", "Erlang"),
+    ("escript", "Erlang"),
+    ("ex", "Elixir"),
+    ("exs", "Elixir"),
+    ("eex", "Elixir"),
+    ("heex", "Elixir"),
+    ("leex", "Elixir"),
+    ("clj", "Clojure"),
+    ("cljs", "Clojure"),
+    ("cljc", "Clojure"),
+    ("edn", "Clojure"),
+    ("lisp", "Lisp"),
+    ("lsp", "Lisp"),
+    ("cl", "Lisp"),
+    ("el", "Lisp"),
+    ("scm", "Scheme"),
+    ("ss", "Scheme"),
+    ("sld", "Scheme"),
+    ("rkt", "Racket"),
+    ("dart", "Dart"),
+    ("swift", "Swift"),
+    ("fs", "F#"),
+    ("fsi", "F#"),
+    ("fsx", "F#"),
+    ("fsscript", "F#"),
+    ("vb", "VB.NET"),
+    ("vbs", "VB.NET"),
+    ("jl", "Julia"),
+    ("r", "R"),
+    ("zig", "Zig"),
+    ("zon", "Zig"),
+    ("nim", "Nim"),
+    ("nims", "Nim"),
+    ("nimble", "Nim"),
+    ("cr", "Crystal"),
+    ("sol", "Solidity"),
+    ("f", "Fortran (Fixed Form)"),
+    ("f77", "Fortran (Fixed Form)"),
+    ("for", "Fortran (Fixed Form)"),
+    ("fpp", "Fortran (Fixed Form)"),
+    ("f90", "Fortran"),
+    ("f95", "Fortran"),
+    ("f03", "Fortran"),
+    ("f08", "Fortran"),
+    ("cbl", "COBOL"),
+    ("cob", "COBOL"),
+    ("cobol", "COBOL"),
+    ("cpy", "COBOL"),
+    ("ccp", "COBOL"),
+    ("scbl", "COBOL"),
+    ("pas", "Pascal"),
+    ("p", "Pascal"),
+    ("dpr", "Delphi"),
+    ("dfm", "Delphi"),
+    ("dpk", "Delphi"),
+    ("dproj", "Delphi"),
+    ("asm", "Assembly"),
+    ("nasm", "Assembly"),
+    ("yasm", "Assembly"),
+    ("s", "Assembly"),
+    ("verilog", "Verilog"),
+    ("vh", "Verilog"),
+    ("sv", "SystemVerilog"),
+    ("svh", "SystemVerilog"),
+    ("vhd", "VHDL"),
+    ("vhdl", "VHDL"),
+    ("vho", "VHDL"),
+    ("vht", "VHDL"),
+    ("proto", "Protocol Buffers"),
+    ("protodevel", "Protocol Buffers"),
+    ("protobuf", "Protocol Buffers"),
+    ("graphql", "GraphQL"),
+    ("gql", "GraphQL"),
+    ("graphqls", "GraphQL"),
+    ("thrift", "Thrift"),
+    ("tf", "HCL"),
+    ("tfvars", "HCL"),
+    ("hcl", "HCL"),
+    ("nix", "Nix"),
+    ("vue", "Vue"),
+    ("svelte", "Svelte"),
+    ("svlt", "Svelte"),
+    ("astro", "Astro"),
+    ("hbs", "Handlebars"),
+    ("handlebars", "Handlebars"),
+    ("mustache", "Handlebars"),
+    ("jinja", "Jinja"),
+    ("jinja2", "Jinja"),
+    ("j2", "Jinja"),
+    ("twig", "Twig"),
+    ("razor", "Razor"),
+    ("cshtml", "Razor"),
+    ("diff", "Diff"),
+    ("patch", "Diff"),
+    ("csv", "CSV"),
+    ("tsv", "CSV"),
+    ("env", "Dotenv"),
+    ("erb", "ERB"),
+    ("ru", "Ruby"),
+    ("rake", "Ruby"),
+    ("gemspec", "Ruby"),
+    ("cb", "Ruby"),
+    ("ada", "Ada"),
+    ("adb", "Ada"),
+    ("ads", "Ada"),
+    ("awk", "AWK"),
+    ("coffee", "CoffeeScript"),
+    ("cson", "CoffeeScript"),
+    ("d", "D"),
+    ("di", "D"),
+    ("elm", "Elm"),
+    ("gd", "GDScript"),
+    ("glsl", "GLSL"),
+    ("vert", "GLSL"),
+    ("frag", "GLSL"),
+    ("geom", "GLSL"),
+    ("tesc", "GLSL"),
+    ("tese", "GLSL"),
+    ("comp", "GLSL"),
+    ("vs", "GLSL"),
+    ("vsh", "GLSL"),
+    ("fsh", "GLSL"),
+    ("jq", "jq"),
+    ("jsonnet", "Jsonnet"),
+    ("libsonnet", "Jsonnet"),
+    ("odin", "Odin"),
+    ("pp", "Puppet"),
+    ("purs", "PureScript"),
+    ("qml", "QML"),
+    ("typ", "Typst"),
+    ("vim", "Vim Script"),
+    ("wgsl", "WGSL"),
+    ("crontab", "Crontab"),
+    ("org", "Org"),
+    ("adoc", "AsciiDoc"),
+    ("asciidoc", "AsciiDoc"),
+    ("rust", "Rust"),
+    ("python", "Python"),
+    ("javascript", "JavaScript"),
+    ("typescript", "TypeScript"),
+    ("golang", "Go"),
+    ("csharp", "C#"),
+    ("c#", "C#"),
+    ("cplusplus", "C++"),
+    ("objective-c", "Objective-C"),
+    ("objectivec", "Objective-C"),
+    ("objc", "Objective-C"),
+    ("kotlin", "Kotlin"),
+    ("kotlinscript", "Kotlin"),
+    ("shell", "Shell"),
+    ("shellscript", "Shell"),
+    ("console", "Shell"),
+    ("powershell", "PowerShell"),
+    ("ps", "PowerShell"),
+    ("batch", "Batch"),
+    ("batchfile", "Batch"),
+    ("vbnet", "VB.NET"),
+    ("visualbasic", "VB.NET"),
+    ("fsharp", "F#"),
+    ("f#", "F#"),
+    ("fortran", "Fortran"),
+    ("docker", "Dockerfile"),
+    ("makefile", "Makefile"),
+    ("terraform", "HCL"),
+    ("blade", "Blade"),
+    ("gitignore", "Git Ignore"),
+    ("gitconfig", "Git Config"),
+    ("dotenv", "Dotenv"),
+    ("coffeescript", "CoffeeScript"),
+    ("gdscript", "GDScript"),
+    ("puppet", "Puppet"),
+    ("purescript", "PureScript"),
+    ("typst", "Typst"),
+    ("vimscript", "Vim Script"),
+    ("nginx", "Nginx"),
+    ("latex", "LaTeX"),
+    ("restructuredtext", "reStructuredText"),
+    ("xml", "XML"),
+    ("svg", "SVG"),
+    ("ruby", "Ruby"),
+    ("php", "PHP"),
+    ("perl", "Perl"),
+    ("lua", "Lua"),
+    ("haskell", "Haskell"),
+    ("ocaml", "OCaml"),
+    ("erlang", "Erlang"),
+    ("elixir", "Elixir"),
+    ("clojure", "Clojure"),
+    ("scheme", "Scheme"),
+    ("racket", "Racket"),
+    ("julia", "Julia"),
+    ("matlab", "MATLAB"),
+    ("crystal", "Crystal"),
+    ("vlang", "V"),
+    ("v", "V"),
+    ("solidity", "Solidity"),
+    ("pascal", "Pascal"),
+    ("delphi", "Delphi"),
+    ("assembly", "Assembly"),
+    ("systemverilog", "SystemVerilog"),
+    ("plaintext", "Plain Text"),
+    ("text", "Plain Text"),
+];
+
+fn ext_label(ext: &str) -> Option<&'static str> {
+    EXT_LABELS
+        .iter()
+        .find(|(e, _)| *e == ext)
+        .map(|(_, label)| *label)
+}
+
+fn by_extension(ext: &str) -> Option<FileIcon> {
+    // Notebooks keep their dedicated glyph even though their payload is JSON.
+    if ext == "ipynb" {
+        return Some(NOTEBOOK_FILE);
+    }
+    if let Some(label) = ext_label(ext) {
+        return Some(for_label(label));
+    }
+    extra_extension(ext)
+}
+
+/// Extensions the highlighter treats as plain text (media, archives, data,
+/// fonts) plus a few aliases beyond the detection table.
+fn extra_extension(ext: &str) -> Option<FileIcon> {
+    Some(match ext {
+        "c" | "h" | "m" => C_FILE,
+        "tcc" => CPP_FILE,
+        "xsl" | "xslt" | "xsd" | "plist" | "csproj" | "vbproj" | "fsproj" | "props" | "targets"
+        | "resx" | "rss" | "atom" | "xaml" | "axaml" => XML_FILE,
+        "nomad" => TERRAFORM_FILE,
+        "jsp" => JAVA_FILE,
+        "pyc" | "pyo" => PYTHON_FILE,
+        "rb" | "rbw" => RUBY_FILE,
+        "php3" | "php4" | "php5" | "php7" | "php8" | "phtml" | "phps" => PHP_FILE,
+        "pl" | "pm" | "pod" => CODE_FILE,
+        "lua" => CODE_FILE,
+        "shtml" => HTML_FILE,
+        "mustache" | "ejs" | "pug" | "jade" | "haml" | "liquid" | "njk" => HTML_FILE,
+        "xacro" | "urdf" => XML_FILE,
+        "mkd" | "mdown" | "mdwn" => MARKDOWN_FILE,
+        "jsonl" | "ndjson" | "avsc" => JSON_FILE,
+        "map" => JSON_FILE,
+        "prefs" | "rc" | "env" | "dotenv" | "reg" | "m4" | "ac" | "am" => CONFIG_FILE,
+        "psql" | "mysql" | "plsql" => SQL_FILE,
+        "csh" | "tcsh" | "dash" => SHELL_FILE,
+        "btm" => BATCH_FILE,
+        "rej" => DIFF_FILE,
+        "xls" | "xlsx" | "xlsm" | "xlsb" | "ods" => SHEET_FILE,
+        "ppt" | "pptx" | "odp" => SLIDES_FILE,
+        "doc" | "docx" | "odt" | "rtf" | "pages" | "ps" => DOC_FILE,
+        "pdf" => PDF_FILE,
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tif" | "tiff" | "avif"
+        | "heic" | "heif" | "psd" | "ai" | "eps" | "raw" | "cr2" | "nef" => IMAGE_FILE,
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "opus" | "mid" | "midi" | "wma"
+        | "aiff" | "aif" => AUDIO_FILE,
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg" | "3gp"
+        | "ogv" => VIDEO_FILE,
+        "zip" => ZIP_FILE,
+        "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz" | "7z" | "rar" | "zst" | "lz4"
+        | "lzma" | "jar" | "war" | "ear" | "cab" | "iso" | "dmg" | "deb" | "rpm" | "apk" => {
+            ARCHIVE_FILE
+        }
+        "ttf" | "otf" | "woff" | "woff2" | "eot" | "fon" | "fnt" => FONT_FILE,
+        "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" | "dbf" | "parquet" | "realm" | "lmdb" => {
+            DATABASE_FILE
+        }
+        "rmd" | "qmd" => NOTEBOOK_FILE,
+        "lock" | "lockb" => LOCK_FILE,
+        "log" | "out" | "err" | "trace" => LOG_FILE,
+        "txt" | "text" | "nfo" | "srt" | "vtt" | "sub" | "md5" | "sha1" | "sha256" => TEXT_FILE,
+        "pem" | "key" | "crt" | "cer" | "p12" | "pfx" | "pub" | "gpg" | "asc" | "sig" | "csr"
+        | "jks" => KEY_FILE,
+        "mat" => SCIENCE_FILE,
+        _ => return None,
+    })
+}
+
+fn special_name(lower: &str) -> Option<FileIcon> {
+    // Path-like input: only look at the final component.
+    let base = lower
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(lower);
+    if base != lower {
+        return special_name(base);
+    }
+    let exact = match lower {
+        "cargo.toml" => RUST_FILE,
+        "cargo.lock"
+        | "go.sum"
+        | "go.work.sum"
+        | "flake.lock"
+        | "poetry.lock"
+        | "pipfile.lock"
+        | "composer.lock"
+        | "gemfile.lock"
+        | "package-lock.json"
+        | "npm-shrinkwrap.json"
+        | "pnpm-lock.yaml"
+        | "yarn.lock"
+        | "bun.lock"
+        | "bun.lockb"
+        | "mix.lock"
+        | "podfile.lock"
+        | "pubspec.lock"
+        | "uv.lock"
+        | "pdm.lock"
+        | "deno.lock"
+        | "gopkg.lock" => LOCK_FILE,
+        "package.json" => JS_FILE,
+        "tsconfig.json" => TS_FILE,
+        "jsconfig.json" => JS_FILE,
+        "dockerfile"
+        | "containerfile"
+        | "docker-compose.yml"
+        | "docker-compose.yaml"
+        | "compose.yml"
+        | "compose.yaml" => DOCKER_FILE,
+        "makefile" | "gnumakefile" | "bsdmakefile" | "makefile.am" | "makefile.in" | "justfile" => {
+            MAKE_FILE
+        }
+        "cmakelists.txt" | "cmakecache.txt" => CMAKE_FILE,
+        "gemfile" | "rakefile" | "podfile" | "vagrantfile" | "brewfile" | "fastfile"
+        | "appfile" | "guardfile" | "config.ru" | "pkgbuild" | "ebuild" => RUBY_FILE,
+        "jenkinsfile" => GROOVY_FILE,
+        "go.mod" | "go.work" => GO_FILE,
+        "pipfile"
+        | "pyproject.toml"
+        | "requirements.txt"
+        | "requirements.in"
+        | "requirements-dev.txt"
+        | "constraints.txt" => PYTHON_FILE,
+        "pom.xml" | "build.gradle" | "settings.gradle" | "gradle.properties" => JAVA_FILE,
+        "build.gradle.kts" | "settings.gradle.kts" => KOTLIN_FILE,
+        "composer.json" => PHP_FILE,
+        "package.swift" => CODE_FILE,
+        "deno.json" | "deno.jsonc" => TS_FILE,
+        "procfile" | ".npmrc" | ".yarnrc" | ".prettierrc" | ".prettierrc.json"
+        | ".prettierrc.yml" | ".eslintrc" | ".eslintrc.json" | ".babelrc" | ".browserslistrc"
+        | ".nvmrc" | ".tool-versions" | ".stylelintrc" | ".swcrc" | "vercel.json" => CONFIG_FILE,
+        ".editorconfig" | ".pylintrc" | ".coveragerc" | ".flake8" | ".hgrc" | ".gitlint"
+        | ".gitpod.yml" => INI_FILE,
+        ".gitignore" | ".gitattributes" | ".gitmodules" | ".gitconfig" | ".mailmap"
+        | ".hgignore" | ".npmignore" | ".eslintignore" | ".prettierignore" | ".rgignore" => {
+            GIT_FILE
+        }
+        ".dockerignore" => DOCKER_FILE,
+        ".bashrc" | ".bash_profile" | ".bash_login" | ".bash_logout" | ".zshrc" | ".zprofile"
+        | ".zshenv" | ".profile" | ".kshrc" => SHELL_FILE,
+        ".vimrc" | ".gvimrc" | "_vimrc" | "_gvimrc" | ".exrc" | ".nvimrc" => CODE_FILE,
+        "license" | "licence" | "license.md" | "license.txt" | "licence.md" | "copying"
+        | "copying.txt" | "unlicense" => LICENSE_FILE,
+        "readme" | "readme.md" | "readme.markdown" | "readme.txt" | "readme.rst" | "readme.org"
+        | "changelog" | "changelog.md" | "changes.md" | "history.md" | "contributing"
+        | "contributing.md" | "code_of_conduct.md" | "security.md" | "authors" | "authors.md" => {
+            README_FILE
+        }
+        "crontab" => CONFIG_FILE,
+        "env" => ENV_FILE,
+        "nginx.conf" | "httpd.conf" | "apache2.conf" | "mime.types" | "fastcgi_params"
+        | "scgi_params" | "uwsgi_params" => INI_FILE,
+        _ => {
+            if let Some(icon) = special_prefix(lower) {
+                return Some(icon);
+            }
+            return None;
+        }
+    };
+    Some(exact)
+}
+
+fn special_prefix(lower: &str) -> Option<FileIcon> {
+    if lower.starts_with(".env") || lower == ".envrc" {
+        return Some(ENV_FILE);
+    }
+    if lower.starts_with("dockerfile.") || lower.starts_with("dockerfile-") {
+        return Some(DOCKER_FILE);
+    }
+    if lower.starts_with("containerfile.") {
+        return Some(DOCKER_FILE);
+    }
+    if lower.starts_with("docker-compose.") || lower.starts_with("compose.") {
+        return Some(DOCKER_FILE);
+    }
+    if lower.starts_with("makefile.") {
+        return Some(MAKE_FILE);
+    }
+    if lower.starts_with("tsconfig.") && lower.ends_with(".json") {
+        return Some(TS_FILE);
+    }
+    if lower.starts_with("jsconfig.") && lower.ends_with(".json") {
+        return Some(JS_FILE);
+    }
+    if lower.starts_with("readme.") {
+        return Some(README_FILE);
+    }
+    if lower.starts_with("license.") || lower.starts_with("licence.") {
+        return Some(LICENSE_FILE);
+    }
+    if lower.starts_with("requirements") && lower.ends_with(".txt") {
+        return Some(PYTHON_FILE);
+    }
+    if lower.starts_with(".eslintrc.") || lower.starts_with(".prettierrc.") {
+        return Some(CONFIG_FILE);
+    }
+    if lower.ends_with(".cmake.in") {
+        return Some(CMAKE_FILE);
+    }
+    if lower.ends_with(".blade.php") {
+        return Some(PHP_FILE);
+    }
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+        return Some(TS_FILE);
+    }
+    if lower == ".ruby-version" || lower == ".rubocop.yml" {
+        return Some(RUBY_FILE);
+    }
+    if lower == ".python-version" {
+        return Some(PYTHON_FILE);
+    }
+    if lower.ends_with(".apache.conf") {
+        return Some(INI_FILE);
+    }
+    if lower.ends_with(".html.erb") || lower.ends_with(".html.eex") {
+        return Some(HTML_FILE);
     }
     None
 }
@@ -621,4 +975,166 @@ pub fn for_folder(open: bool, theme: &Theme) -> FileIcon {
         if open { Icon::FolderOpen } else { Icon::Folder },
         theme.text_dim,
     )
+}
+
+/// Color an icon takes on an editor tab. Inactive tabs keep the opaque family
+/// color so the icon stays above 3:1 contrast on both themes; inactive state
+/// is already carried by the label weight and the top accent line.
+pub fn tab_icon_color(icon: FileIcon, _active: bool) -> Color32 {
+    icon.color
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_detected_extension_agrees_with_its_language_icon() {
+        for (ext, label) in EXT_LABELS {
+            if *ext == "ipynb" {
+                continue; // notebooks keep their dedicated glyph
+            }
+            let by_path = for_name(&format!("file.{ext}"));
+            let by_lang = for_label(label);
+            assert_eq!(
+                by_path, by_lang,
+                "x.{ext} ({label}) maps to {by_path:?} by path but {by_lang:?} by label"
+            );
+        }
+    }
+
+    #[test]
+    fn every_shipped_language_label_has_a_non_neutral_icon() {
+        let labels = [
+            "Rust",
+            "JavaScript",
+            "TypeScript",
+            "JSON",
+            "Python",
+            "Go",
+            "C",
+            "C++",
+            "Java",
+            "Shell",
+            "TOML",
+            "YAML",
+            "HTML",
+            "CSS",
+            "Markdown",
+            "Plain Text",
+            "JavaScript (JSX)",
+            "TypeScript (TSX)",
+            "C#",
+            "Objective-C",
+            "Kotlin",
+            "Scala",
+            "Groovy",
+            "Ruby",
+            "PHP",
+            "Perl",
+            "Lua",
+            "XML",
+            "SVG",
+            "reStructuredText",
+            "LaTeX",
+            "INI",
+            "SQL",
+            "PowerShell",
+            "Batch",
+            "Dockerfile",
+            "Makefile",
+            "CMake",
+            "Haskell",
+            "OCaml",
+            "Erlang",
+            "Elixir",
+            "Clojure",
+            "Lisp",
+            "Scheme",
+            "Racket",
+            "Dart",
+            "Swift",
+            "F#",
+            "VB.NET",
+            "Julia",
+            "R",
+            "MATLAB",
+            "Zig",
+            "Nim",
+            "Crystal",
+            "V",
+            "Solidity",
+            "Fortran",
+            "Fortran (Fixed Form)",
+            "COBOL",
+            "Pascal",
+            "Delphi",
+            "Assembly",
+            "Verilog",
+            "SystemVerilog",
+            "VHDL",
+            "Protocol Buffers",
+            "GraphQL",
+            "Thrift",
+            "HCL",
+            "Nix",
+            "Vue",
+            "Svelte",
+            "Astro",
+            "Handlebars",
+            "Jinja",
+            "Twig",
+            "Blade",
+            "Razor",
+            "Diff",
+            "Git Ignore",
+            "Git Config",
+            "Git Attributes",
+            "CSV",
+            "Dotenv",
+            "SCSS",
+            "Sass",
+            "Less",
+            "Fish",
+            "ERB",
+            "Ada",
+            "AWK",
+            "CoffeeScript",
+            "D",
+            "Elm",
+            "GDScript",
+            "GLSL",
+            "jq",
+            "Jsonnet",
+            "Odin",
+            "Puppet",
+            "PureScript",
+            "QML",
+            "Stylus",
+            "Typst",
+            "Vim Script",
+            "WGSL",
+            "Nginx",
+            "Crontab",
+            "Properties",
+            "Org",
+            "AsciiDoc",
+        ];
+        assert_eq!(labels.len(), 113);
+        for label in labels {
+            let icon = for_label(label);
+            assert_ne!(
+                icon,
+                fallback(),
+                "language label {label:?} fell back to the generic file icon"
+            );
+        }
+    }
+
+    #[test]
+    fn blade_and_razor_are_consistent() {
+        assert_eq!(for_name("view.blade.php"), for_label("Blade"));
+        assert_eq!(for_name("index.cshtml"), for_label("Razor"));
+        assert_eq!(for_name("page.razor"), for_label("Razor"));
+    }
 }

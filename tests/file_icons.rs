@@ -4,7 +4,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use oxicode::file_icons::{fallback, for_folder, for_lang, for_name, for_path, FileIcon, NEUTRAL};
+use oxicode::file_icons::{
+    fallback, for_folder, for_label, for_lang, for_name, for_path, tab_icon_color, FileIcon,
+    NEUTRAL,
+};
 use oxicode::icons::Icon;
 use oxicode::lang::Lang;
 use oxicode::theme::{DARK, LIGHT};
@@ -78,6 +81,22 @@ const MAPPING: &[(&str, Icon)] = &[
     ("tsconfig.build.json", Icon::FileTs),
     ("deno.json", Icon::FileTs),
     ("App.tsx", Icon::FileTsx),
+    ("config.coffee", Icon::FileCode),
+    ("query.jq", Icon::FileCode),
+    ("init.vim", Icon::FileCode),
+    ("app.zig", Icon::FileCode),
+    ("app.nim", Icon::FileCode),
+    ("app.cr", Icon::FileCode),
+    ("app.sol", Icon::FileCode),
+    ("main.proto", Icon::FileFunction),
+    ("schema.graphql", Icon::FileFunction),
+    ("style.styl", Icon::FileCss),
+    ("doc.org", Icon::FileMd),
+    ("doc.asciidoc", Icon::FileMd),
+    ("legacy.f77", Icon::FileFlask),
+    ("index.cshtml", Icon::FileHtml),
+    ("page.razor", Icon::FileHtml),
+    ("app.v", Icon::FileFunction),
     // JSON
     ("data.json", Icon::FileJson),
     ("config.jsonc", Icon::FileJson),
@@ -130,16 +149,19 @@ const MAPPING: &[(&str, Icon)] = &[
     ("config.yml", Icon::FileYaml),
     (".github/workflows/ci.yml", Icon::FileYaml),
     ("config.toml", Icon::FileToml),
-    ("netlify.toml", Icon::FileGear),
+    ("netlify.toml", Icon::FileToml),
     ("config.ini", Icon::FileIni),
-    ("app.cfg", Icon::FileGear),
-    ("app.conf", Icon::FileGear),
+    ("app.cfg", Icon::FileIni),
+    ("app.conf", Icon::FileIni),
     ("app.properties", Icon::FileGear),
-    (".editorconfig", Icon::FileGear),
+    (".editorconfig", Icon::FileIni),
     (".npmrc", Icon::FileGear),
     (".prettierrc", Icon::FileGear),
     (".eslintrc", Icon::FileGear),
     ("Procfile", Icon::FileGear),
+    ("nginx.conf", Icon::FileIni),
+    ("crontab", Icon::FileGear),
+    ("env", Icon::FileKey),
     // SQL
     ("schema.sql", Icon::FileSql),
     ("proc.psql", Icon::FileSql),
@@ -462,6 +484,201 @@ fn mapped_icon_colors_clear_three_to_one_on_both_themes() {
             assert!(
                 ratio >= 3.0,
                 "{name} ({expected:?}) color {color:?} has {ratio:.2} contrast on {label}, below 3:1"
+            );
+        }
+    }
+}
+
+#[test]
+fn label_lookup_matches_detected_extensions() {
+    let cases: &[(&str, &str)] = &[
+        ("jsx", "JavaScript (JSX)"),
+        ("tsx", "TypeScript (TSX)"),
+        ("less", "Less"),
+        ("proto", "Protocol Buffers"),
+        ("cshtml", "Razor"),
+        ("razor", "Razor"),
+        ("cfg", "INI"),
+        ("conf", "INI"),
+        ("properties", "Properties"),
+        ("adoc", "AsciiDoc"),
+        ("vb", "VB.NET"),
+        ("zig", "Zig"),
+        ("nim", "Nim"),
+        ("cr", "Crystal"),
+        ("v", "V"),
+        ("sol", "Solidity"),
+        ("graphql", "GraphQL"),
+        ("gql", "GraphQL"),
+        ("f77", "Fortran (Fixed Form)"),
+        ("blade.php", "Blade"),
+        ("erb", "ERB"),
+        ("env", "Dotenv"),
+        ("styl", "Stylus"),
+        ("typ", "Typst"),
+        ("wgsl", "WGSL"),
+        ("jsonnet", "Jsonnet"),
+    ];
+    for (ext, label) in cases {
+        let by_path = for_name(&format!("file.{ext}"));
+        let by_label = for_label(label);
+        assert_eq!(
+            by_path, by_label,
+            "file.{ext} maps to {by_path:?} by path but {by_label:?} by label {label:?}"
+        );
+        assert_ne!(
+            by_path,
+            fallback(),
+            "file.{ext} ({label}) should not fall back"
+        );
+    }
+}
+
+#[test]
+fn all_shipped_language_labels_are_mapped() {
+    let labels = [
+        "Rust",
+        "JavaScript",
+        "TypeScript",
+        "JSON",
+        "Python",
+        "Go",
+        "C",
+        "C++",
+        "Java",
+        "Shell",
+        "TOML",
+        "YAML",
+        "HTML",
+        "CSS",
+        "Markdown",
+        "Plain Text",
+        "JavaScript (JSX)",
+        "TypeScript (TSX)",
+        "C#",
+        "Objective-C",
+        "Kotlin",
+        "Scala",
+        "Groovy",
+        "Ruby",
+        "PHP",
+        "Perl",
+        "Lua",
+        "XML",
+        "SVG",
+        "reStructuredText",
+        "LaTeX",
+        "INI",
+        "SQL",
+        "PowerShell",
+        "Batch",
+        "Dockerfile",
+        "Makefile",
+        "CMake",
+        "Haskell",
+        "OCaml",
+        "Erlang",
+        "Elixir",
+        "Clojure",
+        "Lisp",
+        "Scheme",
+        "Racket",
+        "Dart",
+        "Swift",
+        "F#",
+        "VB.NET",
+        "Julia",
+        "R",
+        "MATLAB",
+        "Zig",
+        "Nim",
+        "Crystal",
+        "V",
+        "Solidity",
+        "Fortran",
+        "Fortran (Fixed Form)",
+        "COBOL",
+        "Pascal",
+        "Delphi",
+        "Assembly",
+        "Verilog",
+        "SystemVerilog",
+        "VHDL",
+        "Protocol Buffers",
+        "GraphQL",
+        "Thrift",
+        "HCL",
+        "Nix",
+        "Vue",
+        "Svelte",
+        "Astro",
+        "Handlebars",
+        "Jinja",
+        "Twig",
+        "Blade",
+        "Razor",
+        "Diff",
+        "Git Ignore",
+        "Git Config",
+        "Git Attributes",
+        "CSV",
+        "Dotenv",
+        "SCSS",
+        "Sass",
+        "Less",
+        "Fish",
+        "ERB",
+        "Ada",
+        "AWK",
+        "CoffeeScript",
+        "D",
+        "Elm",
+        "GDScript",
+        "GLSL",
+        "jq",
+        "Jsonnet",
+        "Odin",
+        "Puppet",
+        "PureScript",
+        "QML",
+        "Stylus",
+        "Typst",
+        "Vim Script",
+        "WGSL",
+        "Nginx",
+        "Crontab",
+        "Properties",
+        "Org",
+        "AsciiDoc",
+    ];
+    for label in labels {
+        let icon = for_label(label);
+        assert_ne!(
+            icon,
+            fallback(),
+            "language label {label:?} must have a dedicated icon"
+        );
+    }
+}
+
+#[test]
+fn inactive_tab_icons_keep_contrast_on_both_themes() {
+    for (name, expected) in MAPPING {
+        let icon = for_name(name);
+        let active = tab_icon_color(icon, true);
+        let inactive = tab_icon_color(icon, false);
+        assert_eq!(active, inactive, "inactive tab color for {name}");
+        assert_eq!(inactive.a(), 255, "inactive tab color must stay opaque");
+        for (label, bg) in [
+            ("DARK.bg", DARK.bg),
+            ("DARK.surface_hi", DARK.surface_hi),
+            ("LIGHT.bg", LIGHT.bg),
+            ("LIGHT.surface_hi", LIGHT.surface_hi),
+        ] {
+            let ratio = contrast(inactive, bg);
+            assert!(
+                ratio >= 3.0,
+                "{name} ({expected:?}) tab color {inactive:?} has {ratio:.2} contrast on {label}"
             );
         }
     }
