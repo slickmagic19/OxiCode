@@ -3997,24 +3997,23 @@ _Exported from OxiCode_
                                 Stroke::new(1.0, theme::active().border_soft),
                             );
                         }
-                        let icon_color = file
+                        let icon = file
                             .buffer
                             .path
                             .as_ref()
-                            .map(|p| crate::ui::explorer::file_color(p, theme::active()))
-                            .unwrap_or(theme::active().text_faint);
-                        let icon_color = if active {
-                            icon_color
-                        } else {
-                            icon_color.gamma_multiply(0.8)
-                        };
+                            .map(|p| crate::file_icons::for_path(p))
+                            .unwrap_or_else(|| crate::file_icons::FileIcon {
+                                icon: Icon::File,
+                                color: theme::active().text_faint,
+                            });
+                        let icon_color = crate::file_icons::tab_icon_color(icon, active);
                         icons::paint(
                             ui.painter(),
                             egui::Rect::from_min_size(
                                 rect.min + vec2(space::M, 12.0),
                                 vec2(14.0, 14.0),
                             ),
-                            Icon::File,
+                            icon.icon,
                             icon_color,
                             1.1,
                         );

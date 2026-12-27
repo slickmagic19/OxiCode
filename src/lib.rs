@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod config;
 pub mod design;
 pub mod editor;
+pub mod file_icons;
 pub mod fs_ops;
 pub mod git;
 pub mod highlight;

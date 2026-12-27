@@ -5,10 +5,10 @@
 use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Ui};
 
 use crate::design;
+use crate::file_icons;
 use crate::git::{GitEntry, GitStatus};
 use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};
-use crate::ui::explorer::file_color;
 use crate::ui::sidebar;
 
 const ROW_H: f32 = 22.0;
@@ -234,11 +234,12 @@ fn entry_row(ui: &mut Ui, entry: &GitEntry, staged: bool, theme: &Theme, out: &m
             .rect_filled(rect, CornerRadius::ZERO, theme.wash(6));
     }
     let x = rect.left() + sidebar::PAD + 6.0;
+    let icon = file_icons::for_path(std::path::Path::new(&entry.path));
     icons::paint(
         ui.painter(),
         egui::Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(13.0, 13.0)),
-        Icon::File,
-        file_color(std::path::Path::new(&entry.path), theme),
+        icon.icon,
+        icon.color,
         1.1,
     );
     let name = entry.path.rsplit('/').next().unwrap_or(entry.path.as_str());
