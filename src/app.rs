@@ -2037,6 +2037,38 @@ _Exported from OxiCode_
         }
     }
 
+    /// Consumes a global Alt+key shortcut from this frame's input. Windows
+    /// still emits the letter as `Event::Text` while Alt is held, so the
+    /// character right after the key is dropped too and never reaches the
+    /// editor buffer.
+    fn consume_alt_shortcut(ctx: &egui::Context, key: egui::Key) -> bool {
+        ctx.input_mut(|i| {
+            let mut fired = false;
+            let mut eat_text = false;
+            i.events.retain(|event| match event {
+                egui::Event::Key {
+                    key: k,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if *k == key && modifiers.alt && !modifiers.command && !modifiers.ctrl => {
+                    fired = true;
+                    eat_text = true;
+                    false
+                }
+                egui::Event::Text(text) if eat_text && text.chars().count() == 1 => {
+                    eat_text = false;
+                    false
+                }
+                _ => {
+                    eat_text = false;
+                    true
+                }
+            });
+            fired
+        })
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let (cmd, shift, alt) =
             ctx.input(|i| (i.modifiers.command, i.modifiers.shift, i.modifiers.alt));
@@ -2104,7 +2136,7 @@ _Exported from OxiCode_
         {
             self.api_open = false;
         }
-        if alt && shift && pressed(egui::Key::F) {
+        if alt && shift && Self::consume_alt_shortcut(ctx, egui::Key::F) {
             self.format_active();
         }
         if cmd && pressed(egui::Key::T) {
@@ -2183,7 +2215,7 @@ _Exported from OxiCode_
         if cmd && pressed(egui::Key::Comma) {
             self.settings_open = true;
         }
-        if alt && !cmd && pressed(egui::Key::Z) {
+        if Self::consume_alt_shortcut(ctx, egui::Key::Z) {
             self.toggle_word_wrap();
         }
         if cmd && pressed(egui::Key::W) && self.active.is_some() {
@@ -7051,5 +7083,92 @@ mod tests {
         let (outputs, clicks) = drive(&ctx, size, rect, false);
         assert_eq!(dot_count(&outputs[0], rect.center()), 0);
         assert!(clicks.iter().any(|c| *c));
+    }
+
+    fn alt_z_events() -> Vec<egui::Event> {
+        vec![
+            egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: Some(egui::Key::Z),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::ALT,
+            },
+            egui::Event::Text("z".to_owned()),
+        ]
+    }
+
+    fn draw_editor(
+        ctx: &egui::Context,
+        file: &mut crate::ui::editor_view::OpenFile,
+        wrap: &mut bool,
+        shortcuts: bool,
+        events: Vec<egui::Event>,
+    ) {
+        let theme = crate::theme::DARK;
+        let style = crate::ui::editor_view::EditorStyle {
+            font_size: 13.0,
+            line_numbers: true,
+            show_indents: false,
+            wrap: *wrap,
+            rainbow: false,
+            sticky: 0,
+            indent: None,
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 400.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            if shortcuts && super::OxiApp::consume_alt_shortcut(ui.ctx(), egui::Key::Z) {
+                *wrap = !*wrap;
+            }
+            let _ = crate::ui::editor_view::show(ui, file, &theme, &style);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn alt_z_toggles_word_wrap_without_typing_z() {
+        let ctx = headless();
+        let mut file = crate::ui::editor_view::OpenFile::new(Buffer::from_text(
+            Some(PathBuf::from("wrap.txt")),
+            "let x = 1;",
+        ));
+        file.view.want_focus = true;
+        let mut wrap = false;
+        draw_editor(&ctx, &mut file, &mut wrap, true, Vec::new());
+        assert!(file.view.keyboard, "the editor holds the keyboard");
+        draw_editor(&ctx, &mut file, &mut wrap, true, alt_z_events());
+        assert!(wrap, "Alt+Z toggles word wrap while the editor has focus");
+        assert_eq!(
+            file.buffer.text(),
+            "let x = 1;",
+            "Alt+Z must not type z into the buffer"
+        );
+        assert!(file.view.keyboard, "the editor keeps the keyboard");
+    }
+
+    #[test]
+    fn alt_z_text_would_leak_without_consuming() {
+        let ctx = headless();
+        let mut file = crate::ui::editor_view::OpenFile::new(Buffer::from_text(
+            Some(PathBuf::from("raw.txt")),
+            "let x = 1;",
+        ));
+        file.view.want_focus = true;
+        let mut wrap = false;
+        draw_editor(&ctx, &mut file, &mut wrap, false, Vec::new());
+        draw_editor(&ctx, &mut file, &mut wrap, false, alt_z_events());
+        assert_eq!(
+            file.buffer.text(),
+            "zlet x = 1;",
+            "the raw Alt+Z event pair inserts z unless the shortcut consumes it"
+        );
     }
 }
