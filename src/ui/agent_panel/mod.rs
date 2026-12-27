@@ -110,6 +110,9 @@ pub struct AgentData {
     pub permissions: Vec<PendingPermission>,
     pub logs: Vec<String>,
     pub error: Option<String>,
+    /// The last run finished empty even after an automatic retry; shown as a
+    /// card in the transcript until the user retries or dismisses it.
+    pub run_error: Option<String>,
     pub signin: SignInState,
     pub installing: bool,
     /// Signed-in Kilo account, when there is one.
@@ -136,6 +139,7 @@ impl Default for AgentData {
             permissions: Vec::new(),
             logs: Vec::new(),
             error: None,
+            run_error: None,
             signin: SignInState::default(),
             installing: false,
             profile: None,

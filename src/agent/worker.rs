@@ -77,6 +77,12 @@ pub enum Ev {
         session: String,
         status: RunStatus,
     },
+    /// The run ended without producing any output, even after the automatic
+    /// retry. `message` is ready to show in the transcript.
+    RunFailed {
+        session: String,
+        message: String,
+    },
     Log(String),
     Error(String),
     Notice(String),
@@ -113,10 +119,240 @@ pub fn spawn(ev_tx: Sender<Ev>, notices: Sender<crate::notify::Notice>) -> Worke
     WorkerHandle { tx }
 }
 
+/// How long to wait before re-sending a prompt whose run finished empty.
+const AUTO_RETRY_DELAY: Duration = Duration::from_millis(1200);
+/// After seeing the kernel idle, let the final parts land before judging.
+const IDLE_SETTLE: Duration = Duration::from_millis(250);
+/// A status poll reporting idle this soon after a send is usually the kernel
+/// not having picked the prompt up yet; wait longer for a sign the run started.
+const IDLE_PICKUP_GRACE: Duration = Duration::from_secs(8);
+
+const EMPTY_RUN_MESSAGE: &str = "The agent finished without producing any output after a retry. Check the selected model and provider sign-in in Settings, then use Retry.";
+
+/// The exact prompt a send used, kept so an automatic retry can re-send it as
+/// it was: same text, model, agent, variant and images.
+#[derive(Clone, Debug)]
+struct SendRequest {
+    text: String,
+    model: Option<ModelChoice>,
+    agent: Option<String>,
+    variant: Option<String>,
+    images: Vec<(String, Vec<u8>)>,
+}
+
+/// Message ids that existed before a prompt was sent.
+#[derive(Clone, Debug, Default)]
+struct Baseline {
+    ids: std::collections::HashSet<String>,
+    len: usize,
+}
+
+impl Baseline {
+    fn from_messages(messages: &[Message]) -> Self {
+        Self {
+            ids: messages
+                .iter()
+                .map(|m| m.info.id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect(),
+            len: messages.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunPhase {
+    Running,
+    RetryScheduled,
+    RetryRunning,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RunVerdict {
+    /// The attempt produced output, so the run succeeded.
+    Succeeded,
+    /// The attempt finished empty; the stored prompt should be sent again.
+    Retry,
+    /// The retry finished empty too; carry the user-facing error.
+    Failed(String),
+    /// Nothing to decide.
+    Pending,
+}
+
+/// What a session's new messages say about one prompt attempt.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RunOutcome {
+    has_output: bool,
+    errors: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct TrackedRun {
+    session: String,
+    request: SendRequest,
+    baseline: Baseline,
+    /// 0 for the prompt as sent, 1 for the automatic retry.
+    attempt: u32,
+    phase: RunPhase,
+    sent_at: Instant,
+    saw_busy: bool,
+    idle_since: Option<Instant>,
+    retry_due: Option<Instant>,
+}
+
+impl TrackedRun {
+    fn new(session: String, request: SendRequest, messages: &[Message], now: Instant) -> Self {
+        Self {
+            session,
+            request,
+            baseline: Baseline::from_messages(messages),
+            attempt: 0,
+            phase: RunPhase::Running,
+            sent_at: now,
+            saw_busy: false,
+            idle_since: None,
+            retry_due: None,
+        }
+    }
+
+    fn observe_status(&mut self, status: RunStatus, now: Instant) {
+        if status != RunStatus::Idle {
+            self.saw_busy = true;
+            self.idle_since = None;
+        } else if self.idle_since.is_none() {
+            self.idle_since = Some(now);
+        }
+    }
+
+    fn has_output(&self, messages: &[Message]) -> bool {
+        assess_run(&self.baseline, messages).has_output
+    }
+
+    /// Mark the scheduled automatic retry as sent.
+    fn begin_retry(&mut self, now: Instant) {
+        self.phase = RunPhase::RetryRunning;
+        self.attempt = 1;
+        self.sent_at = now;
+        self.saw_busy = false;
+        self.idle_since = None;
+        self.retry_due = None;
+    }
+
+    fn idle_settled(&self, now: Instant) -> bool {
+        let Some(since) = self.idle_since else {
+            return false;
+        };
+        if now.duration_since(since) < IDLE_SETTLE {
+            return false;
+        }
+        self.saw_busy || now.duration_since(self.sent_at) >= IDLE_PICKUP_GRACE
+    }
+
+    fn decide(&mut self, messages: &[Message], now: Instant) -> RunVerdict {
+        if !matches!(self.phase, RunPhase::Running | RunPhase::RetryRunning) {
+            return RunVerdict::Pending;
+        }
+        let outcome = assess_run(&self.baseline, messages);
+        if outcome.has_output {
+            self.phase = RunPhase::Done;
+            self.idle_since = None;
+            return RunVerdict::Succeeded;
+        }
+        self.idle_since = None;
+        if self.attempt == 0 {
+            self.phase = RunPhase::RetryScheduled;
+            self.retry_due = Some(now + AUTO_RETRY_DELAY);
+            RunVerdict::Retry
+        } else {
+            self.phase = RunPhase::Done;
+            RunVerdict::Failed(empty_run_message(&outcome.errors))
+        }
+    }
+}
+
+fn new_messages<'a>(baseline: &Baseline, messages: &'a [Message]) -> Vec<&'a Message> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(idx, m)| {
+            let id = m.info.id.trim();
+            if id.is_empty() {
+                *idx >= baseline.len
+            } else {
+                !baseline.ids.contains(id)
+            }
+        })
+        .map(|(_, m)| m)
+        .collect()
+}
+
+/// Whether a part carries visible work: prose, a tool/step call, a file
+/// change, a media item, or a surfaced error.
+fn part_is_output(part: &Part) -> bool {
+    if !part.text().trim().is_empty() {
+        return true;
+    }
+    if part.kind.eq_ignore_ascii_case("file") || part.kind.eq_ignore_ascii_case("error") {
+        return true;
+    }
+    if part
+        .tool
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty())
+    {
+        return true;
+    }
+    if part.state.is_some() {
+        return true;
+    }
+    part.files.as_ref().is_some_and(|files| !files.is_empty())
+}
+
+fn push_unique(list: &mut Vec<String>, value: String) {
+    if !list.contains(&value) {
+        list.push(value);
+    }
+}
+
+/// Inspect the assistant messages added since the prompt for output and for
+/// any error Kilo reported in a message or part.
+fn assess_run(baseline: &Baseline, messages: &[Message]) -> RunOutcome {
+    let mut outcome = RunOutcome::default();
+    for msg in new_messages(baseline, messages) {
+        if !msg.is_assistant() {
+            continue;
+        }
+        if let Some(err) = msg.error_text() {
+            push_unique(&mut outcome.errors, err);
+        }
+        for part in &msg.parts {
+            if let Some(err) = part.error_text() {
+                push_unique(&mut outcome.errors, err);
+            }
+            if part_is_output(part) {
+                outcome.has_output = true;
+            }
+        }
+    }
+    outcome
+}
+
+fn empty_run_message(errors: &[String]) -> String {
+    let mut message = EMPTY_RUN_MESSAGE.to_string();
+    if !errors.is_empty() {
+        message.push_str("\n\nKilo reported: ");
+        message.push_str(&errors.join("; "));
+    }
+    message
+}
+
 struct Worker {
     ev: Sender<Ev>,
     notices: Sender<crate::notify::Notice>,
     run_busy: std::cell::Cell<bool>,
+    track: Option<TrackedRun>,
     was_ready: std::cell::Cell<bool>,
     raw_tx: Sender<String>,
     raw_rx: Receiver<String>,
@@ -154,6 +390,7 @@ impl Worker {
             ev,
             notices,
             run_busy: std::cell::Cell::new(false),
+            track: None,
             was_ready: std::cell::Cell::new(false),
             raw_tx,
             raw_rx,
@@ -206,6 +443,11 @@ impl Worker {
                 let _ = self
                     .notices
                     .send(crate::notify::Notice::Failure(text.clone()));
+            }
+            Ev::RunFailed { message, .. } => {
+                let _ = self
+                    .notices
+                    .send(crate::notify::Notice::Failure(message.clone()));
             }
             Ev::Status(status) => {
                 let ready = matches!(status, AgentStatus::Ready { .. });
@@ -283,6 +525,9 @@ impl Worker {
             Cmd::SelectSession(id) => {
                 // Only the transcript changes; re-listing sessions here would
                 // loop with the UI that selects them.
+                if self.track.as_ref().is_some_and(|track| track.session != id) {
+                    self.track = None;
+                }
                 self.active = Some(id);
                 self.dirty = true;
             }
@@ -439,6 +684,7 @@ impl Worker {
     }
 
     fn boot(&mut self) {
+        self.track = None;
         self.project_fresh = true;
         self.emit(Ev::Status(AgentStatus::Starting));
         let Some(root) = self.root.clone() else {
@@ -513,6 +759,7 @@ impl Worker {
     /// serves every project, so a folder switch costs a session fetch, not a
     /// process restart.
     fn switch_project(&mut self) {
+        self.track = None;
         self.pump_stop.store(true, Ordering::Relaxed);
         let Some(client) = self.client.clone() else {
             return;
@@ -554,6 +801,7 @@ impl Worker {
     }
 
     fn after_connect(&mut self) {
+        self.track = None;
         self.pump_stop = Arc::new(AtomicBool::new(false));
         self.active = self.pending_session.take();
         if let Some(client) = self.client.clone() {
@@ -619,6 +867,7 @@ impl Worker {
                     {
                         // The session is gone, or it belongs to another folder.
                         self.active = None;
+                        self.track = None;
                     }
                 }
                 self.project_fresh = false;
@@ -643,7 +892,25 @@ impl Worker {
             return;
         };
         let statuses = client.statuses().unwrap_or_default();
-        let status = statuses.get(&sid).copied().unwrap_or(RunStatus::Idle);
+        let raw_status = statuses.get(&sid).copied().unwrap_or(RunStatus::Idle);
+        let status = if let Some(track) = self.track.as_mut() {
+            if track.session == sid {
+                track.observe_status(raw_status, Instant::now());
+                match track.phase {
+                    RunPhase::RetryScheduled => RunStatus::Retry,
+                    // An idle poll while the run is still being judged must
+                    // not read as "finished" in the UI.
+                    RunPhase::Running | RunPhase::RetryRunning if raw_status == RunStatus::Idle => {
+                        RunStatus::Busy
+                    }
+                    _ => raw_status,
+                }
+            } else {
+                raw_status
+            }
+        } else {
+            raw_status
+        };
         match client.messages(&sid) {
             Ok(messages) => {
                 let todos = client.todos(&sid).unwrap_or_default();
@@ -659,6 +926,7 @@ impl Worker {
                 if e.contains("404") {
                     self.emit(Ev::SessionGone(sid));
                     self.active = None;
+                    self.track = None;
                 } else {
                     self.log(format!("message refresh failed: {e}"));
                 }
@@ -673,6 +941,7 @@ impl Worker {
         };
         match client.create_session(None) {
             Ok(session) => {
+                self.track = None;
                 self.active = Some(session.id.clone());
                 self.emit(Ev::SessionCreated(session.id));
                 self.refresh_sessions_soon();
@@ -723,6 +992,65 @@ impl Worker {
         let Some(sid) = self.ensure_session(&title) else {
             return;
         };
+        let request = SendRequest {
+            text,
+            model,
+            agent,
+            variant,
+            images,
+        };
+        let baseline = self
+            .client
+            .as_ref()
+            .and_then(|client| client.messages(&sid).ok())
+            .unwrap_or_default();
+        self.track = None;
+        self.busy = RunStatus::Busy;
+        self.emit(Ev::Busy {
+            session: sid.clone(),
+            status: RunStatus::Busy,
+        });
+        let client = self.client.clone().unwrap();
+        match self.post_prompt(&client, &sid, &request) {
+            Ok(()) => {
+                self.track = Some(TrackedRun::new(sid, request, &baseline, Instant::now()));
+                self.dirty = true;
+                self.last_refresh = Instant::now() - Duration::from_secs(5);
+                self.refresh_sessions_soon();
+            }
+            Err(last_err) => {
+                self.busy = RunStatus::Idle;
+                self.emit(Ev::Busy {
+                    session: sid,
+                    status: RunStatus::Idle,
+                });
+                self.emit(Ev::Error(format!("Sending the prompt failed: {last_err}")));
+            }
+        }
+    }
+
+    /// POST the prompt, with the short retry cadence used for a flaky kernel.
+    fn post_prompt(
+        &mut self,
+        client: &KiloClient,
+        sid: &str,
+        request: &SendRequest,
+    ) -> Result<(), String> {
+        let payload = self.prompt_payload(request);
+        let mut last_err = String::new();
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(800));
+            }
+            match client.prompt_async(sid, &payload) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn prompt_payload(&mut self, request: &SendRequest) -> Value {
         self.msg_id += 1;
         let message_id = format!(
             "msg_{}_{}",
@@ -732,8 +1060,8 @@ impl Worker {
                 .unwrap_or(0),
             self.msg_id
         );
-        let mut parts = vec![json!({ "type": "text", "text": text })];
-        for (name, png) in &images {
+        let mut parts = vec![json!({ "type": "text", "text": request.text })];
+        for (name, png) in &request.images {
             parts.push(json!({
                 "type": "file",
                 "mime": "image/png",
@@ -745,7 +1073,7 @@ impl Worker {
             "messageID": message_id,
             "parts": parts
         });
-        if let Some(model) = model {
+        if let Some(model) = &request.model {
             if !model.provider_id.is_empty() && !model.model_id.is_empty() {
                 payload["model"] = json!({
                     "providerID": model.provider_id,
@@ -753,49 +1081,24 @@ impl Worker {
                 });
             }
         }
-        if let Some(agent) = agent {
+        if let Some(agent) = &request.agent {
             if !agent.is_empty() {
-                payload["agent"] = Value::String(agent);
+                payload["agent"] = Value::String(agent.clone());
             }
         }
-        if let Some(variant) = variant {
+        if let Some(variant) = &request.variant {
             if !variant.is_empty() {
-                payload["variant"] = Value::String(variant);
+                payload["variant"] = Value::String(variant.clone());
             }
         }
-        self.busy = RunStatus::Busy;
-        self.emit(Ev::Busy {
-            session: sid.clone(),
-            status: RunStatus::Busy,
-        });
-        let client = self.client.clone().unwrap();
-        let mut last_err = String::new();
-        for attempt in 0..3 {
-            if attempt > 0 {
-                std::thread::sleep(Duration::from_millis(800));
-            }
-            match client.prompt_async(&sid, &payload) {
-                Ok(()) => {
-                    self.dirty = true;
-                    self.last_refresh = Instant::now() - Duration::from_secs(5);
-                    self.refresh_sessions_soon();
-                    return;
-                }
-                Err(e) => last_err = e,
-            }
-        }
-        self.busy = RunStatus::Idle;
-        self.emit(Ev::Busy {
-            session: sid,
-            status: RunStatus::Idle,
-        });
-        self.emit(Ev::Error(format!("Sending the prompt failed: {last_err}")));
+        payload
     }
 
     fn abort(&mut self) {
         let (Some(client), Some(sid)) = (self.client.clone(), self.active.clone()) else {
             return;
         };
+        self.track = None;
         if let Err(e) = client.abort(&sid) {
             self.emit(Ev::Error(format!("Stop failed: {e}")));
         }
@@ -817,6 +1120,7 @@ impl Worker {
         }
         if self.active.as_deref() == Some(id.as_str()) {
             self.active = None;
+            self.track = None;
             self.emit(Ev::SessionGone(id));
         }
         self.refresh_sessions_soon();
@@ -872,11 +1176,24 @@ impl Worker {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     if self.active.as_deref() == Some(sid) || sid.is_empty() {
-                        self.busy = RunStatus::Idle;
-                        self.emit(Ev::Busy {
-                            session: sid.to_string(),
-                            status: RunStatus::Idle,
-                        });
+                        let tracked = self
+                            .track
+                            .as_ref()
+                            .is_some_and(|track| sid.is_empty() || track.session == sid);
+                        if tracked {
+                            // The tracker decides whether an empty finish is
+                            // a success, needs a retry, or is a failure.
+                            if let Some(track) = self.track.as_mut() {
+                                track.saw_busy = true;
+                                track.observe_status(RunStatus::Idle, Instant::now());
+                            }
+                        } else {
+                            self.busy = RunStatus::Idle;
+                            self.emit(Ev::Busy {
+                                session: sid.to_string(),
+                                status: RunStatus::Idle,
+                            });
+                        }
                     }
                     self.dirty = true;
                     self.refresh_sessions_soon();
@@ -946,11 +1263,20 @@ impl Worker {
         if self.client.is_none() {
             return;
         }
+        if self
+            .track
+            .as_ref()
+            .is_some_and(|track| self.active.as_deref() != Some(track.session.as_str()))
+        {
+            self.track = None;
+        }
         if self.dirty && now.duration_since(self.last_refresh) > Duration::from_millis(120) {
             self.refresh_active();
             self.dirty = false;
             self.last_refresh = now;
         }
+        self.tick_tracked_completion(now);
+        self.poll_retry(now);
         if self.busy == RunStatus::Busy
             && now.duration_since(self.last_status) > Duration::from_millis(1400)
         {
@@ -958,7 +1284,22 @@ impl Worker {
             if let Some(client) = self.client.clone() {
                 if let (Some(sid), Ok(map)) = (self.active.clone(), client.statuses()) {
                     let status = map.get(&sid).copied().unwrap_or(RunStatus::Idle);
-                    if status != self.busy {
+                    let tracked = self
+                        .track
+                        .as_ref()
+                        .is_some_and(|track| track.session == sid);
+                    if tracked {
+                        if let Some(track) = self.track.as_mut() {
+                            track.observe_status(status, now);
+                        }
+                        if status != RunStatus::Idle && status != self.busy {
+                            self.busy = status;
+                            self.emit(Ev::Busy {
+                                session: sid.clone(),
+                                status,
+                            });
+                        }
+                    } else if status != self.busy {
                         self.busy = status;
                         self.emit(Ev::Busy {
                             session: sid.clone(),
@@ -1001,6 +1342,147 @@ impl Worker {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Once the kernel has been idle long enough to trust it, judge the
+    /// tracked run: output means success, an empty finish means retry or fail.
+    fn tick_tracked_completion(&mut self, now: Instant) {
+        let Some(track) = self.track.as_ref() else {
+            return;
+        };
+        if !track.idle_settled(now) {
+            return;
+        }
+        let sid = track.session.clone();
+        self.evaluate_tracked(&sid, now);
+    }
+
+    fn evaluate_tracked(&mut self, sid: &str, now: Instant) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(track) = self.track.as_ref() else {
+            return;
+        };
+        if track.session != sid
+            || !matches!(track.phase, RunPhase::Running | RunPhase::RetryRunning)
+        {
+            return;
+        }
+        let Ok(messages) = client.messages(sid) else {
+            return;
+        };
+        let Some(track) = self.track.as_mut() else {
+            return;
+        };
+        let verdict = track.decide(&messages, now);
+        match verdict {
+            RunVerdict::Succeeded => {
+                self.track = None;
+                self.busy = RunStatus::Idle;
+                self.emit(Ev::Busy {
+                    session: sid.to_string(),
+                    status: RunStatus::Idle,
+                });
+            }
+            RunVerdict::Retry => {
+                self.busy = RunStatus::Retry;
+                self.emit(Ev::Busy {
+                    session: sid.to_string(),
+                    status: RunStatus::Retry,
+                });
+            }
+            RunVerdict::Failed(message) => {
+                self.track = None;
+                self.busy = RunStatus::Idle;
+                // The run failed; do not let the finishing notice fire.
+                self.run_busy.set(false);
+                self.emit(Ev::RunFailed {
+                    session: sid.to_string(),
+                    message,
+                });
+                self.emit(Ev::Busy {
+                    session: sid.to_string(),
+                    status: RunStatus::Idle,
+                });
+            }
+            RunVerdict::Pending => {}
+        }
+    }
+
+    /// Re-send the stored prompt once its retry delay has passed, unless the
+    /// user left the session, the retry was cancelled, or output landed late.
+    fn poll_retry(&mut self, now: Instant) {
+        let Some(track) = self.track.as_ref() else {
+            return;
+        };
+        if track.phase != RunPhase::RetryScheduled {
+            return;
+        }
+        if !track.retry_due.is_some_and(|due| now >= due) {
+            return;
+        }
+        let sid = track.session.clone();
+        let request = track.request.clone();
+        let Some(client) = self.client.clone() else {
+            self.track = None;
+            self.busy = RunStatus::Idle;
+            self.emit(Ev::Busy {
+                session: sid,
+                status: RunStatus::Idle,
+            });
+            return;
+        };
+        if self.active.as_deref() != Some(sid.as_str()) {
+            self.track = None;
+            self.busy = RunStatus::Idle;
+            self.emit(Ev::Busy {
+                session: sid,
+                status: RunStatus::Idle,
+            });
+            return;
+        }
+        if let Ok(messages) = client.messages(&sid) {
+            if let Some(track) = self.track.as_ref() {
+                if track.has_output(&messages) {
+                    self.track = None;
+                    self.busy = RunStatus::Idle;
+                    self.emit(Ev::Busy {
+                        session: sid,
+                        status: RunStatus::Idle,
+                    });
+                    return;
+                }
+            }
+        }
+        if let Some(track) = self.track.as_mut() {
+            track.begin_retry(now);
+        }
+        self.busy = RunStatus::Busy;
+        self.emit(Ev::Busy {
+            session: sid.clone(),
+            status: RunStatus::Busy,
+        });
+        match self.post_prompt(&client, &sid, &request) {
+            Ok(()) => {
+                self.dirty = true;
+                self.last_refresh = Instant::now() - Duration::from_secs(5);
+                self.refresh_sessions_soon();
+            }
+            Err(e) => {
+                self.track = None;
+                self.busy = RunStatus::Idle;
+                self.run_busy.set(false);
+                self.emit(Ev::RunFailed {
+                    session: sid.clone(),
+                    message: format!("Sending the prompt failed: {e}"),
+                });
+                self.emit(Ev::Busy {
+                    session: sid,
+                    status: RunStatus::Idle,
+                });
             }
         }
     }
@@ -1120,8 +1602,250 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_path, read_signin, Ev};
+    use super::{
+        normalize_path, read_signin, Ev, RunPhase, RunVerdict, SendRequest, TrackedRun, Worker,
+        AUTO_RETRY_DELAY,
+    };
+    use crate::agent::types::{Message, MessageInfo, Part, ToolState};
+    use crate::config::ModelChoice;
     use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    fn text_part(text: &str) -> Part {
+        Part {
+            kind: "text".into(),
+            text: Some(text.into()),
+            ..Default::default()
+        }
+    }
+
+    fn tool_part(tool: &str) -> Part {
+        Part {
+            kind: "tool".into(),
+            tool: Some(tool.into()),
+            state: Some(ToolState {
+                status: "completed".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn msg(id: &str, role: &str, parts: Vec<Part>, error: Option<serde_json::Value>) -> Message {
+        Message {
+            info: MessageInfo {
+                id: id.into(),
+                role: role.into(),
+                error,
+                ..Default::default()
+            },
+            parts,
+        }
+    }
+
+    fn request() -> SendRequest {
+        SendRequest {
+            text: "fix it".into(),
+            model: Some(ModelChoice {
+                provider_id: "kilo".into(),
+                model_id: "kilo-auto/free".into(),
+            }),
+            agent: Some("build".into()),
+            variant: Some("high".into()),
+            images: vec![("shot.png".into(), vec![1, 2, 3])],
+        }
+    }
+
+    fn prior_turn() -> Message {
+        msg("m1", "user", vec![text_part("earlier")], None)
+    }
+
+    #[test]
+    fn normal_output_never_triggers_a_retry() {
+        let now = Instant::now();
+        let baseline = vec![prior_turn()];
+        let mut track = TrackedRun::new("ses_1".into(), request(), &baseline, now);
+        let messages = vec![
+            prior_turn(),
+            msg("m2", "user", vec![text_part("fix it")], None),
+            msg("m3", "assistant", vec![text_part("Done.")], None),
+        ];
+        assert_eq!(
+            track.decide(&messages, now + Duration::from_secs(1)),
+            RunVerdict::Succeeded
+        );
+        assert_eq!(track.phase, RunPhase::Done);
+        assert!(track.retry_due.is_none());
+        assert_eq!(
+            track.decide(&messages, now + Duration::from_secs(2)),
+            RunVerdict::Pending
+        );
+    }
+
+    #[test]
+    fn tool_work_counts_as_output() {
+        let now = Instant::now();
+        let baseline = vec![prior_turn()];
+        let mut track = TrackedRun::new("ses_1".into(), request(), &baseline, now);
+        let messages = vec![
+            prior_turn(),
+            msg("m2", "user", vec![text_part("fix it")], None),
+            msg("m3", "assistant", vec![tool_part("bash")], None),
+        ];
+        assert_eq!(
+            track.decide(&messages, now + Duration::from_secs(1)),
+            RunVerdict::Succeeded
+        );
+    }
+
+    #[test]
+    fn empty_completion_retries_once_then_fails_with_actionable_message() {
+        let now = Instant::now();
+        let baseline = vec![prior_turn()];
+        let mut track = TrackedRun::new("ses_1".into(), request(), &baseline, now);
+        let marker_only = vec![
+            prior_turn(),
+            msg("m2", "user", vec![text_part("fix it")], None),
+            msg(
+                "m3",
+                "assistant",
+                vec![
+                    Part {
+                        kind: "step-start".into(),
+                        ..Default::default()
+                    },
+                    Part {
+                        kind: "step-finish".into(),
+                        ..Default::default()
+                    },
+                ],
+                None,
+            ),
+        ];
+        assert_eq!(
+            track.decide(&marker_only, now + Duration::from_secs(1)),
+            RunVerdict::Retry
+        );
+        assert_eq!(track.phase, RunPhase::RetryScheduled);
+        assert_eq!(
+            track.retry_due,
+            Some(now + Duration::from_secs(1) + AUTO_RETRY_DELAY)
+        );
+        // Only one automatic retry is ever scheduled.
+        assert_eq!(track.decide(&marker_only, now), RunVerdict::Pending);
+
+        track.begin_retry(now + Duration::from_secs(2));
+        assert_eq!(track.attempt, 1);
+        assert_eq!(track.phase, RunPhase::RetryRunning);
+        let retry_finished = vec![
+            prior_turn(),
+            msg("m2", "user", vec![text_part("fix it")], None),
+            msg("m3", "assistant", vec![], None),
+            msg("m4", "user", vec![text_part("fix it")], None),
+            msg("m5", "assistant", vec![], None),
+        ];
+        let verdict = track.decide(&retry_finished, now + Duration::from_secs(3));
+        match verdict {
+            RunVerdict::Failed(message) => {
+                assert!(message.starts_with(super::EMPTY_RUN_MESSAGE));
+                assert!(message.contains("Settings"));
+                assert!(message.contains("Retry"));
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+        assert_eq!(track.phase, RunPhase::Done);
+        assert!(track.retry_due.is_none());
+        // No loop: a finished tracker never schedules another attempt.
+        assert_eq!(
+            track.decide(&retry_finished, now + Duration::from_secs(4)),
+            RunVerdict::Pending
+        );
+    }
+
+    #[test]
+    fn successful_retry_clears_the_empty_run() {
+        let now = Instant::now();
+        let baseline = vec![prior_turn()];
+        let mut track = TrackedRun::new("ses_1".into(), request(), &baseline, now);
+        let empty = vec![
+            prior_turn(),
+            msg("m2", "user", vec![text_part("fix it")], None),
+            msg("m3", "assistant", vec![], None),
+        ];
+        assert_eq!(
+            track.decide(&empty, now + Duration::from_secs(1)),
+            RunVerdict::Retry
+        );
+        track.begin_retry(now + Duration::from_secs(2));
+        let mut answered = empty.clone();
+        answered.push(msg("m4", "user", vec![text_part("fix it")], None));
+        answered.push(msg(
+            "m5",
+            "assistant",
+            vec![text_part("Here is the fix.")],
+            None,
+        ));
+        assert_eq!(
+            track.decide(&answered, now + Duration::from_secs(3)),
+            RunVerdict::Succeeded
+        );
+        assert_eq!(track.phase, RunPhase::Done);
+        assert!(track.has_output(&answered));
+    }
+
+    #[test]
+    fn provider_error_from_message_is_reported_on_final_failure() {
+        let now = Instant::now();
+        let baseline = vec![prior_turn()];
+        let mut track = TrackedRun::new("ses_1".into(), request(), &baseline, now);
+        let errored = vec![
+            prior_turn(),
+            msg("m2", "user", vec![text_part("fix it")], None),
+            msg(
+                "m3",
+                "assistant",
+                vec![],
+                Some(serde_json::json!({
+                    "name": "APIError",
+                    "data": { "message": "Invalid API key" }
+                })),
+            ),
+        ];
+        assert_eq!(
+            track.decide(&errored, now + Duration::from_secs(1)),
+            RunVerdict::Retry
+        );
+        track.begin_retry(now + Duration::from_secs(2));
+        let verdict = track.decide(&errored, now + Duration::from_secs(3));
+        match verdict {
+            RunVerdict::Failed(message) => {
+                assert!(message.contains("APIError: Invalid API key"));
+                assert!(message.starts_with(super::EMPTY_RUN_MESSAGE));
+            }
+            other => panic!("expected failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn retry_payload_matches_the_prompt_as_sent() {
+        let (tx, _rx) = channel();
+        let (ntx, _nrx) = channel();
+        let mut worker = Worker::new(tx, ntx);
+        let req = request();
+        let first = worker.prompt_payload(&req);
+        assert_eq!(first["parts"][0]["text"], "fix it");
+        assert_eq!(first["parts"][1]["filename"], "shot.png");
+        assert_eq!(first["model"]["providerID"], "kilo");
+        assert_eq!(first["model"]["modelID"], "kilo-auto/free");
+        assert_eq!(first["agent"], "build");
+        assert_eq!(first["variant"], "high");
+        let retry = worker.prompt_payload(&req);
+        assert_eq!(retry["parts"], first["parts"]);
+        assert_eq!(retry["model"], first["model"]);
+        assert_eq!(retry["agent"], first["agent"]);
+        assert_eq!(retry["variant"], first["variant"]);
+        assert_ne!(retry["messageID"], first["messageID"]);
+    }
 
     #[test]
     fn signin_output_is_parsed() {

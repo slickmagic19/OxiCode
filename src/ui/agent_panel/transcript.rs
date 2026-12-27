@@ -258,6 +258,9 @@ pub fn body(
     }
     if data.messages.is_empty() && data.ready() {
         empty_state(ui, state, theme, width, actions);
+        if let Some(message) = &data.run_error {
+            run_error_card(ui, message, theme, width, actions);
+        }
         return;
     }
     let plans = plan_runs(&data.messages);
@@ -308,6 +311,63 @@ pub fn body(
     if data.run != RunStatus::Idle {
         working_row(ui, data, theme, width);
     }
+    if let Some(message) = &data.run_error {
+        run_error_card(ui, message, theme, width, actions);
+    }
+}
+
+/// A run that finished without output, even after its automatic retry: a
+/// persistent card in the transcript with the reason and a working Retry.
+fn run_error_card(
+    ui: &mut Ui,
+    message: &str,
+    theme: &Theme,
+    width: f32,
+    actions: &mut Vec<AgentAction>,
+) {
+    ui.add_space(12.0);
+    let inner = (width - 24.0).max(60.0);
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(0xf7, 0x76, 0x8e, 16))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(0xf7, 0x76, 0x8e, 90),
+        ))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(inner);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                icons::show(ui, Icon::Warning, 14.0, theme.red);
+                ui.label(
+                    egui::RichText::new("The agent finished without producing any output")
+                        .font(crate::theme::ui_medium(12.5))
+                        .color(theme.red),
+                );
+            });
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(message)
+                        .size(12.0)
+                        .color(theme.text_dim),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if super::style::small_button(ui, "Retry", theme, true).clicked() {
+                    actions.push(AgentAction::RetryLast);
+                }
+                if super::style::small_button(ui, "Settings", theme, true).clicked() {
+                    actions.push(AgentAction::OpenSettings);
+                }
+                if super::style::small_button(ui, "Dismiss", theme, true).clicked() {
+                    actions.push(AgentAction::ClearError);
+                }
+            });
+        });
 }
 
 /// The transcript before a folder's conversation arrives: the shape of a turn
@@ -1872,5 +1932,88 @@ mod tests {
             shapes.iter().any(|s| paints_mark(&s.shape)),
             "the OxiCode brand mark must be painted in the empty state"
         );
+    }
+
+    #[test]
+    fn run_error_card_is_visible_and_its_retry_button_resends() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        let message = "The agent finished without producing any output after a retry. \
+Check the selected model and provider sign-in in Settings, then use Retry.\n\n\
+Kilo reported: APIError: Invalid API key";
+        let mut data = data_with(vec![user("Fix the build")]);
+        data.run_error = Some(message.to_string());
+        let mut state = AgentUi::default();
+        let width = 412.0;
+        let mut actions: Vec<AgentAction> = Vec::new();
+        let shapes = run_frame(&ctx, &data, &mut state, width, Vec::new(), &mut actions);
+        let rects = text_rects(&shapes);
+        let texts: Vec<String> = rects.iter().map(|(t, _)| t.clone()).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("finished without producing any output")),
+            "error card title missing: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("Invalid API key")),
+            "Kilo's error detail missing: {texts:?}"
+        );
+        let retry_btn = rects
+            .iter()
+            .find(|(t, _)| t.trim() == "Retry")
+            .map(|(_, r)| r.center())
+            .expect("Retry button");
+        actions.clear();
+        let pos = retry_btn;
+        run_frame(
+            &ctx,
+            &data,
+            &mut state,
+            width,
+            vec![egui::Event::PointerMoved(pos)],
+            &mut actions,
+        );
+        run_frame(
+            &ctx,
+            &data,
+            &mut state,
+            width,
+            vec![
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut actions,
+        );
+        assert!(
+            actions.iter().any(|a| matches!(a, AgentAction::RetryLast)),
+            "Retry must resend the prompt"
+        );
+
+        // A normal transcript carries no error card.
+        let clean = data_with(vec![user("Fix the build")]);
+        let mut clean_state = AgentUi::default();
+        let shapes = run_frame(
+            &ctx,
+            &clean,
+            &mut clean_state,
+            width,
+            Vec::new(),
+            &mut actions,
+        );
+        assert!(!text_rects(&shapes)
+            .iter()
+            .any(|(t, _)| t.contains("finished without producing any output")));
     }
 }

@@ -220,11 +220,56 @@ pub struct Part {
     pub files: Option<Vec<String>>,
     #[serde(default)]
     pub hash: Option<String>,
+    #[serde(default)]
+    pub error: Option<Value>,
 }
 
 impl Part {
     pub fn text(&self) -> &str {
         self.text.as_deref().unwrap_or("")
+    }
+
+    /// A readable error carried by this part, from its own `error` field or
+    /// the failed tool state's.
+    pub fn error_text(&self) -> Option<String> {
+        self.error.as_ref().and_then(error_value_text).or_else(|| {
+            self.state
+                .as_ref()
+                .and_then(|s| s.error.as_deref())
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(str::to_string)
+        })
+    }
+}
+
+/// Pull a readable message out of Kilo's `error` payloads, which are either a
+/// plain string or `{ name, data: { message, … } }`.
+pub fn error_value_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Object(map) => {
+            let data = map.get("data");
+            let msg = data
+                .and_then(|d| d.get("message").or_else(|| d.get("error")))
+                .and_then(Value::as_str)
+                .or_else(|| map.get("message").and_then(Value::as_str))
+                .or_else(|| map.get("error").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|m| !m.is_empty());
+            let name = map
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|n| !n.is_empty());
+            match (name, msg) {
+                (Some(n), Some(m)) => Some(format!("{n}: {m}")),
+                (None, Some(m)) => Some(m.to_string()),
+                (Some(n), None) => Some(n.to_string()),
+                (None, None) => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -321,6 +366,11 @@ impl Message {
             .map(|p| p.text().to_string())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// A readable error carried by the message itself, if Kilo reported one.
+    pub fn error_text(&self) -> Option<String> {
+        self.info.error.as_ref().and_then(error_value_text)
     }
 }
 
