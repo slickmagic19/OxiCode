@@ -257,7 +257,7 @@ pub fn body(
         return;
     }
     if data.messages.is_empty() && data.ready() {
-        empty_state(ui, state, theme, width);
+        empty_state(ui, state, theme, width, actions);
         return;
     }
     let plans = plan_runs(&data.messages);
@@ -410,46 +410,36 @@ fn working_row(ui: &mut Ui, data: &AgentData, theme: &Theme, width: f32) {
     ui.ctx().request_repaint();
 }
 
-/// A new conversation: the mark, one line of orientation, and a few things to
-/// ask, each of which fills the composer rather than sending blind.
-fn empty_state(ui: &mut Ui, state: &mut AgentUi, theme: &Theme, width: f32) {
+/// A new conversation: the OxiCode mark, one line of orientation, and a few
+/// things to ask. Each suggestion sends straight away so the first turn starts
+/// on one click.
+fn empty_state(
+    ui: &mut Ui,
+    state: &mut AgentUi,
+    theme: &Theme,
+    width: f32,
+    actions: &mut Vec<AgentAction>,
+) {
     let top = 28.0;
     ui.add_space(top);
     ui.vertical_centered(|ui| {
         let (mark, _) = ui.allocate_exact_size(egui::Vec2::splat(46.0), Sense::hover());
-        let tile = egui::Rect::from_center_size(mark.center(), egui::Vec2::splat(38.0));
-        ui.painter()
-            .rect_filled(tile, CornerRadius::same(11), theme.surface_hi);
-        ui.painter().rect_stroke(
-            tile,
-            CornerRadius::same(11),
-            Stroke::new(1.0, theme.border_strong),
-            egui::StrokeKind::Inside,
+        crate::brand::draw(
+            ui.painter(),
+            egui::Rect::from_center_size(mark.center(), egui::Vec2::splat(44.0)),
+            theme.text,
         );
-        let ring = egui::Rect::from_center_size(mark.center(), egui::Vec2::splat(20.0));
-        ui.painter().circle_stroke(
-            ring.center(),
-            ring.width() * 0.5,
-            Stroke::new(1.2, theme.accent),
-        );
-        ui.painter().circle_filled(
-            ring.center() + egui::vec2(ring.width() * 0.5, 0.0),
-            2.6,
-            theme.accent,
-        );
-        ui.painter()
-            .circle_filled(ring.center(), 2.4, theme.accent.gamma_multiply(0.6));
 
         ui.add_space(12.0);
         ui.label(
-            egui::RichText::new("Ask Kilo about this workspace")
+            egui::RichText::new("Ask OxiCode about this workspace")
                 .font(crate::theme::ui_medium(13.0))
                 .color(theme.text),
         );
         ui.add_space(3.0);
         ui.add(
             egui::Label::new(
-                egui::RichText::new("It reads files, runs commands and edits code locally.")
+                egui::RichText::new("OxiCode reads files, runs commands and edits code locally.")
                     .size(11.0)
                     .color(theme.text_faint),
             )
@@ -506,7 +496,8 @@ fn empty_state(ui: &mut Ui, state: &mut AgentUi, theme: &Theme, width: f32) {
                 );
                 if resp.clicked() {
                     state.composer = text.to_string();
-                    state.focus_composer = true;
+                    state.focus_composer = false;
+                    actions.push(AgentAction::Send);
                 }
                 ui.add_space(6.0);
             }
@@ -1748,6 +1739,138 @@ mod tests {
         assert!(
             (4.0..=28.0).contains(&gap),
             "blank band between folded actions and answer is {gap}px"
+        );
+    }
+
+    fn ready_data() -> AgentData {
+        AgentData {
+            status: crate::agent::types::AgentStatus::Ready {
+                version: "1".into(),
+                cli: "kilo".into(),
+            },
+            ..AgentData::default()
+        }
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        data: &AgentData,
+        state: &mut AgentUi,
+        width: f32,
+        events: Vec<egui::Event>,
+        actions: &mut Vec<AgentAction>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(width + 40.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(width);
+                    body(ui, data, state, &crate::theme::DARK, width, actions);
+                },
+            );
+        });
+        out.textures_delta.clear();
+        out.shapes
+    }
+
+    #[test]
+    fn suggestion_click_sends_the_prompt_immediately() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        let data = ready_data();
+        let mut state = AgentUi::default();
+        let width = 412.0;
+        let mut actions: Vec<AgentAction> = Vec::new();
+        let shapes = run_frame(&ctx, &data, &mut state, width, Vec::new(), &mut actions);
+        let pos = text_rects(&shapes)
+            .into_iter()
+            .find(|(t, _)| t == "Explain this codebase")
+            .map(|(_, r)| r.center())
+            .expect("suggestion button text");
+        actions.clear();
+        run_frame(
+            &ctx,
+            &data,
+            &mut state,
+            width,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut actions,
+        );
+        assert!(actions.is_empty(), "a press alone must not send");
+        assert!(state.composer.is_empty());
+        run_frame(
+            &ctx,
+            &data,
+            &mut state,
+            width,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut actions,
+        );
+        assert_eq!(state.composer, "Explain this codebase");
+        assert!(
+            actions.iter().any(|a| matches!(a, AgentAction::Send)),
+            "clicking a suggestion must emit Send"
+        );
+    }
+
+    #[test]
+    fn empty_state_uses_oxicode_branding() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        let data = ready_data();
+        let mut state = AgentUi::default();
+        let mut actions: Vec<AgentAction> = Vec::new();
+        let shapes = run_frame(&ctx, &data, &mut state, 412.0, Vec::new(), &mut actions);
+        let texts: Vec<String> = text_rects(&shapes).into_iter().map(|(t, _)| t).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Ask OxiCode about this workspace"),
+            "missing OxiCode hero copy: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.to_lowercase().contains("kilo")),
+            "empty state must not mention Kilo: {texts:?}"
+        );
+        fn paints_mark(shape: &egui::epaint::Shape) -> bool {
+            match shape {
+                egui::epaint::Shape::Mesh(m) => {
+                    let b = m.calc_bounds();
+                    (b.width() - 44.0).abs() <= 1.0
+                        && (b.height() - 44.0).abs() <= 1.0
+                        && m.texture_id != egui::TextureId::default()
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().any(paints_mark),
+                _ => false,
+            }
+        }
+        assert!(
+            shapes.iter().any(|s| paints_mark(&s.shape)),
+            "the OxiCode brand mark must be painted in the empty state"
         );
     }
 }

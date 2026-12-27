@@ -291,6 +291,7 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
                     egui::Label::new(
                         RichText::new(text)
                             .font(theme::ui_medium(size))
+                            .line_height(Some(base_row_height(size)))
                             .color(theme.text),
                     )
                     .wrap_mode(egui::TextWrapMode::Wrap),
@@ -305,7 +306,12 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
             Block::Bullet { indent, text } => {
                 ui.horizontal_top(|ui| {
                     ui.add_space(*indent as f32 * 16.0 + 2.0);
-                    ui.label(RichText::new("•").size(base_size).color(theme.text_faint));
+                    ui.label(
+                        RichText::new("•")
+                            .size(base_size)
+                            .line_height(Some(base_row_height(base_size)))
+                            .color(theme.text_faint),
+                    );
                     ui.add_space(space::S);
                     let w = (wrap_w - *indent as f32 * 16.0 - 24.0).max(80.0);
                     ui.allocate_ui_with_layout(
@@ -321,6 +327,7 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
                     ui.label(
                         RichText::new(format!("{num}."))
                             .size(base_size)
+                            .line_height(Some(base_row_height(base_size)))
                             .color(theme.text_faint),
                     );
                     ui.add_space(space::S);
@@ -377,11 +384,31 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
     }
 }
 
-/// Natural row height of body prose at `size`, matching egui's font metrics.
-/// Inline code intentionally leaves `line_height` unset so every run shares
-/// the row's real baseline instead of being centred in a taller custom line.
+/// Body prose line height as a multiple of the font size: roomy enough that
+/// wrapped lines never touch, without reintroducing the bloated gaps round 2
+/// removed between blocks.
+pub const PROSE_LINE_FACTOR: f32 = 1.45;
+
+/// Inner padding of an inline-code highlight chip, balanced on all four sides
+/// around the glyph ink.
+const CODE_CHIP_PAD_X: f32 = 2.0;
+const CODE_CHIP_PAD_Y: f32 = 2.0;
+
+/// Row height of body prose at `size`.
 pub fn base_row_height(size: f32) -> f32 {
-    (size * 1.21 * 2.0).round() / 2.0
+    (size * PROSE_LINE_FACTOR).round()
+}
+
+fn font_ascent_height(ui: &Ui, font: &egui::FontId) -> (f32, f32) {
+    let probe = ui
+        .painter()
+        .layout_no_wrap("x".to_owned(), font.clone(), Color32::WHITE);
+    probe
+        .rows
+        .first()
+        .and_then(|row| row.glyphs.first())
+        .map(|g| (g.font_ascent, g.font_height))
+        .unwrap_or((font.size * 0.8, font.size * 1.2))
 }
 
 pub fn render_inline(
@@ -393,25 +420,63 @@ pub fn render_inline(
     wrap_w: f32,
 ) {
     let runs = parse_inline(text);
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = wrap_w.max(80.0);
     let font = theme::ui_font(base_size);
     let mono = theme::mono_font(base_size - 0.5);
+    let bold = theme::ui_medium(base_size + 0.3);
+
+    // Egui centres each run in its own line height, so giving every run the
+    // same value would leave the shorter monospace font (and Inter Medium) on
+    // a slightly different baseline. Measure each font's metrics and hand it
+    // the line height that lands its glyphs on the shared baseline while the
+    // row keeps the target prose height.
+    let target_lh = base_row_height(base_size);
+    let mut biases: Vec<(egui::FontId, f32)> = Vec::new();
+    for (_, style) in &runs {
+        let f = match style {
+            InlineStyle::Code => &mono,
+            InlineStyle::Bold => &bold,
+            _ => &font,
+        };
+        if biases.iter().any(|(id, _)| id == f) {
+            continue;
+        }
+        let (ascent, height) = font_ascent_height(ui, f);
+        biases.push((f.clone(), 2.0 * ascent - height));
+    }
+    let max_bias = biases
+        .iter()
+        .map(|(_, b)| *b)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let line_height_for = |f: &egui::FontId| -> f32 {
+        let bias = biases
+            .iter()
+            .find(|(id, _)| id == f)
+            .map(|(_, b)| *b)
+            .unwrap_or(max_bias);
+        target_lh + bias - max_bias
+    };
+
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_w.max(80.0);
+    let mut code_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut cursor_chars = 0usize;
     for (text, style) in runs {
         if text.is_empty() {
             continue;
         }
         let (font_id, color, bg) = match style {
             InlineStyle::Plain => (font.clone(), theme.text, background),
-            InlineStyle::Code => (mono.clone(), theme.accent_text, theme.accent_soft),
-            InlineStyle::Bold => (theme::ui_medium(base_size + 0.3), theme.text, background),
+            InlineStyle::Code => (mono.clone(), theme.accent_text, Color32::TRANSPARENT),
+            InlineStyle::Bold => (bold.clone(), theme.text, background),
             InlineStyle::Italic => (font.clone(), theme.text_dim, background),
             InlineStyle::Link => (font.clone(), theme.syn_link, background),
         };
-        // Leave line_height to the font metrics: the row then takes prose's
-        // natural height and every run (inline code included) sits on the
-        // row's shared baseline. A custom line height centres each font in a
-        // taller box, which dropped code a pixel lower and added dead space.
+        let chars = text.chars().count();
+        if style == InlineStyle::Code {
+            code_ranges.push(cursor_chars..cursor_chars + chars);
+        }
+        cursor_chars += chars;
+        let line_height = line_height_for(&font_id);
         job.append(
             &text,
             0.0,
@@ -419,6 +484,7 @@ pub fn render_inline(
                 font_id,
                 color,
                 background: bg,
+                line_height: Some(line_height),
                 italics: style == InlineStyle::Italic,
                 underline: if style == InlineStyle::Link {
                     Stroke::new(1.0, theme.syn_link)
@@ -429,11 +495,80 @@ pub fn render_inline(
             },
         );
     }
-    ui.add(
-        egui::Label::new(job)
-            .wrap_mode(egui::TextWrapMode::Wrap)
-            .selectable(true),
+    let galley = ui.painter().layout_job(job);
+    if !code_ranges.is_empty() {
+        let origin = ui.cursor().min;
+        paint_code_chips(ui.painter(), origin, &galley, &code_ranges, theme);
+    }
+    ui.add(egui::Label::new(galley).selectable(true));
+}
+
+/// Paints one balanced rounded chip behind every inline-code run in `galley`.
+/// The chip is centred on the glyph ink itself (equal padding above and below),
+/// so it reads as one box around the text instead of a font-metric block that
+/// hangs below the baseline.
+fn paint_code_chips(
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    galley: &egui::epaint::text::Galley,
+    code_ranges: &[std::ops::Range<usize>],
+    theme: &Theme,
+) {
+    let mut char_idx = 0usize;
+    for row in &galley.rows {
+        let mut start: Option<usize> = None;
+        for (i, _) in row.glyphs.iter().enumerate() {
+            let is_code = code_ranges.iter().any(|r| r.contains(&char_idx));
+            char_idx += 1;
+            if is_code {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            } else if let Some(s) = start.take() {
+                code_chip(painter, origin, row.pos, &row.glyphs[s..i], theme);
+            }
+        }
+        if let Some(s) = start {
+            code_chip(painter, origin, row.pos, &row.glyphs[s..], theme);
+        }
+        if row.ends_with_newline {
+            char_idx += 1;
+        }
+    }
+}
+
+fn code_chip(
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    row_pos: egui::Pos2,
+    glyphs: &[egui::epaint::text::Glyph],
+    theme: &Theme,
+) {
+    let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) else {
+        return;
+    };
+    let left = origin.x + row_pos.x + first.pos.x - CODE_CHIP_PAD_X;
+    let right = origin.x + row_pos.x + last.pos.x + last.advance_width + CODE_CHIP_PAD_X;
+    let mut top = f32::INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for g in glyphs {
+        if g.uv_rect.is_nothing() {
+            continue;
+        }
+        let y = origin.y + row_pos.y + g.pos.y + g.uv_rect.offset.y;
+        top = top.min(y);
+        bottom = bottom.max(y + g.uv_rect.size.y);
+    }
+    if !top.is_finite() {
+        let fallback = origin.y + row_pos.y + first.pos.y - first.font_ascent;
+        top = fallback;
+        bottom = fallback + first.font_height;
+    }
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(left, top - CODE_CHIP_PAD_Y),
+        egui::pos2(right, bottom + CODE_CHIP_PAD_Y),
     );
+    painter.rect_filled(rect, CornerRadius::same(3), theme.accent_soft);
 }
 
 fn code_block(ui: &mut Ui, lang_name: &str, code: &str, theme: &Theme, width: f32) {
@@ -842,12 +977,6 @@ After",
                 if g.font_height < prose_font_height - 0.1 {
                     code_seen = true;
                 }
-                assert!(
-                    (g.line_height - g.font_height).abs() <= 0.05,
-                    "inline run uses a custom line height ({} vs font {})",
-                    g.line_height,
-                    g.font_height
-                );
             }
             let top = xs.iter().map(|g| g.pos.y).fold(f32::INFINITY, f32::min);
             let bottom = xs.iter().map(|g| g.pos.y).fold(f32::NEG_INFINITY, f32::max);
@@ -857,12 +986,162 @@ After",
                 bottom - top
             );
             assert!(
-                row.height() <= 17.0,
-                "inline row is {}px tall, taller than prose",
-                row.height()
+                (row.height() - base_row_height(13.0)).abs() <= 0.01,
+                "inline row is {}px tall, expected {}px",
+                row.height(),
+                base_row_height(13.0)
             );
         }
         assert!(code_seen, "the inline code run was laid out");
+    }
+
+    #[test]
+    fn prose_wraps_with_a_roomy_line_height() {
+        let text = "This is a monorepo of Neckflix services, apps and shared packages; \
+                    every workspace folder keeps its own build config, so the paragraph \
+                    wraps across several lines with room to breathe.";
+        let shapes = render_shapes(text, 220.0);
+        let galleys = text_galleys(&shapes);
+        let para = galleys
+            .iter()
+            .find(|g| g.text().contains("monorepo"))
+            .expect("paragraph galley");
+        assert!(para.rows.len() >= 3, "paragraph should wrap into rows");
+        let target = base_row_height(13.0);
+        for row in &para.rows {
+            let ratio = row.height() / 13.0;
+            assert!(
+                ratio >= 1.35 && ratio <= 1.6,
+                "prose line height is {ratio:.2}x the font size (row {:.2}px)",
+                row.height()
+            );
+            assert!(
+                (row.height() - target).abs() <= 0.01,
+                "row is {:.2}px, expected {target}px",
+                row.height()
+            );
+        }
+        for pair in para.rows.windows(2) {
+            let step = pair[1].pos.y - pair[0].pos.y;
+            assert!(
+                (step - pair[0].height()).abs() <= 0.01,
+                "rows drift apart: step {step:.2}px for a {:.2}px row",
+                pair[0].height()
+            );
+        }
+    }
+
+    fn background_rects(shapes: &[egui::epaint::ClippedShape], fill: Color32) -> Vec<egui::Rect> {
+        let mut out = Vec::new();
+        fn walk(shape: &egui::epaint::Shape, fill: Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::epaint::Shape::Rect(r) if r.fill == fill => out.push(r.rect),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, fill, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for shape in shapes {
+            walk(&shape.shape, fill, &mut out);
+        }
+        out
+    }
+
+    fn text_shapes(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(egui::Pos2, std::sync::Arc<egui::Galley>)> {
+        let mut out = Vec::new();
+        fn walk(
+            shape: &egui::epaint::Shape,
+            out: &mut Vec<(egui::Pos2, std::sync::Arc<egui::Galley>)>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push((t.pos, t.galley.clone())),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for shape in shapes {
+            walk(&shape.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn inline_code_chip_is_balanced_on_the_glyph_row() {
+        let shapes = render_shapes("plain x `x_path` and prose x around inline code", 520.0);
+        let chips = background_rects(&shapes, crate::theme::DARK.accent_soft);
+        assert_eq!(chips.len(), 1, "one chip for the one inline code span");
+        let chip = chips[0];
+        let (origin, galley) = text_shapes(&shapes)
+            .into_iter()
+            .find(|(_, g)| g.text().contains("plain x"))
+            .expect("paragraph galley");
+        let code_len = "x_path".chars().count();
+        let mut ink: Option<(f32, f32, f32)> = None;
+        let mut row_rect = egui::Rect::NOTHING;
+        for row in &galley.rows {
+            let row_text: String = row.glyphs.iter().map(|g| g.chr).collect();
+            if !row_text.contains("x_path") {
+                continue;
+            }
+            let code_start = row_text.find("x_path").expect("code text");
+            let mut top = f32::INFINITY;
+            let mut bottom = f32::NEG_INFINITY;
+            let mut prose_baseline: Option<f32> = None;
+            let mut code_baseline: Option<f32> = None;
+            let base_y = origin.y + row.pos.y;
+            for (i, g) in row.glyphs.iter().enumerate() {
+                let abs_y = base_y + g.pos.y;
+                if (code_start..code_start + code_len).contains(&i) {
+                    if g.chr == 'x' {
+                        code_baseline = Some(abs_y);
+                    }
+                    if !g.uv_rect.is_nothing() {
+                        let y = abs_y + g.uv_rect.offset.y;
+                        top = top.min(y);
+                        bottom = bottom.max(y + g.uv_rect.size.y);
+                    }
+                } else if g.chr == 'x' && i < code_start && prose_baseline.is_none() {
+                    prose_baseline = Some(abs_y);
+                }
+            }
+            row_rect = egui::Rect::from_min_size(
+                egui::pos2(origin.x, base_y),
+                egui::vec2(galley.rect.width(), row.height()),
+            );
+            ink = Some((
+                top,
+                bottom,
+                prose_baseline.expect("prose x") - code_baseline.expect("code x"),
+            ));
+        }
+        let (ink_top, ink_bottom, baseline_delta) = ink.expect("code row");
+        assert!(
+            baseline_delta.abs() <= 0.25,
+            "inline code sits {baseline_delta:.2}px off the prose baseline"
+        );
+        let pad_top = ink_top - chip.top();
+        let pad_bottom = chip.bottom() - ink_bottom;
+        assert!(
+            pad_top > 0.5 && pad_bottom > 0.5,
+            "chip must surround the glyph ink (top {pad_top:.2}, bottom {pad_bottom:.2})"
+        );
+        assert!(
+            (pad_top - pad_bottom).abs() <= 0.6,
+            "chip is unbalanced: {pad_top:.2}px above, {pad_bottom:.2}px below the glyph row"
+        );
+        assert!(
+            chip.top() >= row_rect.top() - 0.01 && chip.bottom() <= row_rect.bottom() + 0.01,
+            "chip {chip:?} escapes its line box {row_rect:?}"
+        );
     }
 
     #[test]
