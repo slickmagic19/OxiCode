@@ -132,8 +132,8 @@ const MAPPING: &[(&str, Icon)] = &[
     ("icon.svg", Icon::FileSvg),
     // Markdown / docs
     ("notes.md", Icon::FileMd),
-    ("README.md", Icon::FileBook),
-    ("CHANGELOG.md", Icon::FileBook),
+    ("README.md", Icon::FileMd),
+    ("CHANGELOG.md", Icon::FileMd),
     ("doc.markdown", Icon::FileMd),
     ("doc.mdx", Icon::FileMd),
     ("doc.rst", Icon::FileMd),
@@ -179,8 +179,8 @@ const MAPPING: &[(&str, Icon)] = &[
     // Docker / Make / CMake
     ("Dockerfile", Icon::FileContainer),
     ("Dockerfile.dev", Icon::FileContainer),
-    ("docker-compose.yml", Icon::FileContainer),
-    ("docker-compose.yaml", Icon::FileContainer),
+    ("docker-compose.yml", Icon::FileYaml),
+    ("docker-compose.yaml", Icon::FileYaml),
     (".dockerignore", Icon::FileContainer),
     ("Makefile", Icon::FileHammer),
     ("Makefile.am", Icon::FileHammer),

@@ -67,6 +67,10 @@ const DIFF: Color32 = Color32::from_rgb(0x3f, 0x84, 0x56);
 const LOG: Color32 = Color32::from_rgb(0x63, 0x78, 0x8e);
 const TERRAFORM: Color32 = Color32::from_rgb(0x98, 0x5a, 0xc5);
 const OTHER: Color32 = Color32::from_rgb(0x3b, 0x83, 0x6b);
+const SWIFT: Color32 = Color32::from_rgb(0xb8, 0x5c, 0x1a);
+const LUA: Color32 = Color32::from_rgb(0x58, 0x6f, 0xce);
+const SVELTE: Color32 = Color32::from_rgb(0xdc, 0x35, 0x2a);
+const NIX: Color32 = Color32::from_rgb(0x28, 0x82, 0x8a);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileIcon {
@@ -143,6 +147,10 @@ const MATH_FILE: FileIcon = FileIcon::new(Icon::FileMath, OTHER);
 const CODE_FILE: FileIcon = FileIcon::new(Icon::FileCode, OTHER);
 const FUNCTION_FILE: FileIcon = FileIcon::new(Icon::FileFunction, OTHER);
 const SCIENCE_FILE: FileIcon = FileIcon::new(Icon::FileFlask, OTHER);
+const SWIFT_FILE: FileIcon = FileIcon::new(Icon::FileCode, SWIFT);
+const LUA_FILE: FileIcon = FileIcon::new(Icon::FileCode, LUA);
+const SVELTE_FILE: FileIcon = FileIcon::new(Icon::FileHtml, SVELTE);
+const NIX_FILE: FileIcon = FileIcon::new(Icon::FileCube, NIX);
 
 /// The neutral fallback for files whose type is unknown.
 pub fn fallback() -> FileIcon {
@@ -238,16 +246,20 @@ fn label_exact(lower: &str) -> Option<FileIcon> {
         "ruby" | "erb" => RUBY_FILE,
         "php" | "blade" => PHP_FILE,
         "objective-c" | "objectivec" => C_FILE,
-        "perl" | "lua" | "swift" | "dart" | "vb.net" | "vb" | "zig" | "nim" | "crystal"
-        | "solidity" | "awk" | "coffeescript" | "d" | "gdscript" | "glsl" | "jq" | "jsonnet"
-        | "odin" | "qml" | "vim script" | "wgsl" => CODE_FILE,
+        "lua" => LUA_FILE,
+        "swift" => SWIFT_FILE,
+        "svelte" => SVELTE_FILE,
+        "nix" => NIX_FILE,
+        "perl" | "dart" | "vb.net" | "vb" | "zig" | "nim" | "crystal" | "solidity" | "awk"
+        | "coffeescript" | "d" | "gdscript" | "glsl" | "jq" | "jsonnet" | "odin" | "qml"
+        | "vim script" | "wgsl" => CODE_FILE,
         "v" | "verilog" | "systemverilog" | "haskell" | "ocaml" | "erlang" | "elixir"
         | "clojure" | "lisp" | "scheme" | "racket" | "f#" | "cobol" | "pascal" | "delphi"
         | "assembly" | "vhdl" | "protocol buffers" | "graphql" | "thrift" | "ada" | "elm"
         | "puppet" | "purescript" => FUNCTION_FILE,
         "julia" | "r" | "matlab" | "fortran" | "fortran (fixed form)" => SCIENCE_FILE,
-        "terraform" | "terraform hcl" | "hcl" | "nix" => TERRAFORM_FILE,
-        "svelte" | "astro" | "handlebars" | "jinja" | "twig" | "razor" => HTML_FILE,
+        "terraform" | "terraform hcl" | "hcl" => TERRAFORM_FILE,
+        "astro" | "handlebars" | "jinja" | "twig" | "razor" => HTML_FILE,
         _ => return None,
     })
 }
@@ -852,12 +864,7 @@ fn special_name(lower: &str) -> Option<FileIcon> {
         "package.json" => JS_FILE,
         "tsconfig.json" => TS_FILE,
         "jsconfig.json" => JS_FILE,
-        "dockerfile"
-        | "containerfile"
-        | "docker-compose.yml"
-        | "docker-compose.yaml"
-        | "compose.yml"
-        | "compose.yaml" => DOCKER_FILE,
+        "dockerfile" | "containerfile" => DOCKER_FILE,
         "makefile" | "gnumakefile" | "bsdmakefile" | "makefile.am" | "makefile.in" | "justfile" => {
             MAKE_FILE
         }
@@ -892,11 +899,10 @@ fn special_name(lower: &str) -> Option<FileIcon> {
         ".vimrc" | ".gvimrc" | "_vimrc" | "_gvimrc" | ".exrc" | ".nvimrc" => CODE_FILE,
         "license" | "licence" | "license.md" | "license.txt" | "licence.md" | "copying"
         | "copying.txt" | "unlicense" => LICENSE_FILE,
-        "readme" | "readme.md" | "readme.markdown" | "readme.txt" | "readme.rst" | "readme.org"
-        | "changelog" | "changelog.md" | "changes.md" | "history.md" | "contributing"
-        | "contributing.md" | "code_of_conduct.md" | "security.md" | "authors" | "authors.md" => {
-            README_FILE
-        }
+        "readme" | "changelog" | "contributing" | "authors" => README_FILE,
+        "readme.md" | "readme.markdown" | "readme.txt" | "readme.rst" | "readme.org"
+        | "changelog.md" | "changes.md" | "history.md" | "contributing.md"
+        | "code_of_conduct.md" | "security.md" | "authors.md" => MARKDOWN_FILE,
         "crontab" => CONFIG_FILE,
         "env" => ENV_FILE,
         "nginx.conf" | "httpd.conf" | "apache2.conf" | "mime.types" | "fastcgi_params"
@@ -921,9 +927,6 @@ fn special_prefix(lower: &str) -> Option<FileIcon> {
     if lower.starts_with("containerfile.") {
         return Some(DOCKER_FILE);
     }
-    if lower.starts_with("docker-compose.") || lower.starts_with("compose.") {
-        return Some(DOCKER_FILE);
-    }
     if lower.starts_with("makefile.") {
         return Some(MAKE_FILE);
     }
@@ -934,7 +937,7 @@ fn special_prefix(lower: &str) -> Option<FileIcon> {
         return Some(JS_FILE);
     }
     if lower.starts_with("readme.") {
-        return Some(README_FILE);
+        return Some(MARKDOWN_FILE);
     }
     if lower.starts_with("license.") || lower.starts_with("licence.") {
         return Some(LICENSE_FILE);
