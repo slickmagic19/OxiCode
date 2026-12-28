@@ -2465,7 +2465,7 @@ _Exported from OxiCode_
                 file.buffer.replace_all_text(&text);
             }
         }
-        let text = file.buffer.text();
+        let text = file.buffer.disk_text();
         crate::history::snapshot_before_save(&path, &text);
         match fs_ops::write_text(&path, &text) {
             Ok(()) => {
@@ -2512,6 +2512,7 @@ _Exported from OxiCode_
         };
         match std::fs::read_to_string(&path) {
             Ok(text) => {
+                file.buffer.set_format_from_text(&text);
                 file.buffer.reload(&text);
                 file.buffer.mark_saved();
                 file.disk_mtime = std::fs::metadata(&path)
@@ -2548,6 +2549,7 @@ _Exported from OxiCode_
             .flatten();
         for file in self.open.iter_mut().chain(pane_files) {
             if file.buffer.path.as_deref() == Some(path) {
+                file.buffer.set_format_from_text(content);
                 file.buffer.reload(content);
                 file.buffer.mark_saved();
                 file.disk_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
@@ -6929,6 +6931,7 @@ _Exported from OxiCode_
                 crate::ui::image_view::show(ui, image, theme::active());
                 return;
             }
+            self.open[idx].view.auto_close = self.settings.auto_close_brackets;
             editor_view::conflict_strip(ui, &mut self.open[idx], theme::active());
             // A tab switch hands the keyboard to the editor that just became
             // active, the way VS Code does, so the arrows work without a click.
@@ -7664,6 +7667,7 @@ _Exported from OxiCode_
     fn statusbar(&mut self, ui: &mut Ui) {
         let mut sign_in = false;
         let mut start_update = false;
+        let mut toggle_eol = false;
         self.refresh_blame();
         ui.horizontal_centered(|ui| {
             ui.add_space(space::L);
@@ -7741,10 +7745,25 @@ _Exported from OxiCode_
                         }
                         if image_dims.is_none() {
                             ui.label(
-                                RichText::new("UTF-8")
+                                RichText::new(file.buffer.encoding_label())
                                     .size(11.0)
                                     .color(theme::active().text_faint),
                             );
+                            let eol = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(file.buffer.eol_label())
+                                            .size(11.0)
+                                            .color(theme::active().text_faint),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(
+                                    "Click to switch between LF and CRLF (applied on save)",
+                                );
+                            if eol.clicked() {
+                                toggle_eol = true;
+                            }
                         }
                         ui.label(
                             RichText::new(if image_dims.is_some() {
@@ -7799,6 +7818,13 @@ _Exported from OxiCode_
         if sign_in {
             self.agent_open = true;
             self.agent_cmd.send(Cmd::SignIn);
+        }
+        if toggle_eol {
+            if let Some(idx) = self.active {
+                if let Some(file) = self.open.get_mut(idx) {
+                    file.buffer.toggle_eol();
+                }
+            }
         }
     }
 
@@ -9308,16 +9334,7 @@ _Exported from OxiCode_
                     });
             });
         if submit && !close {
-            let mut parts = value.split(':');
-            let line = parts
-                .next()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            let col = parts
-                .next()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(1);
-            if line > 0 {
+            if let Some((line, col)) = crate::editor::parse_goto_input(&value) {
                 if let Some(idx) = self.active {
                     self.goto(idx, line, col);
                 }

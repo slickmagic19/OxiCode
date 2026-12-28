@@ -106,7 +106,7 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Open Folder…", Command::OpenFolder, "Ctrl+O"),
         ("Open Recent Workspace…", Command::OpenRecentWorkspace, ""),
         ("Save File", Command::Save, "Ctrl+S"),
-        ("Save All Files", Command::SaveAll, "Ctrl+K S"),
+        ("Save All Files", Command::SaveAll, "Ctrl+Alt+S"),
         ("Reopen Closed Tab", Command::ReopenTab, "Ctrl+Shift+T"),
         ("Close Tab", Command::CloseTab, "Ctrl+W"),
         ("Close All Editors", Command::CloseAllTabs, "Ctrl+K W"),

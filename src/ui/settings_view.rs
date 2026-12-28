@@ -1094,6 +1094,26 @@ fn text_editor(
         action.edited |= out.changed;
     }
     if rows.hit(
+        "Editor: Auto Closing Brackets",
+        "Insert matching brackets and quotes as you type.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Auto Closing Brackets",
+            "Insert matching brackets and quotes as you type.",
+            s.auto_close_brackets != d.auto_close_brackets,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.auto_close_brackets),
+        );
+        if out.reset {
+            s.auto_close_brackets = d.auto_close_brackets;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
         "Editor: Format On Save",
         "Run the language formatter on a file when it is saved.",
     ) {
