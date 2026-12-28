@@ -693,6 +693,144 @@ pub fn delete_entry(root: &Path, path: &Path) -> Result<(), String> {
     }
 }
 
+/// Where `from` lands when moved into `to_dir`, refusing moves outside the
+/// workspace and moves of a folder into its own subtree.
+pub fn move_target(root: &Path, from: &Path, to_dir: &Path) -> Result<PathBuf, String> {
+    guard_inside(root, from)?;
+    guard_inside(root, to_dir)?;
+    if !to_dir.is_dir() {
+        return Err("Move target is not a folder".into());
+    }
+    let root_canon = root.canonicalize().map_err(|e| e.to_string())?;
+    let from_canon = from.canonicalize().map_err(|e| e.to_string())?;
+    let dir_canon = to_dir.canonicalize().map_err(|e| e.to_string())?;
+    if from_canon == root_canon {
+        return Err("Cannot move the workspace root".into());
+    }
+    if from_canon.is_dir() && (dir_canon == from_canon || dir_canon.starts_with(&from_canon)) {
+        return Err("Cannot move a folder into itself".into());
+    }
+    let name = from.file_name().ok_or("Cannot move the workspace root")?;
+    Ok(to_dir.join(name))
+}
+
+fn remove_target(target: &Path) -> Result<(), String> {
+    if target.is_dir() {
+        std::fs::remove_dir_all(target).map_err(|e| format!("Replace failed: {e}"))
+    } else {
+        std::fs::remove_file(target).map_err(|e| format!("Replace failed: {e}"))
+    }
+}
+
+/// Move a file or folder into a folder inside the workspace. Refuses to
+/// overwrite anything at the destination.
+pub fn move_entry(root: &Path, from: &Path, to_dir: &Path) -> Result<PathBuf, String> {
+    let target = move_target(root, from, to_dir)?;
+    if target == from {
+        return Ok(target);
+    }
+    if target.exists() {
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        return Err(format!("{name} already exists"));
+    }
+    std::fs::rename(from, &target).map_err(|e| format!("Move failed: {e}"))?;
+    Ok(target)
+}
+
+/// Move a file or folder into a folder, replacing anything with the same
+/// name already there.
+pub fn move_entry_replace(root: &Path, from: &Path, to_dir: &Path) -> Result<PathBuf, String> {
+    let target = move_target(root, from, to_dir)?;
+    if target == from {
+        return Ok(target);
+    }
+    if target.exists() {
+        guard_inside(root, &target)?;
+        remove_target(&target)?;
+    }
+    std::fs::rename(from, &target).map_err(|e| format!("Move failed: {e}"))?;
+    Ok(target)
+}
+
+/// Where an open tab's path lives after `from` is moved to `to`.
+pub fn remap_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    if path == from {
+        Some(to.to_path_buf())
+    } else {
+        path.strip_prefix(from).ok().map(|rest| to.join(rest))
+    }
+}
+
+/// `note.txt` -> `note copy.txt`, then `note copy 2.txt`, skipping any name
+/// `taken` reports as already used.
+pub fn copy_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| name.to_string());
+    let ext = path.extension().map(|e| e.to_string_lossy().to_string());
+    let build = |suffix: &str| {
+        let base = if suffix.is_empty() {
+            format!("{stem} copy")
+        } else {
+            format!("{stem} copy {suffix}")
+        };
+        match &ext {
+            Some(ext) => format!("{base}.{ext}"),
+            None => base,
+        }
+    };
+    let first = build("");
+    if !taken(&first) {
+        return first;
+    }
+    for n in 2..10_000 {
+        let candidate = build(&n.to_string());
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    build("last")
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(to).map_err(|e| format!("Duplicate failed: {e}"))?;
+    let entries = std::fs::read_dir(from).map_err(|e| format!("Duplicate failed: {e}"))?;
+    for item in entries.flatten() {
+        let src = item.path();
+        let dst = to.join(item.file_name());
+        if src.is_dir() {
+            copy_tree(&src, &dst)?;
+        } else {
+            std::fs::copy(&src, &dst).map_err(|e| format!("Duplicate failed: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy a file or folder beside itself with a `copy` suffix.
+pub fn duplicate_entry(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    guard_inside(root, path)?;
+    let parent = path.parent().ok_or("Cannot duplicate the workspace root")?;
+    let name = path
+        .file_name()
+        .ok_or("Cannot duplicate the workspace root")?
+        .to_string_lossy()
+        .to_string();
+    let target_name = copy_name(&name, |candidate| parent.join(candidate).exists());
+    let target = parent.join(target_name);
+    if path.is_dir() {
+        copy_tree(path, &target)?;
+    } else {
+        std::fs::copy(path, &target).map_err(|e| format!("Duplicate failed: {e}"))?;
+    }
+    Ok(target)
+}
+
 fn guard_inside(root: &Path, path: &Path) -> Result<(), String> {
     let root = root
         .canonicalize()
@@ -1066,5 +1204,120 @@ mod fs_menu_tests {
         assert!(rename_entry(&root, &root, "nope").is_err());
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn moves_files_and_folders_inside_workspace() {
+        let root = temp_root("move");
+        std::fs::create_dir_all(root.join("dest")).unwrap();
+        std::fs::create_dir_all(root.join("src").join("nested")).unwrap();
+        let file = root.join("src").join("a.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let moved = move_entry(&root, &file, &root.join("dest")).unwrap();
+        assert_eq!(moved, root.join("dest").join("a.txt"));
+        assert!(moved.exists());
+        assert!(!file.exists());
+        assert_eq!(std::fs::read_to_string(&moved).unwrap(), "hello");
+
+        let folder = root.join("src");
+        let moved_dir = move_entry(&root, &folder, &root.join("dest")).unwrap();
+        assert!(moved_dir.join("nested").is_dir());
+        assert!(!folder.exists());
+
+        // Moving a folder into itself is rejected.
+        let err = move_entry(&root, &moved_dir, &moved_dir.join("nested")).unwrap_err();
+        assert!(err.to_lowercase().contains("itself") || err.contains("inside"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn move_refuses_to_overwrite_and_replace_does() {
+        let root = temp_root("move-collision");
+        std::fs::create_dir_all(root.join("dest")).unwrap();
+        let file = root.join("a.txt");
+        std::fs::write(&file, b"new").unwrap();
+        let existing = root.join("dest").join("a.txt");
+        std::fs::write(&existing, b"old").unwrap();
+
+        let err = move_entry(&root, &file, &root.join("dest")).unwrap_err();
+        assert!(err.contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "old");
+
+        let replaced = move_entry_replace(&root, &file, &root.join("dest")).unwrap();
+        assert_eq!(replaced, existing);
+        assert_eq!(std::fs::read_to_string(&replaced).unwrap(), "new");
+        assert!(!file.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn move_target_rejects_moves_outside_the_workspace() {
+        let root = temp_root("move-guard");
+        let outside = temp_root("move-outside");
+        let file = outside.join("x.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(move_entry(&root, &file, &root).is_err());
+        assert!(move_entry(&root, &file, &outside).is_err());
+        assert!(file.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn remaps_open_tabs_after_a_move() {
+        let from = Path::new(r"C:\ws\src");
+        let to = Path::new(r"C:\ws\lib");
+        assert_eq!(
+            remap_path(Path::new(r"C:\ws\src\main.rs"), from, to),
+            Some(PathBuf::from(r"C:\ws\lib\main.rs"))
+        );
+        assert_eq!(
+            remap_path(Path::new(r"C:\ws\src"), from, to),
+            Some(PathBuf::from(r"C:\ws\lib"))
+        );
+        assert_eq!(remap_path(Path::new(r"C:\ws\srcx\a.rs"), from, to), None);
+        assert_eq!(remap_path(Path::new(r"C:\ws\other.rs"), from, to), None);
+    }
+
+    #[test]
+    fn duplicate_names_avoid_collisions() {
+        let taken = |name: &str| matches!(name, "note copy.txt" | "note copy 2.txt");
+        assert_eq!(copy_name("note.txt", taken), "note copy 3.txt");
+        assert_eq!(copy_name("note.txt", |_| false), "note copy.txt");
+        assert_eq!(copy_name("folder", |_| false), "folder copy");
+        assert_eq!(copy_name("noext", |n| n == "noext copy"), "noext copy 2");
+    }
+
+    #[test]
+    fn duplicates_a_file_beside_itself() {
+        let root = temp_root("dup");
+        let file = root.join("note.txt");
+        std::fs::write(&file, b"one").unwrap();
+        let copy = duplicate_entry(&root, &file).unwrap();
+        assert_eq!(copy, root.join("note copy.txt"));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "one");
+        let second = duplicate_entry(&root, &file).unwrap();
+        assert_eq!(second, root.join("note copy 2.txt"));
+        assert_eq!(
+            copy_name("note.txt", |n| root.join(n).exists()),
+            "note copy 3.txt"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn duplicates_a_folder_recursively() {
+        let root = temp_root("dup-dir");
+        let dir = root.join("assets");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("a.txt"), b"deep").unwrap();
+        let copy = duplicate_entry(&root, &dir).unwrap();
+        assert_eq!(copy, root.join("assets copy"));
+        assert_eq!(
+            std::fs::read_to_string(copy.join("sub").join("a.txt")).unwrap(),
+            "deep"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

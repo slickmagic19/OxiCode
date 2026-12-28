@@ -32,6 +32,8 @@ pub struct TreeState {
     /// Position, path and time of the last row click, for click-pair detection
     /// that survives the tree moving under the pointer.
     last_click: Option<(egui::Pos2, PathBuf, std::time::Instant)>,
+    /// Row currently being dragged to a new folder.
+    pub dragging: Option<PathBuf>,
 }
 
 impl Default for TreeState {
@@ -44,6 +46,7 @@ impl Default for TreeState {
             root_open: true,
             selected: None,
             last_click: None,
+            dragging: None,
         }
     }
 }
@@ -79,6 +82,12 @@ pub enum FsAction {
     },
     Rename(PathBuf),
     Delete(PathBuf),
+    Duplicate(PathBuf),
+    CompareWith(PathBuf),
+    Move {
+        from: PathBuf,
+        to_dir: PathBuf,
+    },
     Reveal(PathBuf),
     Refresh,
     CollapseAll,
@@ -201,13 +210,45 @@ fn show_tree_rows(
         });
     }
 
+    let pointer_released = ui.input(|i| i.pointer.any_released());
+    let pointer_down = ui.input(|i| i.pointer.any_down());
+    let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+    if tree.dragging.is_some() && !pointer_down && !pointer_released {
+        tree.dragging = None;
+    }
+
     let title = root
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| root.display().to_string());
+    let header_top = ui.cursor().min.y;
     if sidebar::section_title(ui, &title, tree.root_open, true, theme) {
         tree.root_open = !tree.root_open;
+    }
+    let header_bottom = ui.cursor().min.y;
+    let header_rect = egui::Rect::from_min_max(
+        pos2(ui.max_rect().left(), header_top),
+        pos2(ui.max_rect().right(), header_bottom.max(header_top + ROW_H)),
+    );
+    if let (Some(from), Some(pos)) = (tree.dragging.clone(), pointer_pos) {
+        if header_rect.contains(pos) && from != root {
+            ui.painter()
+                .rect_filled(header_rect, CornerRadius::ZERO, theme.accent_soft);
+            ui.painter().rect_stroke(
+                header_rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0, theme.accent),
+                egui::StrokeKind::Inside,
+            );
+            if pointer_released {
+                tree.dragging = None;
+                out.action = Some(FsAction::Move {
+                    from,
+                    to_dir: root.to_path_buf(),
+                });
+            }
+        }
     }
 
     if out.action.is_some() {
@@ -253,6 +294,24 @@ fn show_tree_rows(
             // Context menu for the empty area below the tree.
             let rest = ui.available_rect_before_wrap();
             if rest.height() > 8.0 {
+                if let (Some(from), Some(pos)) = (tree.dragging.clone(), pointer_pos) {
+                    if rest.contains(pos) && from != root {
+                        crate::icons::paint(
+                            ui.painter(),
+                            egui::Rect::from_center_size(rest.center(), vec2(16.0, 16.0)),
+                            Icon::File,
+                            theme.accent,
+                            1.1,
+                        );
+                        if pointer_released {
+                            tree.dragging = None;
+                            out.action = Some(FsAction::Move {
+                                from,
+                                to_dir: root.to_path_buf(),
+                            });
+                        }
+                    }
+                }
                 let resp = ui.interact(rest, ui.scope_id().with("explorer-bg"), Sense::click());
                 resp.context_menu(|ui| {
                     sidebar::style_menu(ui, theme);
@@ -445,10 +504,26 @@ fn show_entry(
     let theme = look.theme;
     let active = look.active;
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click_and_drag());
     let is_active = active.map(|p| p == entry.path).unwrap_or(false);
     let is_open = entry.is_dir && tree.open.contains(&entry.path);
+    let pointer_released = ui.input(|i| i.pointer.any_released());
+    let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+    let drop_hover = tree.dragging.is_some()
+        && entry.is_dir
+        && pointer_pos.is_some_and(|p| rect.contains(p))
+        && tree.dragging.as_deref() != Some(entry.path.as_path());
     sidebar::row_background(ui, rect, is_active, resp.hovered(), theme);
+    if drop_hover {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, theme.accent_soft);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, theme.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
     draw_guides(ui, rect, depth, theme);
 
     let left = rect.left() + sidebar::PAD + depth as f32 * INDENT;
@@ -504,6 +579,18 @@ fn show_entry(
 
     let resp = resp.on_hover_text(&entry.name);
     let mut out = None;
+    if resp.drag_started() {
+        tree.dragging = Some(entry.path.clone());
+    }
+    if drop_hover && pointer_released {
+        if let Some(from) = tree.dragging.take() {
+            out = Some(FsAction::Move {
+                from,
+                to_dir: entry.path.clone(),
+            });
+            return out;
+        }
+    }
     if resp.clicked() {
         tree.selected = Some(entry.path.clone());
         if entry.is_dir {
@@ -565,6 +652,14 @@ fn show_entry(
         ui.separator();
         if ui.button("Rename…").clicked() {
             out = Some(FsAction::Rename(entry.path.clone()));
+            ui.close();
+        }
+        if ui.button("Duplicate").clicked() {
+            out = Some(FsAction::Duplicate(entry.path.clone()));
+            ui.close();
+        }
+        if !entry.is_dir && ui.button("Compare with…").clicked() {
+            out = Some(FsAction::CompareWith(entry.path.clone()));
             ui.close();
         }
         if ui.button("Delete").clicked() {

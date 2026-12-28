@@ -128,6 +128,23 @@ pub struct OxiApp {
     chord_at: Option<Instant>,
     /// Tab being dragged along the strip, for reordering.
     tab_drag: Option<usize>,
+    /// Open tab paths in most-recently-activated order, newest first.
+    mru: Vec<PathBuf>,
+    /// Active tab path as last seen, so activation order can be tracked.
+    last_active_path: Option<PathBuf>,
+    /// Ctrl+Tab most-recently-used switcher popup.
+    switcher: palette::SwitcherState,
+    switcher_paths: Vec<PathBuf>,
+    /// Editor pane rect for detecting a tab dropped on a split edge.
+    editor_rect: egui::Rect,
+    /// Side highlighted while a tab is dragged over a split edge.
+    split_drop: Option<palette::SplitSide>,
+    /// Compare-with file picker, started from an Explorer row.
+    compare_pick: Option<ComparePick>,
+    /// Side-by-side comparison window.
+    compare: crate::ui::diff_view::CompareState,
+    /// Pending move waiting for collision confirmation: (from, to_dir).
+    move_confirm: Option<(PathBuf, PathBuf)>,
     /// When the caret last moved, so saving it can wait for a pause.
     caret_dirty_at: Option<Instant>,
     /// Zen mode hides the chrome; the pair is what it looked like before.
@@ -201,6 +218,14 @@ impl NavHistory {
 struct SecondPane {
     open: Vec<OpenFile>,
     active: Option<usize>,
+}
+
+/// Workspace files offered by the Explorer's "Compare with…" picker.
+struct ComparePick {
+    source: PathBuf,
+    query: String,
+    selected: usize,
+    files: Vec<String>,
 }
 
 /// Run the language's formatter over `text` and return what it produced.
@@ -425,6 +450,15 @@ impl OxiApp {
             saved_toast_at: None,
             chord_at: None,
             tab_drag: None,
+            mru: Vec::new(),
+            last_active_path: None,
+            switcher: palette::SwitcherState::default(),
+            switcher_paths: Vec::new(),
+            editor_rect: egui::Rect::NOTHING,
+            split_drop: None,
+            compare_pick: None,
+            compare: crate::ui::diff_view::CompareState::default(),
+            move_confirm: None,
             caret_dirty_at: None,
             zen: false,
             zen_saved: (true, true),
@@ -2364,6 +2398,181 @@ _Exported from OxiCode_
         });
     }
 
+    /// Remember the active tab's path at the front of the MRU list whenever
+    /// the editor's focus lands on a different tab.
+    fn track_mru(&mut self) {
+        let current = self
+            .active
+            .and_then(|i| self.open.get(i))
+            .and_then(|f| f.buffer.path.clone());
+        if current != self.last_active_path {
+            self.last_active_path = current.clone();
+            if let Some(path) = current {
+                self.mru.retain(|p| p != &path);
+                self.mru.insert(0, path);
+                self.mru.truncate(64);
+            }
+        }
+    }
+
+    /// Every open tab (both panes) in most-recently-used order.
+    fn tab_switcher_order(&self) -> Vec<PathBuf> {
+        let mut open: Vec<PathBuf> = Vec::new();
+        for f in self
+            .open
+            .iter()
+            .chain(self.second.iter().flat_map(|p| p.open.iter()))
+        {
+            if let Some(p) = f.buffer.path.clone() {
+                if !open.contains(&p) {
+                    open.push(p);
+                }
+            }
+        }
+        let keys: Vec<String> = open.iter().map(|p| self.rel_key(p)).collect();
+        let mru_keys: Vec<String> = self.mru.iter().map(|p| self.rel_key(p)).collect();
+        let mut out = Vec::new();
+        for key in palette::mru_order(&keys, &mru_keys) {
+            if let Some(path) = open
+                .iter()
+                .zip(keys.iter())
+                .find(|(_, k)| k.as_str() == key.as_str())
+                .map(|(p, _)| p.clone())
+            {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    fn open_switcher(&mut self, reverse: bool) {
+        let paths = self.tab_switcher_order();
+        if paths.len() <= 1 {
+            return;
+        }
+        let n = paths.len();
+        self.switcher.order = paths.iter().map(|p| self.rel_key(p)).collect();
+        self.switcher.selected = if reverse { n - 1 } else { 1 };
+        self.switcher.open = true;
+        self.switcher_paths = paths;
+    }
+
+    fn cycle_switcher(&mut self, step: i32) {
+        let n = self.switcher.order.len();
+        if n == 0 {
+            return;
+        }
+        let n_i = n as i32;
+        self.switcher.selected =
+            (((self.switcher.selected as i32 + step) % n_i + n_i) % n_i) as usize;
+    }
+
+    fn commit_switcher(&mut self) {
+        let path = self.switcher_paths.get(self.switcher.selected).cloned();
+        self.switcher.open = false;
+        self.switcher.selected = 0;
+        self.switcher.order.clear();
+        self.switcher_paths.clear();
+        let Some(path) = path else {
+            return;
+        };
+        if let Some(i) = self
+            .open
+            .iter()
+            .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+        {
+            self.active = Some(i);
+            self.want_editor_focus = true;
+        } else if self.second.as_ref().is_some_and(|p| {
+            p.open
+                .iter()
+                .any(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+        }) {
+            self.focus_second();
+            if let Some(i) = self
+                .open
+                .iter()
+                .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+            {
+                self.active = Some(i);
+                self.want_editor_focus = true;
+            }
+        }
+    }
+
+    /// Handle Ctrl+Tab: opens the MRU switcher on press, cycles while held,
+    /// and switches on Enter or when Ctrl is released. Esc cancels.
+    fn handle_tab_switcher(&mut self, ctx: &egui::Context, cmd: bool) -> bool {
+        let keys = crate::keymap::Keymap::from_settings(&self.settings);
+        let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let alt = ctx.input(|i| i.modifiers.alt);
+        let forward = keys.hit("next_tab", cmd, shift, alt, |k| pressed(k));
+        let back = keys.hit("prev_tab", cmd, shift, alt, |k| pressed(k));
+        let consume = |id: &str| match keys.chord(id) {
+            Some(chord) => {
+                Self::consume_shortcut(ctx, chord.key, chord.ctrl, chord.shift, chord.alt)
+            }
+            None => false,
+        };
+        if self.switcher.open {
+            if pressed(egui::Key::Escape) {
+                self.switcher.open = false;
+                self.switcher.order.clear();
+                self.switcher.selected = 0;
+                self.switcher_paths.clear();
+                return true;
+            }
+            if pressed(egui::Key::Enter) {
+                self.commit_switcher();
+                return true;
+            }
+            if forward || back {
+                if forward {
+                    consume("next_tab");
+                    self.cycle_switcher(1);
+                } else {
+                    consume("prev_tab");
+                    self.cycle_switcher(-1);
+                }
+                // Swallow the Tab press so it never moves focus.
+                Self::consume_key_press(ctx, egui::Key::Tab);
+                return true;
+            }
+            if pressed(egui::Key::ArrowDown) {
+                self.cycle_switcher(1);
+                return true;
+            }
+            if pressed(egui::Key::ArrowUp) {
+                self.cycle_switcher(-1);
+                return true;
+            }
+            if !cmd {
+                self.commit_switcher();
+            }
+            return true;
+        }
+        if forward || back {
+            if forward {
+                consume("next_tab");
+            } else {
+                consume("prev_tab");
+            }
+            Self::consume_key_press(ctx, egui::Key::Tab);
+            self.open_switcher(back);
+            return true;
+        }
+        false
+    }
+
+    /// Drop every press/release of `key` from this frame's input.
+    fn consume_key_press(ctx: &egui::Context, key: egui::Key) {
+        ctx.input_mut(|i| {
+            i.events
+                .retain(|e| !matches!(e, egui::Event::Key { key: k, .. } if *k == key));
+        });
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         // While the settings page waits for a new chord, the key press
         // belongs to the rebind control.
@@ -2372,6 +2581,9 @@ _Exported from OxiCode_
         }
         let (cmd, shift, alt) =
             ctx.input(|i| (i.modifiers.command, i.modifiers.shift, i.modifiers.alt));
+        if self.handle_tab_switcher(ctx, cmd) {
+            return;
+        }
         let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
         let keys = crate::keymap::Keymap::from_settings(&self.settings);
         let hit = |id: &str| keys.hit(id, cmd, shift, alt, |key| pressed(key));
@@ -2541,16 +2753,6 @@ _Exported from OxiCode_
         if cmd && alt && pressed(egui::Key::N) {
             self.agent_open = true;
             self.agent_cmd.send(Cmd::NewSession);
-        }
-        if hit("next_tab") && self.open.len() > 1 {
-            if let Some(idx) = self.active {
-                self.active = Some((idx + 1) % self.open.len());
-            }
-        }
-        if hit("prev_tab") && self.open.len() > 1 {
-            if let Some(idx) = self.active {
-                self.active = Some((idx + self.open.len() - 1) % self.open.len());
-            }
         }
         if cmd && pressed(egui::Key::PageDown) && self.open.len() > 1 {
             if let Some(idx) = self.active {
@@ -4319,7 +4521,7 @@ _Exported from OxiCode_
         }
     }
 
-    fn tab_strip(&mut self, ui: &mut Ui) {
+    fn tab_strip(&mut self, ui: &mut Ui, pane_rect: egui::Rect) {
         crate::ui::hscroll(ui, "tabs")
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -4503,10 +4705,22 @@ _Exported from OxiCode_
                             }
                         }
                     }
-                    // Finish a tab drag: drop it into the slot under the pointer.
+                    // Finish a tab drag: drop it into the slot under the pointer,
+                    // or on an edge of the editor to open it in a split pane.
+                    let drag_pointer = ui.input(|i| i.pointer.interact_pos());
+                    let hover_side = if self.tab_drag.is_some() {
+                        drag_pointer.and_then(|p| palette::split_zone(pane_rect, space::TAB, p))
+                    } else {
+                        None
+                    };
+                    self.split_drop = hover_side;
                     if let Some(from) = self.tab_drag {
                         if ui.input(|i| i.pointer.any_released()) {
-                            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                            let side = drag_pointer
+                                .and_then(|p| palette::split_zone(pane_rect, space::TAB, p));
+                            if let Some(side) = side {
+                                self.drop_tab_to_split(from, side);
+                            } else if let Some(p) = drag_pointer {
                                 let to = tab_rects
                                     .iter()
                                     .position(|r| p.x < r.center().x)
@@ -4527,6 +4741,7 @@ _Exported from OxiCode_
                                     self.remember_open_files();
                                 }
                             }
+                            self.split_drop = None;
                             self.tab_drag = None;
                         }
                     }
@@ -4615,11 +4830,13 @@ _Exported from OxiCode_
 
         let Some(mut other) = self.second.take() else {
             let rect = ui.available_rect_before_wrap();
+            self.editor_rect = rect;
             self.editor_pane(ui, rect, true);
             return;
         };
 
         let rect = ui.available_rect_before_wrap();
+        self.editor_rect = rect;
         let below = self.settings.split_below;
         let ratio = self.split_ratio.clamp(0.2, 0.8);
         let (left, divider, right) = split_rects(rect, ratio, below);
@@ -4778,7 +4995,7 @@ _Exported from OxiCode_
             // spacing here would leave a dead band below the tab row.
             let gap = ui.spacing().item_spacing.y;
             ui.spacing_mut().item_spacing.y = 0.0;
-            self.tab_strip(ui);
+            self.tab_strip(ui, rect);
             crate::ui::hline(ui, theme::active());
             ui.spacing_mut().item_spacing.y = gap;
             let Some(idx) = self.active else { return };
@@ -5042,6 +5259,30 @@ _Exported from OxiCode_
         self.second_had_tabs = true;
     }
 
+    /// Open a tab dragged onto a split edge in the other pane, splitting when
+    /// the editor is not split yet.
+    fn drop_tab_to_split(&mut self, idx: usize, side: palette::SplitSide) {
+        let Some(path) = self
+            .open
+            .get(idx)
+            .and_then(|f| f.buffer.path.clone())
+        else {
+            return;
+        };
+        self.move_tab_to_other(idx);
+        let in_focused = self
+            .open
+            .iter()
+            .any(|f| f.buffer.path.as_deref() == Some(path.as_path()));
+        self.open_on_right = match side {
+            palette::SplitSide::Left => !in_focused,
+            palette::SplitSide::Right => in_focused,
+        };
+        self.want_second_focus = false;
+        self.want_editor_focus = true;
+        self.split_drop = None;
+    }
+
     /// Move the focused pane's state into the second slot, and vice versa.
     fn focus_second(&mut self) {
         let Some(mut other) = self.second.take() else {
@@ -5202,6 +5443,141 @@ _Exported from OxiCode_
                 ctx.copy_text(path.display().to_string());
                 self.toast("Path copied", false);
             }
+            FsAction::Duplicate(path) => {
+                let Some(root) = self.workspace.clone() else {
+                    return;
+                };
+                match fs_ops::duplicate_entry(&root, &path) {
+                    Ok(copy) => {
+                        let name = copy
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "item".into());
+                        self.tree.selected = Some(copy);
+                        self.tree.invalidate();
+                        self.reindex_workspace();
+                        self.toast(format!("Created {name}"), false);
+                    }
+                    Err(e) => self.toast(e, true),
+                }
+            }
+            FsAction::CompareWith(path) => {
+                let Some(root) = self.workspace.clone() else {
+                    return;
+                };
+                let mut files = self.index.clone();
+                if files.is_empty() {
+                    files = fs_ops::index_files(&root, 2000);
+                }
+                files.retain(|f| root.join(f) != path);
+                self.compare_pick = Some(ComparePick {
+                    source: path,
+                    query: String::new(),
+                    selected: 0,
+                    files,
+                });
+            }
+            FsAction::Move { from, to_dir } => {
+                let Some(root) = self.workspace.clone() else {
+                    return;
+                };
+                match fs_ops::move_target(&root, &from, &to_dir) {
+                    Ok(target) if target == from => {}
+                    Ok(target) if target.exists() => {
+                        self.move_confirm = Some((from, to_dir));
+                    }
+                    Ok(_) => self.apply_move(from, to_dir, false),
+                    Err(e) => self.toast(e, true),
+                }
+            }
+        }
+    }
+
+    /// Move `from` into `to_dir`, rewriting every open tab and the tree state
+    /// that pointed into the old location.
+    fn apply_move(&mut self, from: PathBuf, to_dir: PathBuf, replace: bool) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let result = if replace {
+            fs_ops::move_entry_replace(&root, &from, &to_dir)
+        } else {
+            fs_ops::move_entry(&root, &from, &to_dir)
+        };
+        match result {
+            Ok(new_path) => {
+                self.rewrite_paths(&from, &new_path);
+                self.tree.selected = Some(new_path.clone());
+                self.tree.invalidate();
+                self.reindex_workspace();
+                let label = new_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "item".into());
+                self.toast(format!("Moved to {label}"), false);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// Point open tabs, MRU entries, expanded folders and closed-tab history at
+    /// the new path after `from` moved to `to`.
+    fn rewrite_paths(&mut self, from: &std::path::Path, to: &std::path::Path) {
+        for file in self
+            .open
+            .iter_mut()
+            .chain(self.second.iter_mut().flat_map(|p| p.open.iter_mut()))
+        {
+            if let Some(path) = file.buffer.path.as_mut() {
+                if let Some(updated) = fs_ops::remap_path(path, from, to) {
+                    *path = updated;
+                }
+            }
+        }
+        for path in self.mru.iter_mut() {
+            if let Some(updated) = fs_ops::remap_path(path, from, to) {
+                *path = updated;
+            }
+        }
+        if let Some(path) = self.last_active_path.as_mut() {
+            if let Some(updated) = fs_ops::remap_path(path, from, to) {
+                *path = updated;
+            }
+        }
+        let expanded: Vec<PathBuf> = self.tree.open.iter().cloned().collect();
+        for path in expanded {
+            if let Some(updated) = fs_ops::remap_path(&path, from, to) {
+                self.tree.open.remove(&path);
+                self.tree.open.insert(updated);
+            }
+        }
+        self.closed_tabs = self
+            .closed_tabs
+            .drain(..)
+            .map(|(path, pos)| (fs_ops::remap_path(&path, from, to).unwrap_or(path), pos))
+            .collect();
+        if self.switcher.open {
+            self.switcher.open = false;
+            self.switcher.order.clear();
+            self.switcher_paths.clear();
+        }
+        self.remember_open_files();
+    }
+
+    fn open_compare(&mut self, left: PathBuf, right: PathBuf) {
+        let root = self.workspace.clone();
+        match (fs_ops::read_text(&left), fs_ops::read_text(&right)) {
+            (Ok(a), Ok(b)) => {
+                let rel = |p: &std::path::Path| {
+                    root.as_ref()
+                        .and_then(|r| p.strip_prefix(r).ok())
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|| p.to_string_lossy().replace('\\', "/"))
+                };
+                self.compare =
+                    crate::ui::diff_view::CompareState::build(rel(&left), rel(&right), &a, &b);
+            }
+            (Err(e), _) | (_, Err(e)) => self.toast(e, true),
         }
     }
 
@@ -6002,6 +6378,253 @@ _Exported from OxiCode_
             });
         if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.diff_view = None;
+        }
+    }
+
+    fn move_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some((from, to_dir)) = self.move_confirm.clone() else {
+            return;
+        };
+        let name = from
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| from.display().to_string());
+        let folder = to_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| to_dir.display().to_string());
+        let screen = ctx.content_rect();
+        let width = 380.0f32.min(screen.width() - 40.0);
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Area::new(Id::unique("move-confirm-scrim"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+                if resp.clicked() {
+                    cancel = true;
+                }
+            });
+        egui::Area::new(Id::unique("move-confirm"))
+            .order(crate::ui::MODAL_ORDER)
+            .fixed_pos(pos2(
+                screen.center().x - width / 2.0,
+                screen.center().y - 86.0,
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::active().surface)
+                    .stroke(Stroke::new(1.0, theme::active().border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .inner_margin(Margin::same(space::L as i8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 18],
+                        blur: 44,
+                        spread: 0,
+                        color: Color32::from_black_alpha(190),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(width - 32.0);
+                        ui.label(
+                            RichText::new("Replace existing item?")
+                                .font(theme::ui_medium(13.5))
+                                .color(theme::active().text),
+                        );
+                        ui.add_space(space::S);
+                        ui.label(
+                            RichText::new(format!(
+                                "“{name}” already exists in “{folder}”. Moving it here replaces the existing item."
+                            ))
+                            .size(11.5)
+                            .color(theme::active().text_dim),
+                        );
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            cancel = true;
+                        }
+                        ui.add_space(space::L);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let button = egui::Button::new(
+                                    RichText::new("Replace").size(12.0).color(Color32::WHITE),
+                                )
+                                .fill(theme::active().red)
+                                .corner_radius(CornerRadius::same(space::RADIUS_M))
+                                .min_size(vec2(76.0, 28.0));
+                                if ui.add(button).clicked() {
+                                    confirm = true;
+                                }
+                                ui.add_space(space::XS);
+                                if crate::ui::secondary_button(ui, "Cancel", theme::active()).clicked()
+                                {
+                                    cancel = true;
+                                }
+                            });
+                        });
+                    });
+            });
+        if confirm && !cancel {
+            self.move_confirm = None;
+            self.apply_move(from, to_dir, true);
+        } else if cancel {
+            self.move_confirm = None;
+        }
+    }
+
+    fn compare_pick_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut pick) = self.compare_pick.take() else {
+            return;
+        };
+        let root = self.workspace.clone();
+        let source_rel = self.rel_key(&pick.source);
+        let source_name = pick
+            .source
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| source_rel.clone());
+        let q = pick.query.trim().to_lowercase();
+        let mut matches: Vec<&String> = pick
+            .files
+            .iter()
+            .filter(|f| {
+                if q.is_empty() {
+                    return true;
+                }
+                f.to_lowercase().contains(&q) || crate::util::fuzzy_score(&q, f).is_some()
+            })
+            .collect();
+        if !q.is_empty() {
+            matches.sort_by_key(|f| {
+                let lower = f.to_lowercase();
+                let exact = if lower.contains(&q) { 0 } else { 1 };
+                (exact, lower)
+            });
+        }
+        let shown: Vec<String> = matches.into_iter().take(80).cloned().collect();
+        pick.selected = pick.selected.min(shown.len().saturating_sub(1));
+        let mut chosen: Option<String> = None;
+        let mut close = false;
+        let screen = ctx.content_rect();
+        let width = 460.0f32.min(screen.width() - 40.0);
+        egui::Area::new(Id::unique("compare-pick-scrim"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        egui::Area::new(Id::unique("compare-pick"))
+            .order(crate::ui::MODAL_ORDER)
+            .fixed_pos(pos2(
+                screen.center().x - width / 2.0,
+                (screen.center().y - 190.0).max(screen.top() + 30.0),
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::active().surface)
+                    .stroke(Stroke::new(1.0, theme::active().border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .inner_margin(Margin::same(space::M as i8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 14],
+                        blur: 36,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(width - 24.0);
+                        ui.label(
+                            RichText::new(format!("Compare “{source_name}” with…"))
+                                .font(theme::ui_medium(13.0))
+                                .color(theme::active().text),
+                        );
+                        ui.add_space(space::S);
+                        let edit = crate::ui::field(
+                            ui,
+                            ui.available_width(),
+                            &mut pick.query,
+                            crate::ui::Field::new("compare-pick-query", 12.5, theme::active())
+                                .hint("Search workspace files…"),
+                            theme::active(),
+                        );
+                        edit.request_focus();
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
+                        let down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        if esc {
+                            close = true;
+                        }
+                        if up && !shown.is_empty() {
+                            pick.selected = (pick.selected + shown.len() - 1) % shown.len();
+                        }
+                        if down && !shown.is_empty() {
+                            pick.selected = (pick.selected + 1) % shown.len();
+                        }
+                        if enter && !shown.is_empty() {
+                            chosen = Some(shown[pick.selected].clone());
+                        }
+                        ui.add_space(space::XS);
+                        if shown.is_empty() {
+                            ui.label(
+                                RichText::new("No matching files")
+                                    .size(11.5)
+                                    .color(theme::active().text_faint),
+                            );
+                        }
+                        crate::ui::vscroll(ui, "compare-pick-list")
+                            .max_height(260.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (idx, rel) in shown.iter().enumerate() {
+                                    let selected = idx == pick.selected;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 24.0),
+                                        Sense::click(),
+                                    );
+                                    if selected || resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(4),
+                                            if selected {
+                                                theme::active().accent_soft
+                                            } else {
+                                                theme::active().wash(10)
+                                            },
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        pos2(rect.left() + 8.0, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        rel,
+                                        theme::ui_font(12.0),
+                                        if selected {
+                                            theme::active().text
+                                        } else {
+                                            theme::active().text_dim
+                                        },
+                                    );
+                                    if resp.clicked() {
+                                        chosen = Some(rel.clone());
+                                    }
+                                }
+                            });
+                    });
+            });
+        if let Some(rel) = chosen {
+            if let Some(root) = root {
+                self.open_compare(pick.source.clone(), root.join(rel));
+            }
+            return;
+        }
+        if !close {
+            self.compare_pick = Some(pick);
         }
     }
 
@@ -6861,9 +7484,14 @@ impl eframe::App for OxiApp {
             self.applied_font = self.settings.mono_size;
             self.applied_scale = self.settings.ui_scale;
         }
+        self.track_mru();
         // Settings lives in the editor area like a VS Code settings tab, so
         // the ordinary shortcuts (panels, tabs, save) stay live while it is up.
-        if !self.palette.open && self.fs_prompt.is_none() {
+        if !self.palette.open
+            && self.fs_prompt.is_none()
+            && self.move_confirm.is_none()
+            && self.compare_pick.is_none()
+        {
             self.handle_shortcuts(&ctx);
         }
         if let Some(on) = self.want_fullscreen.take() {
@@ -7052,6 +7680,48 @@ impl eframe::App for OxiApp {
             )
             .show(ui, |ui| self.editor_area(ui));
 
+        // Drop indicator for a tab dragged onto a split edge.
+        if let Some(side) = self.split_drop {
+            let r = self.editor_rect;
+            if r.width() > 20.0 && r.height() > 20.0 {
+                let w = (r.width() * 0.42).clamp(120.0, 320.0);
+                let rect = match side {
+                    palette::SplitSide::Left => {
+                        egui::Rect::from_min_max(r.min, pos2(r.left() + w, r.bottom()))
+                    }
+                    palette::SplitSide::Right => {
+                        egui::Rect::from_min_max(pos2(r.right() - w, r.top()), r.max)
+                    }
+                };
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    Order::Foreground,
+                    Id::unique("tab-split-drop"),
+                ));
+                painter.rect_filled(
+                    rect,
+                    0.0,
+                    theme::active().accent.gamma_multiply(0.22),
+                );
+                painter.rect_stroke(
+                    rect,
+                    0.0,
+                    Stroke::new(1.5, theme::active().accent),
+                    egui::StrokeKind::Inside,
+                );
+                let label = match side {
+                    palette::SplitSide::Left => "Split left",
+                    palette::SplitSide::Right => "Split right",
+                };
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    theme::ui_medium(12.0),
+                    theme::active().accent_text,
+                );
+            }
+        }
+
         // Splitter strips sit above the editor so a drag on the boundary resizes
         // the panel instead of selecting text.
         let mut strips: Vec<(&str, egui::Rect, DragEdge, egui::CursorIcon)> = Vec::new();
@@ -7102,6 +7772,10 @@ impl eframe::App for OxiApp {
         }
 
         self.handle_palette(&ctx);
+        palette::show_switcher(&ctx, &self.switcher, theme::active());
+        self.compare_pick_modal(&ctx);
+        self.move_confirm_modal(&ctx);
+        crate::ui::diff_view::show(&ctx, &mut self.compare, theme::active());
         self.modals(&ctx);
         if (self.pending_discard.is_some() || self.diff_view.is_some())
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
