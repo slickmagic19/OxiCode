@@ -493,9 +493,17 @@ impl OxiApp {
             last_terminal_rect: egui::Rect::NOTHING,
         };
 
-        let restore_root = app.settings.initial_folder();
-        let restore_files = app.settings.open_files.clone();
-        let restore_active = app.settings.active_file.clone();
+        let session = if app.settings.restore_session {
+            crate::config::Session::load()
+        } else {
+            crate::config::Session::default()
+        };
+        let restore_root = session
+            .folder
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| app.settings.initial_folder());
         if terminal_visible {
             let cwd = restore_root
                 .clone()
@@ -505,34 +513,66 @@ impl OxiApp {
         }
         if let Some(root) = restore_root {
             app.set_workspace(root, false);
-            for rel in restore_files {
-                let path = app.workspace.clone().unwrap_or_default().join(&rel);
-                if path.is_file() {
-                    app.open_file(path, None, None);
+            if let Some(ws) = app.workspace.clone() {
+                // The session file is written on every exit; older installs
+                // only have the tab list the settings file used to keep.
+                let session_matches = app.settings.restore_session
+                    && session
+                        .folder
+                        .as_deref()
+                        .is_some_and(|folder| std::path::Path::new(folder) == ws.as_path());
+                let (files, active, cursor, split_open, split_file) =
+                    if !app.settings.restore_session {
+                        (Vec::new(), None, None, false, None)
+                    } else if session_matches {
+                        (
+                            session.open_files.clone(),
+                            session.active_file.clone(),
+                            session.cursor,
+                            session.split_open,
+                            session.split_file.clone(),
+                        )
+                    } else {
+                        (
+                            app.settings.open_files.clone(),
+                            app.settings.active_file.clone(),
+                            None,
+                            app.settings.split_open,
+                            app.settings.split_file.clone(),
+                        )
+                    };
+                for rel in files {
+                    let path = ws.join(&rel);
+                    if path.is_file() {
+                        app.open_file(path, None, None);
+                    }
                 }
-            }
-            if let Some(rel) = restore_active {
-                if let Some(root) = app.workspace.clone() {
-                    let path = root.join(rel);
+                if let Some(rel) = active {
+                    let path = ws.join(&rel);
                     if let Some(i) = app
                         .open
                         .iter()
                         .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
                     {
                         app.active = Some(i);
+                        if let Some(cursor) = cursor {
+                            if cursor.line > 0 {
+                                app.goto(i, cursor.line, cursor.col.max(1));
+                            }
+                        }
                     }
                 }
-            }
-            if app.settings.split_open {
-                if let Some(rel) = app.settings.split_file.clone() {
-                    let path = app.workspace.clone().unwrap_or_default().join(&rel);
-                    if path.is_file()
-                        && app
-                            .open
-                            .iter()
-                            .all(|f| f.buffer.path.as_deref() != Some(path.as_path()))
-                    {
-                        app.open_file_second(path);
+                if split_open {
+                    if let Some(rel) = split_file {
+                        let path = ws.join(&rel);
+                        if path.is_file()
+                            && app
+                                .open
+                                .iter()
+                                .all(|f| f.buffer.path.as_deref() != Some(path.as_path()))
+                        {
+                            app.open_file_second(path);
+                        }
                     }
                 }
             }
@@ -1158,6 +1198,7 @@ _Exported from OxiCode_
         }
         self.settings.caret = map;
         self.save_user_settings();
+        self.save_session_snapshot();
         self.caret_dirty_at = None;
     }
 
@@ -1223,6 +1264,7 @@ _Exported from OxiCode_
         self.settings.split_open = open;
         self.settings.split_file = file;
         self.save_user_settings();
+        self.save_session_snapshot();
     }
 
     fn remember_open_files(&mut self) {
@@ -1249,6 +1291,49 @@ _Exported from OxiCode_
                     .unwrap_or_else(|_| p.to_string_lossy().to_string())
             });
         self.save_user_settings();
+        self.save_session_snapshot();
+    }
+
+    /// Snapshot the open tabs, active file and caret into `session.json`.
+    fn save_session_snapshot(&mut self) {
+        self.session_snapshot().save();
+    }
+
+    fn session_snapshot(&self) -> crate::config::Session {
+        let mut session = crate::config::Session {
+            folder: self
+                .workspace
+                .as_ref()
+                .map(|root| root.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        session.open_files = self
+            .open
+            .iter()
+            .filter_map(|file| file.buffer.path.as_ref())
+            .map(|path| self.rel_key(path))
+            .collect();
+        let active = self.active.and_then(|idx| self.open.get(idx));
+        session.active_file = active
+            .and_then(|file| file.buffer.path.as_ref())
+            .map(|path| self.rel_key(path));
+        session.cursor = active
+            .filter(|file| file.buffer.path.is_some())
+            .map(|file| crate::config::SessionCursor {
+                line: file.buffer.cursor.line + 1,
+                col: file.buffer.cursor.col + 1,
+            });
+        if let Some(pane) = self.second.as_ref() {
+            let idx = pane
+                .active
+                .or(if pane.open.is_empty() { None } else { Some(0) });
+            session.split_open = !pane.open.is_empty() || pane.active.is_some();
+            session.split_file = idx
+                .and_then(|i| pane.open.get(i))
+                .and_then(|file| file.buffer.path.as_ref())
+                .map(|path| self.rel_key(path));
+        }
+        session
     }
 
     fn save_tab(&mut self, idx: usize) -> bool {
@@ -2054,11 +2139,16 @@ _Exported from OxiCode_
         }
     }
 
-    /// Consumes a global Alt+key shortcut from this frame's input. Windows
-    /// still emits the letter as `Event::Text` while Alt is held, so the
-    /// character right after the key is dropped too and never reaches the
-    /// editor buffer.
-    fn consume_alt_shortcut(ctx: &egui::Context, key: egui::Key) -> bool {
+    /// Consumes a global shortcut from this frame's input. Windows still
+    /// emits the letter as `Event::Text` while Alt is held, so the character
+    /// right after the key is dropped too and never reaches the editor buffer.
+    fn consume_shortcut(
+        ctx: &egui::Context,
+        key: egui::Key,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> bool {
         ctx.input_mut(|i| {
             let mut fired = false;
             let mut eat_text = false;
@@ -2068,9 +2158,13 @@ _Exported from OxiCode_
                     pressed: true,
                     modifiers,
                     ..
-                } if *k == key && modifiers.alt && !modifiers.command && !modifiers.ctrl => {
+                } if *k == key
+                    && modifiers.command == ctrl
+                    && modifiers.shift == shift
+                    && modifiers.alt == alt =>
+                {
                     fired = true;
-                    eat_text = true;
+                    eat_text = alt;
                     false
                 }
                 egui::Event::Text(text) if eat_text && text.chars().count() == 1 => {
@@ -2087,9 +2181,22 @@ _Exported from OxiCode_
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // While the settings page waits for a new chord, the key press
+        // belongs to the rebind control.
+        if settings_view::capturing(ctx) {
+            return;
+        }
         let (cmd, shift, alt) =
             ctx.input(|i| (i.modifiers.command, i.modifiers.shift, i.modifiers.alt));
         let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
+        let keys = crate::keymap::Keymap::from_settings(&self.settings);
+        let hit = |id: &str| keys.hit(id, cmd, shift, alt, |key| pressed(key));
+        let consume = |id: &str| match keys.chord(id) {
+            Some(chord) => {
+                Self::consume_shortcut(ctx, chord.key, chord.ctrl, chord.shift, chord.alt)
+            }
+            None => false,
+        };
 
         // VS Code's two-key chords: Ctrl+K arms the sequence, and whatever is
         // pressed next is consumed here so it cannot fire its own shortcut.
@@ -2105,11 +2212,11 @@ _Exported from OxiCode_
                 _ => None,
             })
         });
-        if alt && !cmd && pressed(egui::Key::ArrowLeft) {
+        if hit("nav_back") {
             self.nav_history(false);
             return;
         }
-        if alt && !cmd && pressed(egui::Key::ArrowRight) {
+        if hit("nav_forward") {
             self.nav_history(true);
             return;
         }
@@ -2140,12 +2247,11 @@ _Exported from OxiCode_
                 self.chord_at = None;
             }
         }
-        if pressed(egui::Key::F12) {
-            if shift {
-                self.find_references();
-            } else {
-                self.goto_definition();
-            }
+        if hit("find_references") {
+            self.find_references();
+        }
+        if hit("goto_definition") {
+            self.goto_definition();
         }
         if self.api_open
             && !ctx.egui_wants_keyboard_input()
@@ -2153,35 +2259,35 @@ _Exported from OxiCode_
         {
             self.api_open = false;
         }
-        if alt && shift && Self::consume_alt_shortcut(ctx, egui::Key::F) {
+        if consume("format_document") {
             self.format_active();
         }
-        if cmd && pressed(egui::Key::T) {
+        if hit("workspace_symbols") {
             self.open_palette(PaletteMode::Workspace);
-        } else if cmd && shift && pressed(egui::Key::O) {
+        } else if hit("go_to_symbol") {
             self.open_palette(PaletteMode::Symbols);
-        } else if (cmd && shift && pressed(egui::Key::P)) || pressed(egui::Key::F1) {
+        } else if hit("command_palette") || pressed(egui::Key::F1) {
             self.open_palette(PaletteMode::Commands);
-        } else if cmd && pressed(egui::Key::P) {
+        } else if hit("quick_open") {
             self.open_palette(PaletteMode::Files);
         }
-        if cmd && shift && pressed(egui::Key::F) {
+        if hit("workspace_search") {
             self.sidebar_open = true;
             self.sidebar_view = SidebarView::Search;
             self.search.focus = true;
         }
-        if cmd && shift && pressed(egui::Key::E) {
+        if hit("explorer") {
             self.sidebar_open = true;
             self.set_sidebar_view(SidebarView::Files);
         }
-        if cmd && shift && pressed(egui::Key::G) {
+        if hit("git_view") {
             self.sidebar_open = true;
             self.set_sidebar_view(SidebarView::Git);
         }
-        if cmd && shift && pressed(egui::Key::A) {
+        if hit("api_panel") {
             self.api_open = !self.api_open;
         }
-        if cmd && pressed(egui::Key::Backslash) {
+        if hit("split_editor") {
             self.toggle_split();
         }
         if cmd && pressed(egui::Key::Num1) && self.second.is_some() && self.open_on_right {
@@ -2190,67 +2296,71 @@ _Exported from OxiCode_
         if cmd && pressed(egui::Key::Num2) && self.second.is_some() && !self.open_on_right {
             self.focus_second();
         }
-        if cmd && shift && pressed(egui::Key::T) {
+        if hit("reopen_closed") {
             self.reopen_closed();
         }
-        if cmd && alt && pressed(egui::Key::S) {
+        if hit("save_all") {
             self.save_all();
         }
-        if cmd && !shift && pressed(egui::Key::G) {
+        if hit("go_to_line") {
             self.goto = Some(String::new());
         }
-        if cmd && (pressed(egui::Key::Equals) || pressed(egui::Key::Plus)) {
+        if hit("zoom_in") {
             self.zoom_font(1.0);
         }
-        if cmd && pressed(egui::Key::Minus) {
+        if hit("zoom_out") {
             self.zoom_font(-1.0);
         }
-        if cmd && pressed(egui::Key::Num0) {
+        if hit("reset_zoom") {
             self.zoom_font(-1000.0);
         }
-        if cmd && !shift && pressed(egui::Key::O) {
+        if hit("open_folder") {
             self.choose_folder();
         }
-        if cmd && shift && pressed(egui::Key::S) {
+        if hit("save_as") {
             self.save_as_active();
         }
-        if cmd && !shift && pressed(egui::Key::N) {
+        if hit("new_file") {
             self.new_untitled();
         }
-        if pressed(egui::Key::F11) {
+        if hit("toggle_fullscreen") {
             self.toggle_fullscreen();
         }
-        if cmd && pressed(egui::Key::B) {
+        if hit("toggle_sidebar") {
             self.sidebar_open = !self.sidebar_open;
         }
-        if cmd && pressed(egui::Key::Backtick) {
+        if hit("toggle_terminal") {
             self.toggle_terminal();
         }
-        if cmd && pressed(egui::Key::J) {
+        if hit("toggle_agent") {
             self.agent_open = !self.agent_open;
         }
-        if cmd && pressed(egui::Key::Comma) {
+        if hit("settings") {
             self.settings_open = true;
         }
-        if Self::consume_alt_shortcut(ctx, egui::Key::Z) {
+        if consume("word_wrap") {
             self.toggle_word_wrap();
         }
-        if cmd && pressed(egui::Key::W) && self.active.is_some() {
+        if hit("close_tab") && self.active.is_some() {
             if let Some(idx) = self.active {
                 self.request_close(idx);
             }
         }
-        if cmd && pressed(egui::Key::S) {
+        if hit("save") {
             self.save_active();
         }
         if cmd && alt && pressed(egui::Key::N) {
             self.agent_open = true;
             self.agent_cmd.send(Cmd::NewSession);
         }
-        if cmd && pressed(egui::Key::Tab) && self.open.len() > 1 {
+        if hit("next_tab") && self.open.len() > 1 {
             if let Some(idx) = self.active {
-                let step = if shift { self.open.len() - 1 } else { 1 };
-                self.active = Some((idx + step) % self.open.len());
+                self.active = Some((idx + 1) % self.open.len());
+            }
+        }
+        if hit("prev_tab") && self.open.len() > 1 {
+            if let Some(idx) = self.active {
+                self.active = Some((idx + self.open.len() - 1) % self.open.len());
             }
         }
         if cmd && pressed(egui::Key::PageDown) && self.open.len() > 1 {
@@ -6681,6 +6791,7 @@ impl eframe::App for OxiApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.terminal.close();
         crate::recovery::clear();
+        self.save_session_snapshot();
         self.save_user_settings();
         self.agent_cmd.send(Cmd::Shutdown);
         // Leave nothing of ours running: give the worker a moment to close the
@@ -7149,7 +7260,9 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| {
-            if shortcuts && super::OxiApp::consume_alt_shortcut(ui.ctx(), egui::Key::Z) {
+            if shortcuts
+                && super::OxiApp::consume_shortcut(ui.ctx(), egui::Key::Z, false, false, true)
+            {
                 *wrap = !*wrap;
             }
             let _ = crate::ui::editor_view::show(ui, file, &theme, &style);
