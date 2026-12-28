@@ -834,6 +834,8 @@ impl Worker {
     }
 
     fn sign_out(&mut self) {
+        self.signin_bin = None;
+        self.signin_until = None;
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1658,6 +1660,18 @@ mod tests {
 
     fn prior_turn() -> Message {
         msg("m1", "user", vec![text_part("earlier")], None)
+    }
+
+    #[test]
+    fn sign_out_cancels_a_pending_device_sign_in() {
+        let (ev, _) = channel::<Ev>();
+        let (notices, _) = channel::<crate::notify::Notice>();
+        let mut worker = Worker::new(ev, notices);
+        worker.signin_bin = Some(std::path::PathBuf::from("kilo"));
+        worker.signin_until = Some(Instant::now() + Duration::from_secs(60));
+        worker.sign_out();
+        assert!(worker.signin_bin.is_none());
+        assert!(worker.signin_until.is_none());
     }
 
     #[test]

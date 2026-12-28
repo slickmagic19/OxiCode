@@ -6010,9 +6010,15 @@ _Exported from OxiCode_
                     .unwrap_or_else(|| crate::update::releases_page(crate::update::REPO));
                 crate::update::open_url(&url);
             }
-            if action.sign_in {
-                self.agent.signin.waiting = true;
-                self.agent.signin.error = None;
+            if action.sign_in || action.sign_in_again {
+                if action.sign_in_again {
+                    self.agent_cmd.send(Cmd::SignOut);
+                    self.agent.profile = None;
+                }
+                self.agent.signin = crate::agent::types::SignInState {
+                    waiting: true,
+                    ..Default::default()
+                };
                 self.agent_cmd.send(Cmd::SignIn);
                 self.settings_open = false;
                 self.agent_open = true;
@@ -6020,6 +6026,7 @@ _Exported from OxiCode_
             if action.sign_out {
                 self.agent_cmd.send(Cmd::SignOut);
                 self.agent.profile = None;
+                self.agent.signin = crate::agent::types::SignInState::default();
                 self.agent_open = true;
                 self.toast("Signed out of Kilo Code", false);
             }
