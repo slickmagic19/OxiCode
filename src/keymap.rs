@@ -462,6 +462,70 @@ pub const ACTIONS: &[Action] = &[
         category: "Agent",
         default: "Ctrl+Alt+Shift+K",
     },
+    // Extras wired to palette commands
+    Action {
+        id: "format_selection",
+        title: "Format Selection",
+        desc: "Format the selected code with the language formatter.",
+        category: "Editor",
+        default: "Ctrl+K Ctrl+F",
+    },
+    Action {
+        id: "run_lint",
+        title: "Lint Workspace",
+        desc: "Lint the workspace and show problems.",
+        category: "Testing",
+        default: "Ctrl+Shift+L",
+    },
+    Action {
+        id: "find_in_terminal",
+        title: "Find in Terminal",
+        desc: "Search the focused terminal scrollback.",
+        category: "Terminal",
+        default: "Ctrl+Shift+K",
+    },
+    Action {
+        id: "toggle_inline_changes",
+        title: "Toggle Inline Changes",
+        desc: "Show or hide working-tree diff markers in the editor.",
+        category: "Git",
+        default: "Ctrl+Alt+I",
+    },
+    Action {
+        id: "stash_changes",
+        title: "Stash Changes",
+        desc: "Stash the working tree changes.",
+        category: "Git",
+        default: "Ctrl+Shift+Alt+S",
+    },
+    Action {
+        id: "pop_stash",
+        title: "Pop Latest Stash",
+        desc: "Restore the latest stash.",
+        category: "Git",
+        default: "Ctrl+Shift+Alt+P",
+    },
+    Action {
+        id: "debug_step_into",
+        title: "Step Into",
+        desc: "Step into the call on the current line.",
+        category: "Debug",
+        default: "Ctrl+F11",
+    },
+    Action {
+        id: "debug_pause",
+        title: "Pause Debugger",
+        desc: "Pause the running debuggee.",
+        category: "Debug",
+        default: "Ctrl+Shift+F5",
+    },
+    Action {
+        id: "manage_prompt_templates",
+        title: "Manage Prompt Templates",
+        desc: "Create and edit agent prompt templates.",
+        category: "Agent",
+        default: "Ctrl+Alt+P",
+    },
     // Testing
     Action {
         id: "run_test_at_cursor",
@@ -476,6 +540,7 @@ pub const ACTIONS: &[Action] = &[
         desc: "Run the workspace test suite.",
         category: "Testing",
         default: "Ctrl+Shift+Alt+R",
+    },
     // Debug
     Action {
         id: "toggle_breakpoint",
@@ -568,6 +633,22 @@ pub fn action_id_for_command(cmd: crate::ui::palette::Command) -> &'static str {
         C::RunAllTests => "run_all_tests",
         C::ToggleGhostText => "toggle_ghost_text",
         C::SuggestCompletion => "suggest_completion",
+        C::FormatSelection => "format_selection",
+        C::RunLint => "run_lint",
+        C::SplitTerminal => "split_terminal",
+        C::FindInTerminal => "find_in_terminal",
+        C::ToggleInlineChanges => "toggle_inline_changes",
+        C::StashChanges => "stash_changes",
+        C::PopStash => "pop_stash",
+        C::DebugStart => "debug_start",
+        C::DebugContinue => "debug_start",
+        C::DebugStepOver => "debug_step_over",
+        C::DebugStepInto => "debug_step_into",
+        C::DebugStepOut => "debug_step_out",
+        C::DebugPause => "debug_pause",
+        C::DebugStop => "debug_stop",
+        C::ToggleBreakpoint => "toggle_breakpoint",
+        C::ManagePromptTemplates => "manage_prompt_templates",
     }
 }
 
