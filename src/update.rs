@@ -216,27 +216,73 @@ fn update_dir() -> PathBuf {
     base.join("OxiCode").join("updates")
 }
 
+/// The file name a build is staged and installed under.
+pub fn versioned_exe_name(version: &str) -> String {
+    format!("OxiCode-{version}-windows-x64.exe")
+}
+
+/// The version encoded in a staged build's file name, accepting both the
+/// current `OxiCode-<version>-windows-x64.exe` and builds staged by older
+/// releases as `OxiCode-<version>.exe`.
+pub fn staged_version(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix("OxiCode-")?.strip_suffix(".exe")?;
+    let version = rest.strip_suffix("-windows-x64").unwrap_or(rest);
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+/// Where the updated build lands for a running executable at `exe`.
+///
+/// A portable release named `OxiCode-<old>-windows-x64.exe` is replaced by the
+/// new version's file name beside it, so the folder always shows which build is
+/// installed. Any other name (a dev build, or a copy the person renamed) is
+/// their own choice, so it is updated in place under the same name.
+pub fn installed_exe_path(exe: &Path, staged: &Path) -> PathBuf {
+    let Some(version) = staged_version(staged) else {
+        return exe.to_path_buf();
+    };
+    let versioned = exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("OxiCode-"))
+        .and_then(|name| name.strip_suffix(".exe"))
+        .map(|rest| rest.ends_with("-windows-x64"))
+        .unwrap_or(false);
+    if versioned {
+        exe.with_file_name(versioned_exe_name(&version))
+    } else {
+        exe.to_path_buf()
+    }
+}
+
 /// Write the downloaded build next to nothing the app needs, ready to swap in.
 pub fn stage(bytes: &[u8], version: &str) -> Result<PathBuf, String> {
     let dir = update_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
-    let path = dir.join(format!("OxiCode-{version}.exe"));
+    let path = dir.join(versioned_exe_name(version));
     std::fs::write(&path, bytes).map_err(|e| format!("Could not save the update: {e}"))?;
     Ok(path)
 }
 
 /// Windows cannot replace a running executable, so a detached helper waits for
 /// this process to exit, swaps the files and starts the new build.
+///
+/// `$target` is where the new build lands: the new version's file name beside
+/// `$exe` for a versioned portable build, otherwise `$exe` itself. A failed
+/// swap puts `$backup` back at `$exe` and relaunches it under its old name.
 pub fn install_script(exe: &Path, staged: &Path, pid: u32, ack: &Path) -> String {
+    let target = installed_exe_path(exe, staged);
     let exe = escape(&exe.display().to_string());
     let staged = escape(&staged.display().to_string());
+    let target = escape(&target.display().to_string());
     let ack = escape(&ack.display().to_string());
     format!(
         "$ErrorActionPreference = 'SilentlyContinue'\r\n\
          'ready' | Out-File -Encoding ascii -LiteralPath '{ack}'\r\n\
          $exe = '{exe}'\r\n\
          $staged = '{staged}'\r\n\
+         $target = '{target}'\r\n\
          $backup = \"$exe.old\"\r\n\
          $deadline = (Get-Date).AddSeconds(120)\r\n\
          while ((Get-Process -Id {pid} -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {{ Start-Sleep -Milliseconds 250 }}\r\n\
@@ -245,13 +291,15 @@ pub fn install_script(exe: &Path, staged: &Path, pid: u32, ack: &Path) -> String
          \x20 try {{ Move-Item -LiteralPath $exe -Destination $backup -Force -ErrorAction Stop; $swapped = $true; break }} catch {{ Start-Sleep -Milliseconds 250 }}\r\n\
          }}\r\n\
          if ($swapped) {{\r\n\
-         \x20 try {{ Move-Item -LiteralPath $staged -Destination $exe -Force -ErrorAction Stop }}\r\n\
+         \x20 try {{ Move-Item -LiteralPath $staged -Destination $target -Force -ErrorAction Stop }}\r\n\
          \x20 catch {{ Move-Item -LiteralPath $backup -Destination $exe -Force; $swapped = $false }}\r\n\
          }}\r\n\
          # Restart the editor either way: a failed swap must never leave the
          # person with no window and no build to launch.
+         $launch = $exe\r\n\
+         if ($swapped) {{ $launch = $target }}\r\n\
          for ($i = 0; $i -lt 20; $i++) {{\r\n\
-         \x20 try {{ Start-Process -FilePath $exe -ErrorAction Stop; break }} catch {{ Start-Sleep -Milliseconds 500 }}\r\n\
+         \x20 try {{ Start-Process -FilePath $launch -ErrorAction Stop; break }} catch {{ Start-Sleep -Milliseconds 500 }}\r\n\
          }}\r\n\
          if ($swapped) {{\r\n\
          \x20 Start-Sleep -Seconds 3\r\n\
@@ -482,24 +530,18 @@ impl Updater {
         let mut best: Option<(String, PathBuf)> = None;
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            let Some(version) = staged_version(&path) else {
                 continue;
             };
-            let Some(version) = name
-                .strip_prefix("OxiCode-")
-                .and_then(|n| n.strip_suffix(".exe"))
-            else {
-                continue;
-            };
-            if !is_newer(version, current_version()) {
+            if !is_newer(&version, current_version()) {
                 continue;
             }
             let newer = best
                 .as_ref()
-                .map(|(v, _)| is_newer(version, v))
+                .map(|(v, _)| is_newer(&version, v))
                 .unwrap_or(true);
             if newer {
-                best = Some((version.to_string(), path));
+                best = Some((version, path));
             }
         }
         if let Some((version, path)) = best {
@@ -711,14 +753,95 @@ mod tests {
         );
         assert!(script.contains("Get-Process -Id 4242"));
         assert!(script.contains("$exe = 'C:/apps/OxiCode.exe'"));
-        assert!(script.contains("Move-Item -LiteralPath $staged -Destination $exe"));
-        assert!(script.contains("Start-Process -FilePath $exe"));
+        assert!(script.contains("$target = 'C:/apps/OxiCode.exe'"));
+        assert!(script.contains("Move-Item -LiteralPath $staged -Destination $target"));
+        assert!(script.contains("Start-Process -FilePath $launch"));
         assert!(script.contains("Remove-Item -LiteralPath $backup -Force"));
         assert!(script.contains("'ready' | Out-File"));
         assert!(script.contains("oxicode-update-4242.ack"));
         // A failed swap still relaunches the build the person already had.
         assert!(script.contains("Restart the editor either way"));
         assert!(script.contains("Remove-Item -LiteralPath $staged -Force"));
+    }
+
+    #[test]
+    fn staged_builds_use_the_versioned_release_name() {
+        assert_eq!(versioned_exe_name("0.2.0"), "OxiCode-0.2.0-windows-x64.exe");
+        assert_eq!(
+            staged_version(Path::new("C:/tmp/OxiCode-0.2.0-windows-x64.exe")).as_deref(),
+            Some("0.2.0")
+        );
+        // Builds staged by earlier releases keep being recognized.
+        assert_eq!(
+            staged_version(Path::new("C:/tmp/OxiCode-0.2.0.exe")).as_deref(),
+            Some("0.2.0")
+        );
+        assert_eq!(staged_version(Path::new("C:/tmp/app-new.exe")), None);
+    }
+
+    #[test]
+    fn versioned_portable_builds_are_renamed_to_the_new_version() {
+        assert_eq!(
+            installed_exe_path(
+                Path::new("C:/apps/OxiCode-0.1.19-windows-x64.exe"),
+                Path::new("C:/tmp/OxiCode-0.1.22-windows-x64.exe"),
+            ),
+            PathBuf::from("C:/apps/OxiCode-0.1.22-windows-x64.exe")
+        );
+    }
+
+    #[test]
+    fn custom_named_builds_are_updated_in_place() {
+        assert_eq!(
+            installed_exe_path(
+                Path::new("C:/apps/MyEditor.exe"),
+                Path::new("C:/tmp/OxiCode-0.1.22-windows-x64.exe"),
+            ),
+            PathBuf::from("C:/apps/MyEditor.exe")
+        );
+        assert_eq!(
+            installed_exe_path(
+                Path::new("C:/dev/oxicode/target/release/oxicode.exe"),
+                Path::new("C:/tmp/OxiCode-0.1.22-windows-x64.exe"),
+            ),
+            PathBuf::from("C:/dev/oxicode/target/release/oxicode.exe")
+        );
+        // No version to derive means the swap stays in place.
+        assert_eq!(
+            installed_exe_path(
+                Path::new("C:/apps/OxiCode-0.1.19-windows-x64.exe"),
+                Path::new("C:/tmp/app-new.exe"),
+            ),
+            PathBuf::from("C:/apps/OxiCode-0.1.19-windows-x64.exe")
+        );
+    }
+
+    #[test]
+    fn install_script_launches_the_new_versioned_path() {
+        let script = install_script(
+            Path::new("C:/apps/OxiCode-0.1.19-windows-x64.exe"),
+            Path::new("C:/tmp/OxiCode-0.1.22-windows-x64.exe"),
+            4242,
+            Path::new("C:/tmp/oxicode-update-4242.ack"),
+        );
+        let line = |prefix: &str| {
+            script
+                .lines()
+                .find(|line| line.starts_with(prefix))
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(line("$exe = ").contains("OxiCode-0.1.19-windows-x64.exe"));
+        assert!(line("$target = ").contains("OxiCode-0.1.22-windows-x64.exe"));
+        assert!(!line("$target = ").contains("0.1.19"));
+        assert!(script.contains("Move-Item -LiteralPath $staged -Destination $target -Force"));
+        assert!(script.contains("if ($swapped) { $launch = $target }"));
+        assert!(script.contains("Start-Process -FilePath $launch"));
+        // A failed swap restores the old name and relaunches it.
+        assert!(script.contains(
+            "Move-Item -LiteralPath $backup -Destination $exe -Force; $swapped = $false"
+        ));
+        assert!(!line("$target = ").contains("0.1.19"));
     }
 
     fn ready_to_install() -> Updater {
@@ -800,8 +923,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oxicode-adopt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
-        std::fs::write(dir.join("OxiCode-9.9.9.exe"), b"newer").expect("write");
-        std::fs::write(dir.join("OxiCode-0.0.1.exe"), b"older").expect("write");
+        std::fs::write(dir.join("OxiCode-9.9.9-windows-x64.exe"), b"newer").expect("write");
+        std::fs::write(dir.join("OxiCode-0.0.1-windows-x64.exe"), b"older").expect("write");
         std::fs::write(dir.join("notes.txt"), b"junk").expect("write");
 
         let mut updater = Updater::new();
@@ -812,7 +935,7 @@ mod tests {
             .staged
             .as_ref()
             .expect("staged")
-            .ends_with("OxiCode-9.9.9.exe"));
+            .ends_with("OxiCode-9.9.9-windows-x64.exe"));
         assert_eq!(updater.release.as_ref().expect("release").version, "9.9.9");
 
         // A finished update is not overwritten by the scan.
@@ -826,7 +949,9 @@ mod tests {
     fn staged_build_lands_in_the_update_dir() {
         let path = stage(b"binary", "0.2.0").expect("stages");
         assert!(path.exists());
-        assert!(path.to_string_lossy().contains("OxiCode-0.2.0.exe"));
+        assert!(path
+            .to_string_lossy()
+            .ends_with("OxiCode-0.2.0-windows-x64.exe"));
         let _ = std::fs::remove_file(path);
     }
 }
