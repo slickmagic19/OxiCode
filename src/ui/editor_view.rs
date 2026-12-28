@@ -55,18 +55,13 @@ pub struct FoldState {
     dirty: bool,
 }
 
-fn indent_of(line: &str) -> usize {
-    line.chars().take_while(|c| *c == ' ' || *c == '\t').count()
-}
+use crate::ui::folding::{self, indent_of};
 
-/// Rainbow colours for nested brackets, cycled the way VS Code's setting does.
-fn bracket_color(depth: u16) -> Color32 {
-    const HUES: [Color32; 3] = [
-        Color32::from_rgb(0xff, 0xd7, 0x00),
-        Color32::from_rgb(0xda, 0x70, 0xd6),
-        Color32::from_rgb(0x51, 0xb6, 0xff),
-    ];
-    HUES[depth as usize % HUES.len()]
+/// Rainbow colours for nested brackets, cycled by nesting depth and taken
+/// from the active theme so light and dark both stay readable.
+fn bracket_color(theme: &Theme, depth: u16) -> Color32 {
+    let hues = [theme.syn_num, theme.syn_kw, theme.blue, theme.green];
+    hues[depth as usize % hues.len()]
 }
 
 /// Bracket positions on one line with the depth each sits at, plus the depth
@@ -142,7 +137,7 @@ impl FoldState {
             return;
         }
         self.rev = buffer.rev;
-        self.ranges = fold_ranges(buffer);
+        self.ranges = folding::fold_ranges(buffer);
         let ranges = self.ranges.clone();
         self.folded
             .retain(|start| ranges.iter().any(|(s, _)| s == start));
@@ -202,6 +197,26 @@ impl FoldState {
 
     pub fn is_folded(&self, line: usize) -> bool {
         self.folded.contains(&line)
+    }
+
+    /// Lines hidden under the folded opener at `line` (zero when not folded).
+    pub fn hidden_count(&self, line: usize) -> usize {
+        if !self.folded.contains(&line) {
+            return 0;
+        }
+        self.fold_at(line).map(|(s, e)| e - s).unwrap_or(0)
+    }
+
+    /// Innermost folded opener whose region hides `line`.
+    pub fn hiding_fold(&self, line: usize) -> Option<usize> {
+        if !self.hidden(line) {
+            return None;
+        }
+        self.folded
+            .iter()
+            .copied()
+            .filter(|s| self.fold_at(*s).is_some_and(|(a, b)| a < line && line <= b))
+            .max()
     }
 
     pub fn folded_lines(&self) -> Vec<usize> {
@@ -318,47 +333,6 @@ impl FoldState {
         self.rebuild_rows(count);
         self.dirty = true;
     }
-}
-
-/// Indentation-based fold ranges: a line opens a fold when the next non-blank
-/// line is indented further, and the fold runs to the last line of that block.
-fn fold_ranges(buffer: &Buffer) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let n = buffer.line_count();
-    if n < 2 {
-        return out;
-    }
-    let mut indent = Vec::with_capacity(n);
-    for i in 0..n {
-        indent.push(indent_of(buffer.line(i)));
-    }
-    for start in 0..n - 1 {
-        if buffer.line(start).trim().is_empty() {
-            continue;
-        }
-        let mut next = start + 1;
-        while next < n && buffer.line(next).trim().is_empty() {
-            next += 1;
-        }
-        if next >= n || indent[next] <= indent[start] {
-            continue;
-        }
-        let mut end = next;
-        let mut probe = next;
-        while probe < n {
-            if !buffer.line(probe).trim().is_empty() && indent[probe] <= indent[start] {
-                break;
-            }
-            if !buffer.line(probe).trim().is_empty() {
-                end = probe;
-            }
-            probe += 1;
-        }
-        if end > start {
-            out.push((start, end));
-        }
-    }
-    out
 }
 
 pub struct ViewState {
@@ -1216,6 +1190,26 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                         folded = true;
                     }
                 }
+                if !folded {
+                    if let Some(line) = fold_pill_at(
+                        ui,
+                        p,
+                        text_rect,
+                        view,
+                        buffer,
+                        spans,
+                        theme,
+                        &font,
+                        row_h,
+                        char_w,
+                        wrap.as_ref(),
+                        wrap_w,
+                    ) {
+                        view.folds.toggle(line);
+                        view.last_input = now;
+                        folded = true;
+                    }
+                }
                 if folded {
                     // The chevron handled this click.
                 } else if p.x > rect.right() - 16.0 && content_h > view_h {
@@ -2030,7 +2024,7 @@ fn paint_editor(
             if x < text_rect.left() - char_w || x > text_rect.right() {
                 continue;
             }
-            let color = bracket_color(depth);
+            let color = bracket_color(theme, depth);
             let galley = text_painter.layout_no_wrap(chars[col].to_string(), font.clone(), color);
             text_painter.galley(
                 pos2(x, cy + (line_h - galley.size().y) * 0.5),
@@ -2109,24 +2103,14 @@ fn paint_editor(
                 let chars = buffer.line_chars(line);
                 let map = char_map(&chars, 4);
                 let x = text_rect.left() + map[chars.len()] as f32 * char_w - view.scroll_x;
-                let badge = Rect::from_min_size(
-                    pos2(x + 6.0, cy + (line_h - 15.0) * 0.5),
-                    vec2(24.0, 15.0),
+                paint_fold_pill(
+                    &text_painter,
+                    pos2(x, cy),
+                    line_h,
+                    folds.hidden_count(line),
+                    style.font_size,
+                    theme,
                 );
-                text_painter.rect_filled(badge, CornerRadius::same(3), theme.surface_hi);
-                text_painter.rect_stroke(
-                    badge,
-                    CornerRadius::same(3),
-                    Stroke::new(1.0, theme.border_strong),
-                    egui::StrokeKind::Inside,
-                );
-                for i in 0..3 {
-                    text_painter.circle_filled(
-                        pos2(badge.center().x - 5.0 + i as f32 * 5.0, badge.center().y),
-                        1.5,
-                        theme.text_dim,
-                    );
-                }
             }
         }
     }
@@ -2393,7 +2377,6 @@ fn paint_wrapped(
             1.4,
         );
         if view.folds.is_folded(line) {
-            let chars = buffer.line_chars(line);
             let galley = line_galley(
                 ui.ctx(),
                 buffer,
@@ -2405,28 +2388,14 @@ fn paint_wrapped(
                 wrap_w,
                 char_w,
             );
-            let _ = chars;
-            let badge = Rect::from_min_size(
-                pos2(
-                    text_rect.left() + galley.size().x + 8.0,
-                    top + (row_h - 15.0) * 0.5,
-                ),
-                vec2(24.0, 15.0),
+            paint_fold_pill(
+                &painter,
+                pos2(text_rect.left() + galley.size().x, top),
+                row_h,
+                view.folds.hidden_count(line),
+                style.font_size,
+                theme,
             );
-            painter.rect_filled(badge, CornerRadius::same(3), theme.surface_hi);
-            painter.rect_stroke(
-                badge,
-                CornerRadius::same(3),
-                Stroke::new(1.0, theme.border_strong),
-                egui::StrokeKind::Inside,
-            );
-            for i in 0..3 {
-                painter.circle_filled(
-                    pos2(badge.center().x - 5.0 + i as f32 * 5.0, badge.center().y),
-                    1.5,
-                    theme.text_dim,
-                );
-            }
         }
     }
 
@@ -2763,7 +2732,7 @@ fn paint_wrapped(
         for (col, depth) in marks {
             let idx = map.get(col).copied().unwrap_or(0);
             let r = galley.pos_from_cursor(egui::text::CCursor::new(idx));
-            let color = bracket_color(depth);
+            let color = bracket_color(theme, depth);
             let glyph = text_painter.layout_no_wrap(chars[col].to_string(), font.clone(), color);
             text_painter.galley(
                 pos2(text_rect.left() + r.min.x, top + r.min.y),
@@ -2838,6 +2807,67 @@ fn paint_wrapped(
     }
 }
 
+/// The folded line whose `⋯ N lines` pill sits under the pointer, if any.
+#[allow(clippy::too_many_arguments)]
+fn fold_pill_at(
+    ui: &Ui,
+    p: egui::Pos2,
+    text_rect: Rect,
+    view: &ViewState,
+    buffer: &Buffer,
+    spans: &[Vec<Span>],
+    theme: &Theme,
+    font: &FontId,
+    row_h: f32,
+    char_w: f32,
+    wrap: Option<&WrapLayout>,
+    wrap_w: f32,
+) -> Option<usize> {
+    let line = match wrap {
+        Some(w) => {
+            let line = w.line_at(p.y - text_rect.top() + view.scroll_y);
+            view.folds.hiding_fold(line).unwrap_or(line)
+        }
+        None => {
+            let row = ((p.y - text_rect.top() + view.scroll_y) / row_h)
+                .floor()
+                .max(0.0) as usize;
+            view.folds.line_at_row(row)
+        }
+    };
+    if !view.folds.is_folded(line) {
+        return None;
+    }
+    let end = match wrap {
+        Some(w) => {
+            let top = text_rect.top() + w.tops.get(line).copied().unwrap_or(0.0) - view.scroll_y;
+            let galley = line_galley(
+                ui.ctx(),
+                buffer,
+                spans,
+                line,
+                theme,
+                font,
+                row_h,
+                wrap_w,
+                char_w,
+            );
+            pos2(text_rect.left() + galley.size().x, top)
+        }
+        None => {
+            let chars = buffer.line_chars(line);
+            let map = char_map(&chars, 4);
+            let top = text_rect.top() + view.folds.row_of(line) as f32 * row_h - view.scroll_y;
+            pos2(
+                text_rect.left() + map[chars.len()] as f32 * char_w - view.scroll_x,
+                top,
+            )
+        }
+    };
+    let size = fold_pill_size(ui.painter(), view.folds.hidden_count(line), font.size);
+    fold_pill_rect(end, row_h, size).contains(p).then_some(line)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hit_test(
     ui: &Ui,
@@ -2857,14 +2887,7 @@ fn hit_test(
     let line = match wrap {
         Some(w) => {
             let line = w.line_at(local_y);
-            if view.folds.hidden(line) {
-                (0..line)
-                    .rev()
-                    .find(|l| view.folds.fold_at(*l).is_some())
-                    .unwrap_or(line)
-            } else {
-                line
-            }
+            view.folds.hiding_fold(line).unwrap_or(line)
         }
         None => {
             let row = (local_y / row_h).floor().max(0.0) as usize;
@@ -3714,9 +3737,8 @@ fn tab_has_snippet_work(buffer: &Buffer, view: &ViewState) -> bool {
         return false;
     }
     let all = crate::snippets::active_for(buffer.lang);
-    all.iter().any(|s| {
-        s.prefix == word || (word.chars().count() >= 2 && s.prefix.starts_with(&word))
-    })
+    all.iter()
+        .any(|s| s.prefix == word || (word.chars().count() >= 2 && s.prefix.starts_with(&word)))
 }
 
 /// Tab with no plain indentation to do: expand the snippet whose prefix was
@@ -4290,6 +4312,58 @@ fn bracket_pair(buffer: &Buffer, line: usize, col: usize) -> Option<(Pos, Pos)> 
         }
     }
     None
+}
+
+const PILL_H: f32 = 15.0;
+
+/// Label on a collapsed line: how many lines the fold hides.
+fn fold_pill_label(hidden: usize) -> String {
+    format!("⋯ {hidden} {}", if hidden == 1 { "line" } else { "lines" })
+}
+
+fn fold_pill_size(painter: &egui::Painter, hidden: usize, font_size: f32) -> egui::Vec2 {
+    let font = theme::mono_font((font_size - 1.5).max(8.0));
+    let galley = painter.layout_no_wrap(fold_pill_label(hidden), font, Color32::PLACEHOLDER);
+    vec2(galley.size().x + 12.0, PILL_H)
+}
+
+/// Rect of the `⋯ N lines` pill that sits after the line's text. `end` is the
+/// top-right corner of the code text on the folded row.
+fn fold_pill_rect(end: egui::Pos2, row_h: f32, size: egui::Vec2) -> Rect {
+    Rect::from_min_size(
+        pos2(end.x + 6.0, end.y + (row_h - size.y) * 0.5),
+        vec2(size.x, size.y.min(row_h)),
+    )
+}
+
+fn paint_fold_pill(
+    painter: &egui::Painter,
+    end: egui::Pos2,
+    row_h: f32,
+    hidden: usize,
+    font_size: f32,
+    theme: &Theme,
+) -> Rect {
+    let font = theme::mono_font((font_size - 1.5).max(8.0));
+    let galley = painter.layout_no_wrap(fold_pill_label(hidden), font, theme.text_dim);
+    let size = vec2(galley.size().x + 12.0, PILL_H);
+    let rect = fold_pill_rect(end, row_h, size);
+    painter.rect_filled(rect, CornerRadius::same(3), theme.surface_hi);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, theme.border_strong),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        theme.text_dim,
+    );
+    rect
 }
 
 fn char_map(chars: &[char], tab: usize) -> Vec<usize> {
@@ -5452,8 +5526,98 @@ target column",
         again.restore(&saved);
         assert!(again.is_folded(0));
         assert!(again.hidden(2));
-        assert!(!again.hidden(4));
-        assert_eq!(again.total_rows(), 3);
+        assert!(
+            again.hidden(4),
+            "the closing brace folds with the rest of the brace block"
+        );
+        assert_eq!(again.hidden_count(0), 4);
+        assert_eq!(again.hiding_fold(3), Some(0));
+        assert_eq!(again.total_rows(), 2);
+    }
+
+    #[test]
+    fn fold_keys_collapse_and_expand_the_block_at_the_caret() {
+        let mut buffer = Buffer::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn outer() {\n    if a {\n        b();\n    }\n}\n",
+        );
+        let mut view = ViewState::default();
+        view.folds.ensure(&buffer);
+        buffer.set_cursor(Pos::new(2, 4), false);
+        let mods = egui::Modifiers {
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+        run_keys(
+            &mut buffer,
+            &mut view,
+            vec![egui::Event::Key {
+                key: Key::OpenBracket,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }],
+        );
+        assert!(
+            view.folds.is_folded(1),
+            "Ctrl+Shift+[ folds the innermost block around the caret"
+        );
+        assert!(view.folds.hidden(2));
+        run_keys(
+            &mut buffer,
+            &mut view,
+            vec![egui::Event::Key {
+                key: Key::CloseBracket,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }],
+        );
+        assert!(
+            !view.folds.is_folded(1),
+            "Ctrl+Shift+] unfolds the block around the caret"
+        );
+        assert!(!view.folds.hidden(2));
+    }
+
+    #[test]
+    fn brace_folds_follow_matching_braces_not_indentation() {
+        let buffer = Buffer::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn odd() {\n  let a = 1;\n        let b = 2;\n}\nafter();\n",
+        );
+        let mut folds = FoldState::default();
+        folds.ensure(&buffer);
+        assert_eq!(folds.fold_at(0), Some((0, 3)));
+        folds.toggle(0);
+        assert!(folds.hidden(1));
+        assert!(folds.hidden(3));
+        assert!(!folds.hidden(4));
+    }
+
+    #[test]
+    fn bracket_colors_come_from_the_theme() {
+        let theme = crate::theme::DARK;
+        let colors: Vec<Color32> = (0..4).map(|d| bracket_color(&theme, d)).collect();
+        for i in 0..colors.len() {
+            for j in i + 1..colors.len() {
+                assert_ne!(colors[i], colors[j], "depth {i} and {j} share a colour");
+            }
+        }
+        assert_eq!(bracket_color(&theme, 4), colors[0], "colours cycle");
+        assert_eq!(
+            bracket_color(&crate::theme::LIGHT, 0),
+            crate::theme::LIGHT.syn_num
+        );
+    }
+
+    #[test]
+    fn fold_pill_label_names_the_hidden_count() {
+        assert_eq!(fold_pill_label(1), "⋯ 1 line");
+        assert_eq!(fold_pill_label(4), "⋯ 4 lines");
     }
 
     fn rows_of(galley: &egui::Galley) -> Vec<String> {
