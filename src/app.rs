@@ -82,6 +82,8 @@ pub struct OxiApp {
     trash: crate::ui::trash_view::TrashState,
     /// Per-file local save history of the active file.
     file_history: crate::ui::history_view::HistoryState,
+    /// Insert Snippet picker: built-in and user snippets for the active file.
+    snippet_palette: crate::snippets::SnippetPaletteState,
     /// Side-by-side Markdown preview beside the focused editor (Ctrl+K V).
     preview: crate::ui::preview_view::PreviewState,
     settings_open: bool,
@@ -539,6 +541,7 @@ impl OxiApp {
             task_palette: crate::ui::task_palette::TaskPaletteState::default(),
             trash: crate::ui::trash_view::TrashState::default(),
             file_history: crate::ui::history_view::HistoryState::default(),
+            snippet_palette: crate::snippets::SnippetPaletteState::default(),
             preview: crate::ui::preview_view::PreviewState::default(),
             settings_open: false,
             api_open: false,
@@ -882,6 +885,16 @@ impl OxiApp {
     fn open_task_palette(&mut self) {
         let root = self.workspace.clone();
         self.task_palette.open_for(root.as_deref());
+    }
+
+    /// Open the Insert Snippet palette for the active file's language.
+    fn open_snippet_palette(&mut self) {
+        let lang = self
+            .active
+            .and_then(|idx| self.open.get(idx))
+            .map(|file| file.buffer.lang)
+            .unwrap_or(crate::lang::Lang::Plain);
+        self.snippet_palette.open_for(lang);
     }
 
     /// Run a detected task in a fresh terminal tab at the workspace root.
@@ -4111,6 +4124,21 @@ _Exported from OxiCode_
             self.open_task_palette();
             return;
         }
+        // "Insert Snippet…" in the command palette opens the snippet picker.
+        if self.palette.open
+            && self.palette.mode == PaletteMode::Commands
+            && self
+                .palette
+                .query
+                .trim()
+                .to_lowercase()
+                .contains("snippet")
+        {
+            self.palette.open = false;
+            self.palette.query.clear();
+            self.open_snippet_palette();
+            return;
+        }
         let symbols = self.active_symbols();
         if let Some(action) = palette::show(
             ctx,
@@ -5584,6 +5612,7 @@ _Exported from OxiCode_
                     }
                     EditorCommand::ToggleTerminal => self.toggle_terminal(),
                     EditorCommand::GotoDefinition => self.goto_definition(),
+                    EditorCommand::InsertSnippet => self.open_snippet_palette(),
                 }
             }
             if let Some(action) = out.selection_action {
@@ -8349,6 +8378,14 @@ impl eframe::App for OxiApp {
             crate::ui::task_palette::show(&ctx, &mut self.task_palette, theme::active())
         {
             self.run_task(task);
+        }
+        if let Some(snippet) =
+            crate::snippets::show_palette(&ctx, &mut self.snippet_palette, theme::active())
+        {
+            if let Some(idx) = self.active {
+                let file = &mut self.open[idx];
+                file.view.insert_snippet(&mut file.buffer, &snippet);
+            }
         }
         self.modals(&ctx);
         if (self.pending_discard.is_some() || self.diff_view.is_some())

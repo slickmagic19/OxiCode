@@ -22,6 +22,7 @@ pub mod mcp;
 pub mod model_config;
 pub mod notify;
 pub mod recovery;
+pub mod snippets;
 pub mod symbols;
 pub mod tasks;
 pub mod terminal;
