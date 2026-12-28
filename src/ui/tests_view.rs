@@ -55,6 +55,7 @@ pub struct TestsOutput {
     pub refresh: bool,
     pub run: Option<TestRequest>,
     pub jump: Option<(PathBuf, usize)>,
+    pub open_link: Option<crate::links::LinkTarget>,
 }
 
 /// Headline beside the panel title: running state or the parsed counts.
@@ -268,11 +269,16 @@ fn show_inner(
             Stroke::new(1.0, theme.border_soft),
         );
     }
-    draw_output(ui, output_rect, view, theme);
+    out.open_link = draw_output(ui, output_rect, view, theme);
     out
 }
 
-fn draw_output(ui: &mut Ui, rect: Rect, view: &TestsView, theme: &Theme) {
+fn draw_output(
+    ui: &mut Ui,
+    rect: Rect,
+    view: &TestsView,
+    theme: &Theme,
+) -> Option<crate::links::LinkTarget> {
     if view.command.is_empty() {
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -291,7 +297,7 @@ fn draw_output(ui: &mut Ui, rect: Rect, view: &TestsView, theme: &Theme) {
                 .size(11.0)
                 .color(theme.text_faint),
         );
-        return;
+        return None;
     }
 
     let cmd_row = Rect::from_min_size(rect.min, vec2(rect.width(), 22.0));
@@ -343,19 +349,41 @@ fn draw_output(ui: &mut Ui, rect: Rect, view: &TestsView, theme: &Theme) {
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     let font = theme::mono_font(11.5);
+    let mut clicked = None;
     egui::ScrollArea::vertical()
         .id_salt("tests-output-scroll")
         .auto_shrink([false, false])
         .stick_to_bottom(view.running)
         .show(&mut child, |ui| {
             ui.add_space(4.0);
-            for line in view.output {
+            for (idx, line) in view.output.iter().enumerate() {
                 let color = line_color(line, theme);
-                ui.add(egui::Label::new(
-                    RichText::new(line).font(font.clone()).color(color),
-                ));
+                let base = egui::TextFormat {
+                    font_id: font.clone(),
+                    color,
+                    ..Default::default()
+                };
+                let (job, links) = crate::links::linkified_job(
+                    line,
+                    base,
+                    theme.accent,
+                    ui.available_width().max(40.0),
+                );
+                let galley = ui.painter().layout_job(job);
+                let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
+                if let Some(target) = crate::links::overlay_links(
+                    ui,
+                    resp.rect.min,
+                    &galley,
+                    &links,
+                    theme,
+                    &format!("tests-link-{idx}"),
+                ) {
+                    clicked = Some(target);
+                }
             }
         });
+    clicked
 }
 
 fn draw_explorer(
