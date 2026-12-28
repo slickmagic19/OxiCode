@@ -20,6 +20,15 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+/// The last test command launched, so watch mode can run it again.
+#[derive(Clone)]
+struct TestTarget {
+    spec: crate::test_runner::CommandSpec,
+    label: String,
+    file: Option<PathBuf>,
+    line: Option<usize>,
+}
+
 pub struct OxiApp {
     /// The settings the app runs with: the user's file, overridden by the
     /// open folder's `.oxicode/settings.json`.
@@ -96,6 +105,13 @@ pub struct OxiApp {
     tests_open: bool,
     test_run: Option<crate::test_runner::TestRun>,
     test_settled: bool,
+    test_tree: Option<crate::test_runner::TestTree>,
+    test_tree_root: Option<PathBuf>,
+    test_filter: String,
+    test_collapsed: std::collections::HashSet<PathBuf>,
+    test_watch: bool,
+    test_watch_ctl: crate::test_runner::WatchController,
+    test_last_target: Option<TestTarget>,
     window_focused: bool,
     attention: bool,
     closed_tabs: Vec<(std::path::PathBuf, crate::editor::Pos)>,
@@ -545,6 +561,13 @@ impl OxiApp {
             tests_open: false,
             test_run: None,
             test_settled: true,
+            test_tree: None,
+            test_tree_root: None,
+            test_filter: String::new(),
+            test_collapsed: std::collections::HashSet::new(),
+            test_watch: false,
+            test_watch_ctl: crate::test_runner::WatchController::default(),
+            test_last_target: None,
             window_focused: true,
             attention: false,
             closed_tabs: Vec::new(),
@@ -712,12 +735,141 @@ impl OxiApp {
 
     fn toggle_tests(&mut self) {
         self.tests_open = !self.tests_open;
+        if self.tests_open {
+            self.refresh_test_tree();
+        }
+    }
+
+    /// Rebuild the cached workspace test tree from the current folder.
+    fn refresh_test_tree(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            self.test_tree = None;
+            self.test_tree_root = None;
+            return;
+        };
+        self.test_tree = Some(crate::test_runner::discover_tree(&root));
+        self.test_tree_root = Some(root);
     }
 
     fn stop_tests(&mut self) {
+        self.test_watch = false;
+        self.test_watch_ctl.clear();
         if let Some(run) = &self.test_run {
             if !run.is_done() {
                 run.stop();
+            }
+        }
+    }
+
+    /// Spawn a test command with a fresh run snapshot; `file`/`line` let the
+    /// settled run paint the gutter marks.
+    fn launch_test(
+        &mut self,
+        ctx: &egui::Context,
+        spec: crate::test_runner::CommandSpec,
+        label: String,
+        file: Option<PathBuf>,
+        line: Option<usize>,
+    ) {
+        if let Some(prev) = &self.test_run {
+            if !prev.is_done() {
+                prev.stop();
+            }
+        }
+        let repaint_ctx = ctx.clone();
+        let repaint: std::sync::Arc<dyn Fn() + Send + Sync> =
+            std::sync::Arc::new(move || repaint_ctx.request_repaint());
+        self.test_run = Some(crate::test_runner::TestRun::start(
+            spec,
+            label,
+            file,
+            line,
+            Some(repaint),
+        ));
+        self.test_settled = false;
+        self.tests_open = true;
+    }
+
+    /// Run a test, a file's tests or the whole workspace from the explorer.
+    fn start_test_request(
+        &mut self,
+        ctx: &egui::Context,
+        request: crate::ui::tests_view::TestRequest,
+    ) {
+        use crate::ui::tests_view::TestRequest;
+        match request {
+            TestRequest::Test { path, name, line } => {
+                let Some((root, framework)) = crate::test_runner::detect_for_file(&path) else {
+                    self.toast("No test runner found for this file", true);
+                    return;
+                };
+                let spec =
+                    crate::test_runner::build_command(framework, &root, Some(&path), Some(&name));
+                crate::test_runner::set_mark(&path, line, crate::test_runner::MarkState::Running);
+                self.test_last_target = Some(TestTarget {
+                    spec: spec.clone(),
+                    label: name.clone(),
+                    file: Some(path.clone()),
+                    line: Some(line),
+                });
+                self.launch_test(ctx, spec, name, Some(path), Some(line));
+            }
+            TestRequest::File { path } => {
+                let Some((root, framework)) = crate::test_runner::detect_for_file(&path) else {
+                    self.toast("No test runner found for this file", true);
+                    return;
+                };
+                let spec = crate::test_runner::build_file_command(framework, &root, &path);
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let lines: Vec<&str> = text.lines().collect();
+                for tf in crate::test_runner::test_functions(&lines) {
+                    crate::test_runner::set_mark(
+                        &path,
+                        tf.line,
+                        crate::test_runner::MarkState::Running,
+                    );
+                }
+                let rel = self
+                    .test_tree
+                    .as_ref()
+                    .and_then(|tree| tree.files.iter().find(|f| f.path == path))
+                    .map(|f| f.rel.clone())
+                    .unwrap_or_else(|| {
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Tests".to_string())
+                    });
+                self.test_last_target = Some(TestTarget {
+                    spec: spec.clone(),
+                    label: rel.clone(),
+                    file: Some(path.clone()),
+                    line: None,
+                });
+                self.launch_test(ctx, spec, rel, Some(path), None);
+            }
+            TestRequest::All => {
+                let Some(root) = self.workspace.clone() else {
+                    self.toast("Open a folder to run tests", true);
+                    return;
+                };
+                let framework = self
+                    .test_tree
+                    .as_ref()
+                    .and_then(|tree| tree.framework())
+                    .or_else(|| crate::test_runner::detect_root_framework(&root));
+                let Some(framework) = framework else {
+                    self.toast("No test runner found in this workspace", true);
+                    return;
+                };
+                let spec = crate::test_runner::build_workspace_command(framework, &root);
+                let label = "All tests".to_string();
+                self.test_last_target = Some(TestTarget {
+                    spec: spec.clone(),
+                    label: label.clone(),
+                    file: None,
+                    line: None,
+                });
+                self.launch_test(ctx, spec, label, None, None);
             }
         }
     }
@@ -763,28 +915,18 @@ impl OxiApp {
             .map(|t| t.name.clone())
             .unwrap_or_else(|| "All tests".to_string());
         let mark_line = test.as_ref().map(|t| t.line);
-        if let Some(prev) = &self.test_run {
-            if !prev.is_done() {
-                prev.stop();
-            }
-        }
         if let Some(mark) = mark_line {
             crate::test_runner::set_mark(&path, mark, crate::test_runner::MarkState::Running);
         } else {
             crate::test_runner::clear_marks(&path);
         }
-        let repaint_ctx = ctx.clone();
-        let repaint: std::sync::Arc<dyn Fn() + Send + Sync> =
-            std::sync::Arc::new(move || repaint_ctx.request_repaint());
-        self.test_run = Some(crate::test_runner::TestRun::start(
-            spec,
-            label,
-            Some(path),
-            mark_line,
-            Some(repaint),
-        ));
-        self.test_settled = false;
-        self.tests_open = true;
+        self.test_last_target = Some(TestTarget {
+            spec: spec.clone(),
+            label: label.clone(),
+            file: Some(path.clone()),
+            line: mark_line,
+        });
+        self.launch_test(ctx, spec, label, Some(path), mark_line);
     }
 
     fn run_test_at_cursor(&mut self, ctx: &egui::Context) {
@@ -1200,6 +1342,13 @@ _Exported from OxiCode_
         self.blame_key = None;
         self.blame_lines.clear();
         self.blame = None;
+        self.test_tree = None;
+        self.test_tree_root = None;
+        self.test_filter.clear();
+        self.test_collapsed.clear();
+        self.test_watch = false;
+        self.test_watch_ctl.clear();
+        self.test_last_target = None;
         if self.terminal.visible {
             self.terminal.restart(&root);
         }
@@ -1229,6 +1378,9 @@ _Exported from OxiCode_
         self.agent.active = session;
         // Warm the symbol index so F12 and Ctrl+T answer on the first press.
         self.ensure_workspace_symbols();
+        if self.tests_open {
+            self.refresh_test_tree();
+        }
         if remember {
             self.toast(format!("Opened {}", root.display()), false);
         }
@@ -4648,6 +4800,9 @@ _Exported from OxiCode_
                     self.index.clear();
                     self.index_pending = false;
                     self.ensure_index();
+                    if self.tests_open {
+                        self.refresh_test_tree();
+                    }
                 }
                 if sidebar::action(&mut actions, Icon::FolderPlus, "New folder", theme).clicked() {
                     self.start_creation(true);
@@ -5782,6 +5937,9 @@ _Exported from OxiCode_
                 self.tree.invalidate();
                 self.index.clear();
                 self.reindex_workspace();
+                if self.tests_open {
+                    self.refresh_test_tree();
+                }
             }
             FsAction::CollapseAll => self.tree.collapse_all(),
             FsAction::CloseEditor(path) => self.close_path(&path),
@@ -7778,10 +7936,31 @@ impl eframe::App for OxiApp {
             self.poll_diagnostics();
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+        if self.tests_open && self.workspace.is_some() && self.test_tree_root != self.workspace {
+            self.refresh_test_tree();
+        }
         if self.test_run.is_some() {
             self.poll_tests();
             if self.test_run.as_ref().is_some_and(|run| !run.is_done()) {
                 ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        if self.test_watch && self.test_last_target.is_some() {
+            let running = self.test_run.as_ref().is_some_and(|run| !run.is_done());
+            let active = running || !self.test_settled;
+            if self.test_watch_ctl.poll(Instant::now(), active) {
+                if let Some(target) = self.test_last_target.clone() {
+                    if let (Some(path), Some(line)) = (&target.file, target.line) {
+                        crate::test_runner::set_mark(
+                            path,
+                            line,
+                            crate::test_runner::MarkState::Running,
+                        );
+                    }
+                    self.launch_test(&ctx, target.spec, target.label, target.file, target.line);
+                }
+            } else if !active {
+                ctx.request_repaint_after(Duration::from_millis(80));
             }
         }
         if self.api_open && self.api.sync_from_disk() {
@@ -8004,7 +8183,7 @@ impl eframe::App for OxiApp {
         }
 
         if self.tests_open && !self.zen {
-            let height = 200.0;
+            let height = 240.0;
             let panel = egui::Panel::bottom("tests-shell")
                 .resizable(false)
                 .default_size(height)
@@ -8017,29 +8196,49 @@ impl eframe::App for OxiApp {
                 );
             let snap = self.test_run.as_ref().map(|run| run.snapshot());
             let empty = crate::test_runner::RunSnapshot::default();
+            let label = self
+                .test_run
+                .as_ref()
+                .map(|run| run.label.clone())
+                .unwrap_or_default();
+            let command = self
+                .test_run
+                .as_ref()
+                .map(|run| run.command.clone())
+                .unwrap_or_default();
+            let mut outcome = None;
             panel.show(ui, |ui| {
-                let outcome = {
-                    let settled = snap.as_ref().unwrap_or(&empty);
-                    let view = crate::ui::tests_view::TestsView {
-                        label: self
-                            .test_run
-                            .as_ref()
-                            .map(|run| run.label.as_str())
-                            .unwrap_or(""),
-                        command: self
-                            .test_run
-                            .as_ref()
-                            .map(|run| run.command.as_str())
-                            .unwrap_or(""),
-                        running: self.test_run.is_some() && !settled.done,
-                        stopped: settled.stopped,
-                        success: settled.success,
-                        exit_code: settled.exit_code,
-                        summary: settled.summary,
-                        output: &settled.output,
-                    };
-                    crate::ui::tests_view::show(ui, &view, theme::active())
+                let settled = snap.as_ref().unwrap_or(&empty);
+                let view = crate::ui::tests_view::TestsView {
+                    label: &label,
+                    command: &command,
+                    running: self.test_run.is_some() && !settled.done,
+                    stopped: settled.stopped,
+                    success: settled.success,
+                    exit_code: settled.exit_code,
+                    summary: settled.summary,
+                    output: &settled.output,
                 };
+                outcome = Some(match &self.test_tree {
+                    Some(tree) => {
+                        let mut explorer = crate::ui::tests_view::ExplorerState {
+                            tree,
+                            filter: &mut self.test_filter,
+                            collapsed: &mut self.test_collapsed,
+                            watch: self.test_watch,
+                            watch_waiting: self.test_watch_ctl.waiting(),
+                        };
+                        crate::ui::tests_view::show_explorer(
+                            ui,
+                            &view,
+                            &mut explorer,
+                            theme::active(),
+                        )
+                    }
+                    None => crate::ui::tests_view::show(ui, &view, theme::active()),
+                });
+            });
+            if let Some(outcome) = outcome {
                 if outcome.close {
                     self.tests_open = false;
                 }
@@ -8049,8 +8248,23 @@ impl eframe::App for OxiApp {
                 if outcome.clear {
                     self.test_run = None;
                     self.test_settled = true;
+                    self.test_watch = false;
+                    self.test_watch_ctl.clear();
                 }
-            });
+                if outcome.toggle_watch {
+                    self.test_watch = !self.test_watch;
+                    self.test_watch_ctl.clear();
+                }
+                if outcome.refresh {
+                    self.refresh_test_tree();
+                }
+                if let Some((path, line)) = outcome.jump {
+                    self.open_file(path, Some(line + 1), Some(1));
+                }
+                if let Some(req) = outcome.run {
+                    self.start_test_request(&ctx, req);
+                }
+            }
         }
 
         if self.sidebar_open {
