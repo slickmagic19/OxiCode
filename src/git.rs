@@ -2,6 +2,7 @@
 //! stage/unstage, commit, branches, remote sync and recent history. No
 //! libgit2, no extra dependencies.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -46,6 +47,48 @@ pub struct GitCommit {
     pub subject: String,
     pub author: String,
     pub when: String,
+    /// Parent hashes (full or abbreviated as git prints them), used to draw
+    /// the commit graph lanes.
+    pub parents: Vec<String>,
+    /// Ref decorations from `git log --decorate` (`HEAD -> main`, `tag: v1`).
+    pub refs: Vec<String>,
+}
+
+/// One stash entry from `git stash list`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StashEntry {
+    /// Position in the stash stack; `0` is the most recent.
+    pub index: usize,
+    /// Full ref name, e.g. `stash@{0}`.
+    pub selector: String,
+    pub message: String,
+    pub when: String,
+}
+
+impl StashEntry {
+    pub fn display(&self) -> String {
+        if self.message.is_empty() {
+            self.selector.clone()
+        } else {
+            format!("{}: {}", self.selector, self.message)
+        }
+    }
+}
+
+/// One row of the commit graph: where the commit's node sits and which
+/// neighbouring lanes carry lines through it or merge into it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GraphRow {
+    /// Column of this commit's node.
+    pub lane: usize,
+    /// Total lane columns active in this row.
+    pub lanes: usize,
+    /// Other lanes with a vertical line passing through the row.
+    pub lines: Vec<usize>,
+    /// Lanes that join this commit (additional parents / branch edges).
+    pub joins: Vec<usize>,
+    /// Whether the node's own lane continues below it toward its first parent.
+    pub continues: bool,
 }
 
 /// Tracking state of the checked-out branch against its upstream.
@@ -62,6 +105,7 @@ pub struct GitRemote {
 pub struct GitInfo {
     pub branches: Vec<String>,
     pub commits: Vec<GitCommit>,
+    pub stashes: Vec<StashEntry>,
     pub upstream: Option<String>,
     pub ahead: usize,
     pub behind: usize,
@@ -187,12 +231,18 @@ pub fn parse_branches(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Recent commits, newest first.
+/// Recent commits, newest first, with parents and ref decorations.
 pub fn log(root: &Path, limit: usize) -> Result<Vec<GitCommit>, String> {
     let count = limit.max(1).to_string();
     let text = run(
         root,
-        &["log", "-n", &count, "--format=%h%x1f%an%x1f%cr%x1f%s%x1e"],
+        &[
+            "log",
+            "-n",
+            &count,
+            "--decorate=short",
+            "--format=%h%x1f%p%x1f%an%x1f%cr%x1f%s%x1f%D%x1e",
+        ],
     )?;
     Ok(parse_log(&text))
 }
@@ -206,20 +256,257 @@ pub fn parse_log(text: &str) -> Vec<GitCommit> {
         }
         let mut parts = record.split('\x1f');
         let hash = parts.next().unwrap_or("").trim();
+        let parents_raw = parts.next().unwrap_or("").trim();
         let author = parts.next().unwrap_or("").trim();
         let when = parts.next().unwrap_or("").trim();
         let subject = parts.next().unwrap_or("").trim();
+        let refs_raw = parts.next().unwrap_or("").trim();
         if hash.is_empty() {
             continue;
         }
+        let parents = parents_raw.split_whitespace().map(str::to_string).collect();
+        let refs = parse_decorations(refs_raw);
         commits.push(GitCommit {
             hash: hash.to_string(),
             subject: subject.to_string(),
             author: author.to_string(),
             when: when.to_string(),
+            parents,
+            refs,
         });
     }
     commits
+}
+
+/// Splits git's `%D` decoration list ("HEAD -> main, tag: v1.0, origin/main")
+/// into individual badges.
+pub fn parse_decorations(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Assigns each commit a graph lane, following first-parent chains and
+/// opening lanes for merge parents. Input order must be the log order
+/// (children before parents), which is what `git log` prints.
+pub fn graph_rows(commits: &[GitCommit]) -> Vec<GraphRow> {
+    let mut rows = Vec::with_capacity(commits.len());
+    let mut active: Vec<Option<String>> = Vec::new();
+    for (idx, commit) in commits.iter().enumerate() {
+        let future: HashSet<&str> = commits[idx..].iter().map(|c| c.hash.as_str()).collect();
+        // A commit is expected in the lane its child reserved; otherwise take
+        // the first free lane (or open a new one).
+        let lane = match active
+            .iter()
+            .position(|slot| slot.as_deref() == Some(commit.hash.as_str()))
+        {
+            Some(i) => i,
+            None => match active.iter().position(|slot| slot.is_none()) {
+                Some(i) => i,
+                None => {
+                    active.push(None);
+                    active.len() - 1
+                }
+            },
+        };
+        let mut lines: Vec<usize> = Vec::new();
+        for (i, slot) in active.iter().enumerate() {
+            if i == lane {
+                continue;
+            }
+            if slot.as_deref().is_some_and(|h| future.contains(h)) {
+                lines.push(i);
+            }
+        }
+        let first_parent = commit.parents.first().cloned();
+        let mut continues = first_parent.as_deref().is_some_and(|p| future.contains(p));
+        let mut joins = Vec::new();
+        // A branch commit whose first parent already has a lane joins that
+        // lane instead of opening a second reservation for the same commit.
+        if continues {
+            if let Some(existing) = active
+                .iter()
+                .enumerate()
+                .position(|(i, slot)| i != lane && slot.as_deref() == first_parent.as_deref())
+            {
+                if !joins.contains(&existing) {
+                    joins.push(existing);
+                }
+                if !lines.contains(&existing) {
+                    lines.push(existing);
+                }
+                continues = false;
+            }
+        }
+        active[lane] = if continues {
+            first_parent.clone()
+        } else {
+            None
+        };
+        for parent in commit.parents.iter().skip(1) {
+            if !future.contains(parent.as_str()) {
+                continue;
+            }
+            let target = match active
+                .iter()
+                .position(|slot| slot.as_deref() == Some(parent.as_str()))
+            {
+                Some(i) => i,
+                None => {
+                    let i = active
+                        .iter()
+                        .position(|slot| slot.is_none())
+                        .unwrap_or_else(|| {
+                            active.push(None);
+                            active.len() - 1
+                        });
+                    active[i] = Some(parent.clone());
+                    i
+                }
+            };
+            if target != lane {
+                if !joins.contains(&target) {
+                    joins.push(target);
+                }
+                if !lines.contains(&target) {
+                    lines.push(target);
+                }
+            }
+        }
+        // Drop reservations whose commit is not in this slice of history so
+        // lanes get reused instead of growing without bound, and fold lanes
+        // that converged on this commit.
+        for slot in active.iter_mut() {
+            if slot
+                .as_deref()
+                .is_some_and(|h| !future.contains(h) || h == commit.hash.as_str())
+            {
+                *slot = None;
+            }
+        }
+        let lanes = active
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| s.is_some() || *i == lane)
+            .map(|(i, _)| i + 1)
+            .max()
+            .unwrap_or(lane + 1)
+            .max(lane + 1);
+        rows.push(GraphRow {
+            lane,
+            lanes,
+            lines,
+            joins,
+            continues,
+        });
+    }
+    rows
+}
+
+/// Parses `git stash list --format=%gd%x1f%gs%x1f%cr%x1e`, also accepting the
+/// plain one-line `stash@{0}: WIP on main: ...` form.
+pub fn parse_stash_list(text: &str) -> Vec<StashEntry> {
+    let mut out = Vec::new();
+    for record in text.split('\x1e') {
+        for record in record.lines() {
+            let record = record.trim();
+            if record.is_empty() {
+                continue;
+            }
+            if record.contains('\x1f') {
+                let mut parts = record.split('\x1f');
+                let selector = parts.next().unwrap_or("").trim().to_string();
+                let message = parts.next().unwrap_or("").trim().to_string();
+                let when = parts.next().unwrap_or("").trim().to_string();
+                if selector.is_empty() {
+                    continue;
+                }
+                out.push(StashEntry {
+                    index: stash_index_of(&selector).unwrap_or(out.len()),
+                    selector,
+                    message,
+                    when,
+                });
+            } else {
+                let Some((selector, message)) = record.split_once(':') else {
+                    continue;
+                };
+                let selector = selector.trim();
+                if !selector.starts_with("stash@{") {
+                    continue;
+                }
+                out.push(StashEntry {
+                    index: stash_index_of(selector).unwrap_or(out.len()),
+                    selector: selector.to_string(),
+                    message: message.trim().to_string(),
+                    when: String::new(),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn stash_index_of(selector: &str) -> Option<usize> {
+    let inner = selector.strip_prefix("stash@{")?.strip_suffix('}')?;
+    inner.trim().parse().ok()
+}
+
+/// Entries on the stash stack, newest first.
+pub fn stash_list(root: &Path) -> Result<Vec<StashEntry>, String> {
+    let text = run(root, &["stash", "list", "--format=%gd%x1f%gs%x1f%cr%x1e"])?;
+    Ok(parse_stash_list(&text))
+}
+
+/// Saves the working tree's tracked changes to a new stash entry.
+pub fn stash_push(root: &Path, message: &str) -> Result<(), String> {
+    let st = status(root);
+    if st.entries.iter().all(|e| e.label() == "Untracked") {
+        return Err("No tracked changes to stash.".into());
+    }
+    let message = if message.trim().is_empty() {
+        "WIP"
+    } else {
+        message.trim()
+    };
+    run(root, &["stash", "push", "-m", message])
+        .map(|_| ())
+        .map_err(|err| stash_error(&err))
+}
+
+pub fn stash_apply(root: &Path, index: usize) -> Result<(), String> {
+    let selector = format!("stash@{{{index}}}");
+    run(root, &["stash", "apply", &selector])
+        .map(|_| ())
+        .map_err(|err| stash_error(&err))
+}
+
+pub fn stash_pop(root: &Path, index: usize) -> Result<(), String> {
+    let selector = format!("stash@{{{index}}}");
+    run(root, &["stash", "pop", &selector])
+        .map(|_| ())
+        .map_err(|err| stash_error(&err))
+}
+
+pub fn stash_drop(root: &Path, index: usize) -> Result<(), String> {
+    let selector = format!("stash@{{{index}}}");
+    run(root, &["stash", "drop", &selector])
+        .map(|_| ())
+        .map_err(|err| stash_error(&err))
+}
+
+fn stash_error(err: &str) -> String {
+    let lower = err.to_lowercase();
+    if lower.contains("conflict") {
+        return "The stash was applied with conflicts. Resolve them in the Changes list."
+            .to_string();
+    }
+    if lower.contains("no stash entries found") || lower.contains("is not a valid reference") {
+        return "That stash no longer exists. Refresh and try again.".to_string();
+    }
+    friendly_git_error(err)
 }
 
 /// Upstream tracking state for one local branch, or `None` when it has no
@@ -264,6 +551,7 @@ pub fn info(root: &Path) -> GitInfo {
         }
     }
     out.commits = log(root, 30).unwrap_or_default();
+    out.stashes = stash_list(root).unwrap_or_default();
     if let Ok(branch) = current_branch(root) {
         if branch != "HEAD" {
             if let Some(remote) = tracking(root, &branch) {
@@ -770,6 +1058,150 @@ pub fn revert_hunk(root: &Path, path: &str, hunk: &Hunk) -> Result<(), String> {
     apply_patch(root, &hunk.patch(), &["--reverse"]).map_err(|e| translate_apply_error(e, hunk))
 }
 
+/// Zero-context working-tree diff against HEAD, the input for inline editor
+/// change markers. Untracked files have no HEAD version, so they degrade to
+/// an empty diff.
+pub fn working_diff(root: &Path, path: &str) -> Result<ParsedDiff, String> {
+    if !is_tracked(root, path) {
+        return Ok(ParsedDiff::default());
+    }
+    let text = run(
+        root,
+        &["diff", "--no-color", "--unified=0", "HEAD", "--", path],
+    )?;
+    Ok(parse_diff(&text, false))
+}
+
+/// Whether an inline-marked line is a brand-new line or an edit of an
+/// existing one (a change block that also deletes lines).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkKind {
+    Added,
+    Modified,
+}
+
+/// One working-tree line (0-based) that differs from HEAD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineMark {
+    pub line: usize,
+    pub kind: MarkKind,
+    /// Index of the hunk in the parsed diff, so one change can be reverted.
+    pub hunk: usize,
+}
+
+/// Maps each hunk of a unified diff to the 0-based lines in the new file that
+/// were added (green) or modified (amber). Deletion-only hunks mark the line
+/// where the removed text used to start.
+pub fn line_marks(diff: &ParsedDiff) -> Vec<LineMark> {
+    let mut marks: Vec<LineMark> = Vec::new();
+    for (hi, hunk) in diff.hunks.iter().enumerate() {
+        let mut new_line = if hunk.new_start == 0 {
+            1
+        } else {
+            hunk.new_start
+        };
+        let mut added: Vec<usize> = Vec::new();
+        let mut removed = false;
+        let flush =
+            |added: &mut Vec<usize>, removed: &mut bool, next: usize, marks: &mut Vec<LineMark>| {
+                if !added.is_empty() {
+                    let kind = if *removed {
+                        MarkKind::Modified
+                    } else {
+                        MarkKind::Added
+                    };
+                    for ln in added.iter() {
+                        marks.push(LineMark {
+                            line: ln.saturating_sub(1),
+                            kind,
+                            hunk: hi,
+                        });
+                    }
+                } else if *removed {
+                    marks.push(LineMark {
+                        line: next.saturating_sub(1),
+                        kind: MarkKind::Modified,
+                        hunk: hi,
+                    });
+                }
+                added.clear();
+                *removed = false;
+            };
+        for raw in &hunk.lines {
+            match raw.chars().next() {
+                Some('+') => {
+                    added.push(new_line);
+                    new_line += 1;
+                }
+                Some('-') => removed = true,
+                Some(' ') | None => {
+                    flush(&mut added, &mut removed, new_line, &mut marks);
+                    new_line += 1;
+                }
+                Some('\\') | Some(_) => {}
+            }
+        }
+        flush(&mut added, &mut removed, new_line, &mut marks);
+    }
+    marks.sort_by_key(|m| m.line);
+    marks.dedup_by_key(|m| m.line);
+    marks
+}
+
+/// Builds the forward patch that undoes one hunk: `---`/`+++` swapped, hunk
+/// range reversed, and `+`/`-` body lines exchanged. Pair it with
+/// `git apply --unidiff-zero` because inline diffs carry no context.
+pub fn reverse_hunk_patch(hunk: &Hunk) -> String {
+    let mut out = String::new();
+    let mut header: Vec<String> = hunk.file_header.lines().map(|l| l.to_string()).collect();
+    let minus = header.iter().position(|l| l.starts_with("--- "));
+    let plus = header.iter().position(|l| l.starts_with("+++ "));
+    if let (Some(m), Some(p)) = (minus, plus) {
+        let m_line = header[m].clone();
+        let p_line = header[p].clone();
+        header[m] = format!("--- {}", p_line[4..].trim_end());
+        header[p] = format!("+++ {}", m_line[4..].trim_end());
+    }
+    for line in &header {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "@@ -{},{} +{},{} @@",
+        hunk.new_start, hunk.new_len, hunk.old_start, hunk.old_len
+    ));
+    if !hunk.heading.is_empty() {
+        out.push(' ');
+        out.push_str(&hunk.heading);
+    }
+    out.push('\n');
+    for line in &hunk.lines {
+        match line.chars().next() {
+            Some('+') => {
+                out.push('-');
+                out.push_str(&line[1..]);
+                out.push('\n');
+            }
+            Some('-') => {
+                out.push('+');
+                out.push_str(&line[1..]);
+                out.push('\n');
+            }
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Reverts one zero-context working-tree hunk by applying its reverse patch.
+pub fn revert_working_hunk(root: &Path, _path: &str, hunk: &Hunk) -> Result<(), String> {
+    let patch = reverse_hunk_patch(hunk);
+    apply_patch(root, &patch, &["--unidiff-zero"]).map_err(|e| translate_apply_error(e, hunk))
+}
+
 // ---------------------------------------------------------------------------
 // Inline blame
 // ---------------------------------------------------------------------------
@@ -1048,18 +1480,267 @@ mod tests {
 
     #[test]
     fn parses_log_output() {
-        let text = "a1b2c3d\x1fAda Lovelace\x1f2 hours ago\x1fAdd branch switcher\x1e\n\
-                    f9e8d7c\x1fGrace Hopper\x1f3 days ago\x1fInitial import\x1e\n";
+        let text = "a1b2c3d\x1f9f8e7d6\x1fAda Lovelace\x1f2 hours ago\x1fAdd branch switcher\x1fHEAD -> main, tag: v0.1.26\x1e\n\
+                    f9e8d7c\x1f\x1fGrace Hopper\x1f3 days ago\x1fInitial import\x1f\x1e\n";
         let commits = parse_log(text);
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].hash, "a1b2c3d");
         assert_eq!(commits[0].author, "Ada Lovelace");
         assert_eq!(commits[0].when, "2 hours ago");
         assert_eq!(commits[0].subject, "Add branch switcher");
+        assert_eq!(commits[0].parents, vec!["9f8e7d6"]);
+        assert_eq!(
+            commits[0].refs,
+            vec!["HEAD -> main".to_string(), "tag: v0.1.26".to_string()]
+        );
         assert_eq!(commits[1].hash, "f9e8d7c");
         assert_eq!(commits[1].subject, "Initial import");
+        assert!(commits[1].parents.is_empty());
+        assert!(commits[1].refs.is_empty());
         assert!(parse_log("").is_empty());
         assert!(parse_log("\n").is_empty());
+        assert_eq!(
+            parse_decorations("HEAD, origin/main, , tag: v1"),
+            vec![
+                "HEAD".to_string(),
+                "origin/main".to_string(),
+                "tag: v1".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn graphs_linear_and_merged_commits_into_lanes() {
+        let commits = vec![
+            GitCommit {
+                hash: "c1".into(),
+                parents: vec!["c2".into()],
+                ..Default::default()
+            },
+            GitCommit {
+                hash: "c2".into(),
+                parents: vec!["c3".into()],
+                ..Default::default()
+            },
+            GitCommit {
+                hash: "c3".into(),
+                parents: vec![],
+                ..Default::default()
+            },
+        ];
+        let rows = graph_rows(&commits);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.lane == 0 && r.lanes == 1));
+        assert!(rows[0].continues && rows[1].continues && !rows[2].continues);
+        assert!(rows[0].lines.is_empty());
+
+        // A merge commit opens a second lane for its other parent, and the
+        // branch parent later lands in that second lane.
+        let merged = vec![
+            GitCommit {
+                hash: "m".into(),
+                parents: vec!["a".into(), "b".into()],
+                ..Default::default()
+            },
+            GitCommit {
+                hash: "a".into(),
+                parents: vec!["base".into()],
+                ..Default::default()
+            },
+            GitCommit {
+                hash: "b".into(),
+                parents: vec!["base".into()],
+                ..Default::default()
+            },
+            GitCommit {
+                hash: "base".into(),
+                parents: vec![],
+                ..Default::default()
+            },
+        ];
+        let rows = graph_rows(&merged);
+        assert_eq!(rows[0].lane, 0);
+        assert_eq!(rows[0].lanes, 2);
+        assert!(rows[0].joins.contains(&1), "{:?}", rows[0]);
+        assert_eq!(rows[1].lane, 0);
+        assert_eq!(rows[2].lane, 1, "branch parent keeps the second lane");
+        assert_eq!(rows[3].lane, 0);
+        assert!(rows.iter().all(|r| r.lane < r.lanes || r.lanes >= 1));
+    }
+
+    #[test]
+    fn parses_stash_list_entries() {
+        let text = "stash@{0}\x1fWIP on main: a1b2c3d tidy diff\x1f2 minutes ago\x1e\n\
+                    stash@{1}\x1fOn feature: experiment\x1f3 days ago\x1e\n";
+        let list = parse_stash_list(text);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].index, 0);
+        assert_eq!(list[0].selector, "stash@{0}");
+        assert_eq!(list[0].message, "WIP on main: a1b2c3d tidy diff");
+        assert_eq!(list[0].when, "2 minutes ago");
+        assert_eq!(list[1].index, 1);
+        assert_eq!(list[1].display(), "stash@{1}: On feature: experiment");
+        // Plain one-line git output still parses.
+        let plain = parse_stash_list(
+            "stash@{0}: WIP on main: abc123 msg\nstash@{1}: WIP on dev: def456 more\n",
+        );
+        assert_eq!(plain.len(), 2);
+        assert_eq!(plain[0].index, 0);
+        assert_eq!(plain[0].message, "WIP on main: abc123 msg");
+        assert_eq!(plain[1].index, 1);
+        assert!(parse_stash_list("").is_empty());
+    }
+
+    #[test]
+    fn maps_unified_diff_hunks_to_inline_marks() {
+        let diff = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,0 +1,2 @@\n",
+            "+first new\n",
+            "+second new\n",
+            "@@ -5,1 +7,1 @@\n",
+            "-old five\n",
+            "+new five\n",
+            "@@ -10,1 +12,2 @@\n",
+            "-remove ten\n",
+            "+replace ten\n",
+            "+added eleven\n",
+            "@@ -20,1 +23,0 @@\n",
+            "-deleted twenty\n",
+        );
+        let parsed = parse_diff(diff, false);
+        let marks = line_marks(&parsed);
+        assert_eq!(marks.len(), 6, "{marks:?}");
+        assert_eq!(marks[0].line, 0);
+        assert_eq!(marks[0].kind, MarkKind::Added);
+        assert_eq!(marks[0].hunk, 0);
+        assert_eq!(marks[1].line, 1);
+        assert_eq!(marks[1].kind, MarkKind::Added);
+        assert_eq!(marks[2].line, 6);
+        assert_eq!(marks[2].kind, MarkKind::Modified);
+        assert_eq!(marks[2].hunk, 1);
+        assert_eq!(marks[3].line, 11);
+        assert_eq!(marks[3].kind, MarkKind::Modified);
+        assert_eq!(marks[4].line, 12);
+        assert_eq!(marks[4].kind, MarkKind::Modified);
+        assert_eq!(marks[5].line, 22, "deletion marks the gap in the new file");
+        assert_eq!(marks[5].kind, MarkKind::Modified);
+        assert_eq!(marks[5].hunk, 3);
+    }
+
+    #[test]
+    fn builds_reverse_patch_for_one_hunk() {
+        let diff = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -5,1 +5,2 @@ fn five() {\n",
+            "-old line\n",
+            "+new line\n",
+            "+extra line\n",
+        );
+        let parsed = parse_diff(diff, false);
+        let patch = reverse_hunk_patch(&parsed.hunks[0]);
+        assert!(patch.contains("--- b/src/lib.rs"), "{patch}");
+        assert!(patch.contains("+++ a/src/lib.rs"), "{patch}");
+        assert!(patch.contains("@@ -5,2 +5,1 @@ fn five() {"), "{patch}");
+        assert!(
+            patch.contains("+old line\n-new line\n-extra line\n"),
+            "{patch}"
+        );
+        assert!(!patch.contains("\n+new line"));
+    }
+
+    #[test]
+    fn stashes_lists_applies_pops_and_drops_in_temp_repo() {
+        let dir = temp_repo("stash");
+        commit_file(&dir, "a.txt", "one\ntwo\n", "Initial commit");
+        std::fs::write(dir.join("a.txt"), "one\nstashed change\n").unwrap();
+        stash_push(&dir, "first attempt").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+        let list = stash_list(&dir).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].index, 0);
+        assert!(
+            list[0].message.contains("first attempt"),
+            "{}",
+            list[0].message
+        );
+        assert!(!list[0].when.is_empty());
+
+        // Apply keeps the entry; pop removes it.
+        stash_apply(&dir, 0).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\nstashed change\n"
+        );
+        assert_eq!(stash_list(&dir).unwrap().len(), 1);
+        git_cli(&dir, &["checkout", "--", "a.txt"]);
+        stash_pop(&dir, 0).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\nstashed change\n"
+        );
+        assert!(stash_list(&dir).unwrap().is_empty());
+        git_cli(&dir, &["checkout", "--", "a.txt"]);
+
+        // Nothing to stash is reported instead of silently doing nothing.
+        assert!(stash_push(&dir, "empty")
+            .unwrap_err()
+            .contains("No tracked changes"));
+        // Dropping a missing stash has a clear message.
+        let err = stash_drop(&dir, 4).unwrap_err();
+        assert!(err.to_lowercase().contains("stash"), "{err}");
+
+        std::fs::write(dir.join("a.txt"), "one\nsecond stash\n").unwrap();
+        stash_push(&dir, "second").unwrap();
+        stash_drop(&dir, 0).unwrap();
+        assert!(stash_list(&dir).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn working_diff_marks_and_reverts_one_inline_hunk_in_temp_repo() {
+        let dir = temp_repo("inline");
+        let base: String = (1..=12).map(|n| format!("line {n}\n")).collect();
+        commit_file(&dir, "big.txt", &base, "Initial commit");
+        commit_file(&dir, "other.txt", "other\n", "Other");
+        std::fs::write(dir.join("untracked.txt"), "fresh\n").unwrap();
+        // Unchanged and untracked files degrade to no marks.
+        assert!(line_marks(&working_diff(&dir, "other.txt").unwrap()).is_empty());
+        assert!(line_marks(&working_diff(&dir, "untracked.txt").unwrap()).is_empty());
+
+        let edited: String = (1..=12)
+            .map(|n| match n {
+                3 => "line 3 changed\n".to_string(),
+                10 => "line 10 changed\n".to_string(),
+                _ => format!("line {n}\n"),
+            })
+            .collect();
+        std::fs::write(dir.join("big.txt"), &edited).unwrap();
+        let diff = working_diff(&dir, "big.txt").unwrap();
+        assert_eq!(diff.hunks.len(), 2);
+        let marks = line_marks(&diff);
+        assert_eq!(marks.iter().map(|m| m.line).collect::<Vec<_>>(), vec![2, 9]);
+        assert!(marks.iter().all(|m| m.kind == MarkKind::Modified));
+
+        // Revert only the second hunk via its reverse patch.
+        let hunk = diff.hunks[1].clone();
+        revert_working_hunk(&dir, "big.txt", &hunk).unwrap();
+        let now = std::fs::read_to_string(dir.join("big.txt")).unwrap();
+        assert!(now.contains("line 10\n"));
+        assert!(!now.contains("line 10 changed"));
+        assert!(now.contains("line 3 changed"));
+        let remaining = line_marks(&working_diff(&dir, "big.txt").unwrap());
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].line, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -66,6 +66,9 @@ pub enum Command {
     OpenRecentWorkspace,
     ToggleGhostText,
     SuggestCompletion,
+    ToggleInlineChanges,
+    StashChanges,
+    PopStash,
 }
 
 pub struct PaletteState {
@@ -159,6 +162,9 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Run All Tests", Command::RunAllTests, "Ctrl+Shift+Alt+R"),
         ("Toggle Ghost-Text Completion", Command::ToggleGhostText, ""),
         ("Suggest Completion", Command::SuggestCompletion, "Alt+\\"),
+        ("Toggle Inline Changes", Command::ToggleInlineChanges, ""),
+        ("Stash Changes…", Command::StashChanges, ""),
+        ("Pop Latest Stash", Command::PopStash, ""),
     ]
 }
 

@@ -81,8 +81,11 @@ fn sample_state(open_menu: bool) -> GitUi {
                     ),
                     author: "Ada Lovelace".into(),
                     when: format!("{} hours ago", i + 1),
+                    parents: Vec::new(),
+                    refs: Vec::new(),
                 })
                 .collect(),
+            stashes: Vec::new(),
             upstream: Some("origin/feature/git-panel".into()),
             ahead: 2,
             behind: 1,
