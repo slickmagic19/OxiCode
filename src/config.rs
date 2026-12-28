@@ -102,6 +102,66 @@ pub struct Settings {
     pub caret: std::collections::BTreeMap<String, Vec<usize>>,
 }
 
+/// A named prompt the user saved from the agent composer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTemplate {
+    pub name: String,
+    #[serde(default)]
+    pub prompt: String,
+}
+
+/// Prompt templates live beside the settings file in the app config dir.
+pub fn templates_path() -> PathBuf {
+    Settings::dir().join("prompt_templates.json")
+}
+
+pub fn load_templates() -> Vec<PromptTemplate> {
+    load_templates_from(&templates_path())
+}
+
+pub fn load_templates_from(path: &Path) -> Vec<PromptTemplate> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<PromptTemplate>>(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_templates(templates: &[PromptTemplate]) {
+    save_templates_to(&templates_path(), templates);
+}
+
+pub fn save_templates_to(path: &Path, templates: &[PromptTemplate]) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(templates) {
+        let _ = fs_ops_write_atomic(path, &text);
+    }
+}
+
+/// Add a template under `name`, replacing any existing one with that name.
+pub fn upsert_template(templates: &mut Vec<PromptTemplate>, name: &str, prompt: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || prompt.trim().is_empty() {
+        return false;
+    }
+    if let Some(existing) = templates.iter_mut().find(|t| t.name == name) {
+        existing.prompt = prompt.to_string();
+    } else {
+        templates.push(PromptTemplate {
+            name: name.to_string(),
+            prompt: prompt.to_string(),
+        });
+    }
+    true
+}
+
+pub fn delete_template(templates: &mut Vec<PromptTemplate>, name: &str) -> bool {
+    let before = templates.len();
+    templates.retain(|t| t.name != name);
+    templates.len() != before
+}
+
 /// Settings that belong to the window and the session rather than to a
 /// project, so a workspace file cannot move them.
 pub fn workspace_key(key: &str) -> bool {
@@ -499,6 +559,66 @@ mod tests {
             model_id: "kilo/kilo-auto/free".into(),
         };
         assert_eq!(m.label(), "free");
+    }
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("oxicode-templates-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("prompt_templates.json")
+    }
+
+    #[test]
+    fn templates_path_sits_in_the_config_dir() {
+        let path = templates_path();
+        assert_eq!(path.parent(), Some(Settings::dir().as_path()));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("prompt_templates.json")
+        );
+    }
+
+    #[test]
+    fn templates_round_trip_through_json() {
+        let path = temp_path("round-trip");
+        let mut list = Vec::new();
+        assert!(upsert_template(&mut list, "Review", "Review @src/lib.rs"));
+        assert!(upsert_template(&mut list, "Tests", "Run the tests"));
+        assert!(upsert_template(&mut list, "Review", "Review the diff"));
+        assert_eq!(list.len(), 2, "same name updates in place");
+        assert_eq!(
+            list.iter().find(|t| t.name == "Review").unwrap().prompt,
+            "Review the diff"
+        );
+        save_templates_to(&path, &list);
+        let loaded = load_templates_from(&path);
+        assert_eq!(loaded, list);
+        assert!(delete_template(&mut loaded.clone(), "Tests"));
+        assert_eq!(loaded.len(), 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_or_corrupt_template_file_loads_empty() {
+        let path = temp_path("missing");
+        assert!(load_templates_from(&path).is_empty());
+        std::fs::write(&path, "not json").unwrap();
+        assert!(load_templates_from(&path).is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn blank_templates_are_rejected() {
+        let mut list = Vec::new();
+        assert!(!upsert_template(&mut list, "  ", "prompt"));
+        assert!(!upsert_template(&mut list, "name", "   "));
+        assert!(list.is_empty());
     }
 }
 

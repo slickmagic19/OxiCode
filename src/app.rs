@@ -465,7 +465,10 @@ impl OxiApp {
             fs_prompt: None,
             add_model: None,
             agent: AgentData::default(),
-            agent_ui: AgentUi::new(),
+            agent_ui: AgentUi {
+                templates: crate::config::load_templates(),
+                ..AgentUi::new()
+            },
             agent_cmd,
             agent_rx,
             palette: PaletteState::default(),
@@ -1000,6 +1003,7 @@ _Exported from OxiCode_
     fn reload_agent(&mut self) {
         let draft = std::mem::take(&mut self.agent_ui.composer);
         let attachments = std::mem::take(&mut self.agent_ui.attachments);
+        let templates = std::mem::take(&mut self.agent_ui.templates);
         self.agent.sessions.clear();
         self.agent.messages.clear();
         self.agent.todos.clear();
@@ -1012,6 +1016,7 @@ _Exported from OxiCode_
         self.agent_ui.stick_bottom = true;
         self.agent_ui.composer = draft;
         self.agent_ui.attachments = attachments;
+        self.agent_ui.templates = templates;
     }
 
     fn ensure_index(&mut self) {
@@ -1992,7 +1997,16 @@ _Exported from OxiCode_
                 }
                 AgentAction::Send => {
                     let mut text = self.agent_ui.composer.trim().to_string();
-                    let atts = std::mem::take(&mut self.agent_ui.attachments);
+                    let mut atts = std::mem::take(&mut self.agent_ui.attachments);
+                    let (mention_atts, mention_notices) =
+                        crate::ui::agent_panel::mention_attachments(
+                            &text,
+                            self.workspace.as_deref(),
+                        );
+                    atts.extend(mention_atts);
+                    for notice in mention_notices {
+                        self.toast(notice, true);
+                    }
                     let mut images: Vec<(String, Vec<u8>)> = Vec::new();
                     let vision = self.model_reads_images();
                     for a in &atts {
@@ -5471,6 +5485,11 @@ _Exported from OxiCode_
 
     fn agent_section(&mut self, ui: &mut Ui) {
         self.agent.titles = self.settings.session_titles.clone();
+        if self.agent_ui.mention_files.is_empty() {
+            if let Some(root) = &self.workspace {
+                self.agent_ui.mention_files = fs_ops::index_files(root, fs_ops::MAX_INDEX_FILES);
+            }
+        }
         let model_label = self
             .settings
             .model

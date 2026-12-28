@@ -7,11 +7,94 @@ use crate::icons::{self, Icon};
 use crate::theme::Theme;
 use egui::{Color32, CornerRadius, Margin, Sense, Stroke, Ui, Vec2};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Picker {
     Agent,
     Model,
     Reasoning,
+    Templates,
+}
+
+fn mention_boundary(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '(' | '[' | '{' | '<' | '"' | '\'' | ',' | ';' | ':' | '>'
+        )
+}
+
+fn mention_query_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '~' | '+' | '#')
+}
+
+/// The `@query` token the caret sits in, as `(start, end, query)` char indices.
+pub fn active_mention(text: &str, caret: usize) -> Option<(usize, usize, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    let caret = caret.min(chars.len());
+    let mut i = caret;
+    while i > 0 && mention_query_char(chars[i - 1]) {
+        i -= 1;
+    }
+    if i == 0 || chars[i - 1] != '@' {
+        return None;
+    }
+    let at = i - 1;
+    if at > 0 && !mention_boundary(chars[at - 1]) {
+        return None;
+    }
+    let query: String = chars[i..caret].iter().collect();
+    Some((at, caret, query))
+}
+
+fn char_to_byte(text: &str, c: usize) -> usize {
+    text.char_indices()
+        .nth(c)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len())
+}
+
+/// Replace the char range `start..end` (the `@query` token) with `@path `.
+pub fn apply_mention(text: &str, start: usize, end: usize, path: &str) -> String {
+    let a = char_to_byte(text, start);
+    let b = char_to_byte(text, end).max(a);
+    let mut out = String::with_capacity(text.len() + path.len() + 2);
+    out.push_str(&text[..a]);
+    out.push('@');
+    out.push_str(path);
+    if !text[b..].chars().next().is_some_and(|c| c.is_whitespace()) {
+        out.push(' ');
+    }
+    out.push_str(&text[b..]);
+    out
+}
+
+/// Fuzzy match workspace files for the mention picker.
+pub fn mention_matches(files: &[String], query: &str, limit: usize) -> Vec<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return files.iter().take(limit).cloned().collect();
+    }
+    let mut scored: Vec<(i32, &String)> = files
+        .iter()
+        .filter_map(|f| {
+            let name = f.rsplit('/').next().unwrap_or(f);
+            let full = crate::util::fuzzy_score(q, f);
+            let base = crate::util::fuzzy_score(q, name).map(|s| s + 20);
+            let score = match (full, base) {
+                (Some(a), Some(b)) => a.max(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return None,
+            };
+            Some((score, f))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, f)| f.clone())
+        .collect()
 }
 
 /// One wrapped row of the prompt, matching the text field's own layout.
@@ -102,7 +185,7 @@ pub fn composer(
     let rect = ui.max_rect();
     let id = ui.scope_id().with("composer-edit");
     let focused = ui.memory(|m| m.has_focus(id));
-    let enter = focused
+    let mut enter = focused
         && !ui.input(|i| i.modifiers.shift)
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
 
@@ -214,26 +297,94 @@ pub fn composer(
         .max_height(text_rect.height())
         .auto_shrink(false)
         .show(&mut text_ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut state.composer)
-                    .id(id)
-                    .frame(egui::Frame::NONE)
-                    .desired_width(ui.available_width())
-                    .desired_rows(rows)
-                    .hint_text(
-                        egui::RichText::new("Ask, build, refactor…")
-                            .size(13.5)
-                            .color(theme.text_faint),
-                    )
-                    .font(crate::theme::ui_font(13.5))
-                    .text_color(theme.text)
-                    .margin(Vec2::ZERO),
-            )
+            egui::TextEdit::multiline(&mut state.composer)
+                .id(id)
+                .frame(egui::Frame::NONE)
+                .desired_width(ui.available_width())
+                .desired_rows(rows)
+                .hint_text(
+                    egui::RichText::new("Ask, build, refactor…")
+                        .size(13.5)
+                        .color(theme.text_faint),
+                )
+                .font(crate::theme::ui_font(13.5))
+                .text_color(theme.text)
+                .margin(Vec2::ZERO)
+                .show(ui)
         })
         .inner;
     if state.focus_composer {
-        edit.request_focus();
+        edit.response.request_focus();
         state.focus_composer = false;
+    }
+
+    // `@` mention picker: an active `@query` token right before the caret
+    // opens a fuzzy list of workspace files above the card.
+    let caret = edit
+        .cursor_range
+        .map(|r| r.primary.index.0)
+        .unwrap_or_else(|| state.composer.chars().count());
+    let mut mention = if focused {
+        active_mention(&state.composer, caret)
+    } else {
+        None
+    };
+    if let Some((s, e, q)) = &mention {
+        let key = format!("{s}:{e}:{q}");
+        if state.mention_dismissed.as_deref() == Some(key.as_str()) {
+            mention = None;
+        }
+    }
+    if let Some((start, end, query)) = mention.clone() {
+        let key = format!("{start}:{end}:{query}");
+        if state.mention_key.as_deref() != Some(key.as_str()) {
+            state.mention_key = Some(key.clone());
+            state.mention_selected = 0;
+        }
+        let matches = mention_matches(&state.mention_files, &query, 50);
+        if !matches.is_empty() {
+            state.mention_selected = state.mention_selected.min(matches.len() - 1);
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+            && !matches.is_empty()
+        {
+            state.mention_selected = (state.mention_selected + 1) % matches.len();
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+            && !matches.is_empty()
+        {
+            state.mention_selected = (state.mention_selected + matches.len() - 1) % matches.len();
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            state.mention_dismissed = Some(key);
+            mention = None;
+        }
+        let mut pick: Option<String> = None;
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+            pick = matches.get(state.mention_selected).cloned();
+        }
+        if enter {
+            enter = false;
+            if let Some(hit) = matches.get(state.mention_selected) {
+                pick = Some(hit.clone());
+            }
+        }
+        if mention.is_some() {
+            if let Some(clicked) =
+                mention_picker(ui.ctx(), box_rect, &matches, state.mention_selected, theme)
+            {
+                pick = matches.get(clicked).cloned();
+            }
+        }
+        if let Some(path) = pick {
+            state.composer = apply_mention(&state.composer, start, end, &path);
+            state.mention_key = None;
+            state.mention_dismissed = None;
+            state.mention_selected = 0;
+            state.focus_composer = true;
+        }
+    } else {
+        state.mention_key = None;
     }
 
     // Footer row: agent chip, model chip, send control — pinned to the card's
@@ -273,6 +424,25 @@ pub fn composer(
         };
     }
     chip_rects.push((Picker::Agent, agent_chip.rect));
+    let templates_label = "Templates";
+    if budget >= chip_width(ui, templates_label) {
+        let templates_chip = dd_chip(
+            &mut row,
+            Icon::FileText,
+            templates_label,
+            theme,
+            state.picker == Some(Picker::Templates),
+        );
+        if templates_chip.clicked() {
+            state.picker = if state.picker == Some(Picker::Templates) {
+                None
+            } else {
+                Some(Picker::Templates)
+            };
+        }
+        chip_rects.push((Picker::Templates, templates_chip.rect));
+        budget -= templates_chip.rect.width() + 8.0;
+    }
     let model_label = prefs
         .model
         .map(|m| {
@@ -486,13 +656,14 @@ fn picker(
 ) {
     let mut close = false;
     let mut chosen: Option<AgentAction> = None;
+    let mut popup_rect = egui::Rect::NOTHING;
     let pos = egui::pos2(anchor.left(), anchor.top() - 6.0);
     egui::Area::new(egui::Id::unique("composer-picker"))
         .order(crate::ui::MODAL_ORDER)
         .fixed_pos(pos)
         .pivot(egui::Align2::LEFT_BOTTOM)
         .show(ctx, |ui| {
-            egui::Frame::new()
+            let shown = egui::Frame::new()
                 .fill(theme.surface_hi)
                 .stroke(Stroke::new(1.0, theme.border_strong))
                 .corner_radius(CornerRadius::same(8))
@@ -583,20 +754,144 @@ fn picker(
                                 chosen = Some(AgentAction::AddProvider);
                             }
                         }
+                        Some(Picker::Templates) => {
+                            ui.label(
+                                egui::RichText::new("Save current prompt")
+                                    .size(10.0)
+                                    .color(theme.text_faint),
+                            );
+                            crate::ui::field(
+                                ui,
+                                ui.available_width(),
+                                &mut state.template_name,
+                                crate::ui::Field::new("composer-template-name", 11.5, theme)
+                                    .hint("Template name"),
+                                theme,
+                            );
+                            let can_save = !state.composer.trim().is_empty();
+                            if row(ui, "Save template", theme).clicked() && can_save {
+                                let prompt = state.composer.trim().to_string();
+                                let name = if state.template_name.trim().is_empty() {
+                                    prompt
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("Template")
+                                        .chars()
+                                        .take(40)
+                                        .collect::<String>()
+                                } else {
+                                    state.template_name.trim().to_string()
+                                };
+                                if crate::config::upsert_template(
+                                    &mut state.templates,
+                                    &name,
+                                    &prompt,
+                                ) {
+                                    crate::config::save_templates(&state.templates);
+                                    state.template_name.clear();
+                                }
+                            }
+                            ui.separator();
+                            if state.templates.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("No saved templates yet")
+                                        .size(11.0)
+                                        .color(theme.text_faint),
+                                );
+                            }
+                            let mut delete: Option<String> = None;
+                            let mut apply: Option<usize> = None;
+                            egui::ScrollArea::vertical()
+                                .id_salt("composer-templates")
+                                .max_height(200.0)
+                                .show(ui, |ui| {
+                                    for (i, t) in state.templates.iter().enumerate() {
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 26.0),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(5),
+                                                super::style::hover_fill(),
+                                            );
+                                        }
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 8.0, rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            crate::design::ellipsize(
+                                                &t.name,
+                                                rect.width() - 40.0,
+                                                6.2,
+                                            ),
+                                            crate::theme::ui_font(12.0),
+                                            if resp.hovered() {
+                                                theme.text
+                                            } else {
+                                                theme.text_dim
+                                            },
+                                        );
+                                        let del_rect = egui::Rect::from_center_size(
+                                            egui::pos2(rect.right() - 14.0, rect.center().y),
+                                            Vec2::splat(18.0),
+                                        );
+                                        let del = ui.interact(
+                                            del_rect,
+                                            ui.scope_id().with(("template-del", i)),
+                                            Sense::click(),
+                                        );
+                                        if del.hovered() {
+                                            ui.painter().rect_filled(
+                                                del_rect,
+                                                CornerRadius::same(4),
+                                                super::style::hover_fill(),
+                                            );
+                                        }
+                                        icons::paint(
+                                            ui.painter(),
+                                            egui::Rect::from_center_size(
+                                                del_rect.center(),
+                                                Vec2::splat(10.0),
+                                            ),
+                                            Icon::Close,
+                                            theme.text_faint,
+                                            1.0,
+                                        );
+                                        if del.clicked() {
+                                            delete = Some(t.name.clone());
+                                        } else if resp.clicked() {
+                                            apply = Some(i);
+                                        }
+                                    }
+                                });
+                            if let Some(name) = delete {
+                                crate::config::delete_template(&mut state.templates, &name);
+                                crate::config::save_templates(&state.templates);
+                            }
+                            if let Some(i) = apply {
+                                if let Some(t) = state.templates.get(i) {
+                                    state.composer = t.prompt.clone();
+                                    state.focus_composer = true;
+                                    close = true;
+                                }
+                            }
+                        }
                         None => {}
                     }
                 });
-            let clicked_outside = ctx.input(|i| {
-                i.pointer.any_click()
-                    && i.pointer
-                        .interact_pos()
-                        .map(|p| !anchor.expand(4.0).contains(p))
-                        .unwrap_or(false)
-            });
-            if clicked_outside {
-                close = true;
-            }
+            popup_rect = shown.response.rect;
         });
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.any_click()
+            && i.pointer
+                .interact_pos()
+                .map(|p| !anchor.expand(4.0).contains(p) && !popup_rect.expand(4.0).contains(p))
+                .unwrap_or(false)
+    });
+    if clicked_outside {
+        close = true;
+    }
     if let Some(action) = chosen {
         actions.push(action);
         close = true;
@@ -604,6 +899,80 @@ fn picker(
     if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.picker = None;
     }
+}
+
+/// Floating fuzzy file list for an active `@query` in the composer.
+fn mention_picker(
+    ctx: &egui::Context,
+    card: egui::Rect,
+    matches: &[String],
+    selected: usize,
+    theme: &Theme,
+) -> Option<usize> {
+    let mut clicked = None;
+    let pos = egui::pos2(card.left(), card.top() - 6.0);
+    egui::Area::new(egui::Id::unique("composer-mention"))
+        .order(crate::ui::MODAL_ORDER)
+        .fixed_pos(pos)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme.surface_hi)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 10],
+                    blur: 26,
+                    spread: 0,
+                    color: Color32::from_black_alpha(90),
+                })
+                .inner_margin(Margin::symmetric(6, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(240.0);
+                    ui.set_max_width(340.0);
+                    if matches.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No matching files")
+                                .size(11.0)
+                                .color(theme.text_faint),
+                        );
+                        return;
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("composer-mention-list")
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            for (i, path) in matches.iter().enumerate() {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 26.0),
+                                    Sense::click(),
+                                );
+                                if i == selected || resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(5),
+                                        super::style::hover_fill(),
+                                    );
+                                }
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 8.0, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    crate::design::ellipsize(path, rect.width() - 20.0, 6.2),
+                                    crate::theme::ui_font(11.5),
+                                    if i == selected || resp.hovered() {
+                                        theme.text
+                                    } else {
+                                        theme.text_dim
+                                    },
+                                );
+                                if resp.clicked() {
+                                    clicked = Some(i);
+                                }
+                            }
+                        });
+                });
+        });
+    clicked
 }
 
 /// A picker row with a dim right-aligned hint.
