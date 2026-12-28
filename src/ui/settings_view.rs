@@ -27,6 +27,8 @@ pub struct SettingsAction {
     pub check_updates: bool,
     pub install_update: bool,
     pub open_releases: bool,
+    pub install_shell: bool,
+    pub uninstall_shell: bool,
     pub close: bool,
 }
 
@@ -60,17 +62,19 @@ pub enum Page {
     Window,
     Features,
     Application,
+    SystemIntegration,
     Keybindings,
 }
 
 impl Page {
-    const ALL: [Page; 7] = [
+    const ALL: [Page; 8] = [
         Page::EditorFonts,
         Page::TextEditor,
         Page::Workbench,
         Page::Window,
         Page::Features,
         Page::Application,
+        Page::SystemIntegration,
         Page::Keybindings,
     ];
 
@@ -82,6 +86,7 @@ impl Page {
             Page::Window => "Window",
             Page::Features => "Features",
             Page::Application => "Application",
+            Page::SystemIntegration => "System Integration",
             Page::Keybindings => "Keyboard Shortcuts",
         }
     }
@@ -126,7 +131,7 @@ struct State {
     offset: f32,
     sections: Vec<(Page, f32)>,
     jump: Option<Page>,
-    counts: [usize; 7],
+    counts: [usize; 8],
     total: usize,
     /// Action id whose shortcut is waiting for the next key chord.
     capture: Option<String>,
@@ -241,7 +246,7 @@ pub fn show(
 
     // Pass one while searching: count matches per category without painting
     // anything, so empty sections stay out of the rail and the list.
-    let mut counts = [0usize; 7];
+    let mut counts = [0usize; 8];
     if searching {
         let mut dry = Rows::counting(&st.query);
         let mut sink = SettingsAction::default();
@@ -276,6 +281,9 @@ pub fn show(
         );
         counts[5] = dry.total - mark;
         mark = dry.total;
+        system_integration(ui, theme, &mut dry, &mut sink);
+        counts[6] = dry.total - mark;
+        mark = dry.total;
         keybindings(
             ui,
             settings,
@@ -285,7 +293,7 @@ pub fn show(
             &mut sink,
             &mut st.capture,
         );
-        counts[6] = dry.total - mark;
+        counts[7] = dry.total - mark;
         st.counts = counts;
         st.total = dry.total;
     }
@@ -432,6 +440,10 @@ pub fn show(
             );
         }
         if shown(6) {
+            heading(ui, Page::SystemIntegration);
+            system_integration(ui, theme, &mut rows, &mut action);
+        }
+        if shown(7) {
             heading(ui, Page::Keybindings);
             keybindings(
                 ui,
@@ -1847,6 +1859,48 @@ fn application(
             theme.text_faint,
         );
         ui.add_space(6.0);
+    }
+}
+
+/// Windows shell integration: registers OxiCode under HKCU so Explorer's
+/// "Open with" list and folder context menu offer it. Registry writes only
+/// happen when the user clicks Install or Uninstall.
+fn system_integration(
+    ui: &mut Ui,
+    theme: &Theme,
+    rows: &mut Rows<'_>,
+    action: &mut SettingsAction,
+) {
+    let installed = crate::shell_integration::cached_status();
+    let desc = format!(
+        "Adds \"Open with OxiCode\" to the Explorer context menu for folders and files, and lists OxiCode under Open with for common text and code files. Stored per user, no administrator rights needed. {}",
+        if installed {
+            "Installed for this Windows account."
+        } else {
+            "Not installed."
+        }
+    );
+    if rows.hit("System Integration: Open with OxiCode", &desc) {
+        let _ = setting(
+            ui,
+            theme,
+            "System Integration: Open with OxiCode",
+            &desc,
+            false,
+            200.0,
+            26.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if installed {
+                    if crate::ui::secondary_button(ui, "Uninstall", theme).clicked() {
+                        action.uninstall_shell = true;
+                    }
+                } else if crate::ui::primary_button(ui, "Install", None, theme).clicked() {
+                    action.install_shell = true;
+                }
+                false
+            },
+        );
     }
 }
 
