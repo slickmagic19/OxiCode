@@ -64,6 +64,14 @@ pub enum Command {
     OpenRecentWorkspace,
     ToggleGhostText,
     SuggestCompletion,
+    DebugStart,
+    DebugContinue,
+    DebugStepOver,
+    DebugStepInto,
+    DebugStepOut,
+    DebugPause,
+    DebugStop,
+    ToggleBreakpoint,
 }
 
 pub struct PaletteState {
@@ -155,6 +163,14 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Run All Tests", Command::RunAllTests, "Ctrl+Shift+Alt+R"),
         ("Toggle Ghost-Text Completion", Command::ToggleGhostText, ""),
         ("Suggest Completion", Command::SuggestCompletion, "Alt+\\"),
+        ("Start Debugging", Command::DebugStart, "F5"),
+        ("Continue", Command::DebugContinue, "F5"),
+        ("Step Over", Command::DebugStepOver, "F10"),
+        ("Step Into", Command::DebugStepInto, "F11"),
+        ("Step Out", Command::DebugStepOut, "Shift+F11"),
+        ("Pause Debugger", Command::DebugPause, ""),
+        ("Stop Debugging", Command::DebugStop, "Shift+F5"),
+        ("Toggle Breakpoint", Command::ToggleBreakpoint, "F9"),
     ]
 }
 

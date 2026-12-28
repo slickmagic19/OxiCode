@@ -1,6 +1,7 @@
 pub mod add_model;
 pub mod agent_panel;
 pub mod api_view;
+pub mod debug_view;
 pub mod diff_view;
 pub mod editor_view;
 pub mod explorer;

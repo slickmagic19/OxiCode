@@ -8,6 +8,8 @@ use egui::{
 };
 
 const PAD_TOP: f32 = 8.0;
+/// Width of the gutter's breakpoint dot column.
+const BP_COL: f32 = 14.0;
 
 pub struct OpenFile {
     pub buffer: Buffer,
@@ -689,6 +691,10 @@ pub struct EditorStyle {
     pub indent: Option<usize>,
     /// Compiler problems for this file: `(line, col, is_error)`, 1-based.
     pub problems: Vec<(usize, usize, bool)>,
+    /// Debug breakpoints in this file: `(0-based line, enabled)`.
+    pub breakpoints: Vec<(u32, bool)>,
+    /// 0-based line where the debugger is stopped, when it is in this file.
+    pub execution_line: Option<usize>,
 }
 
 /// Soft-wrap geometry for the whole buffer: where each line starts and how
@@ -914,6 +920,8 @@ pub struct EditorOutput {
     pub selection_action: Option<crate::ui::agent_panel::SelectionAction>,
     /// 0-based line of the test whose gutter play marker was clicked.
     pub run_test: Option<usize>,
+    /// 0-based line whose gutter breakpoint dot was clicked (or its number).
+    pub toggle_breakpoint: Option<usize>,
     /// The ghost suggestion was accepted, dismissed or invalidated this frame;
     /// the app cancels any in-flight completion request.
     pub ghost_done: bool,
@@ -943,6 +951,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         command: None,
         selection_action: None,
         run_test: None,
+        toggle_breakpoint: None,
         ghost_done: false,
     };
     let font = theme::mono_font(style.font_size);
@@ -961,10 +970,12 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         crate::test_runner::test_functions(&lines)
     };
     let test_col = if test_fns.is_empty() { 0.0 } else { 16.0 };
+    // Breakpoint dots get their own column between the fold chevrons and the
+    // test markers so a red dot never collides with either.
     let gutter_w = if style.line_numbers {
-        digits as f32 * char_w + 24.0 + test_col
+        digits as f32 * char_w + 24.0 + BP_COL + test_col
     } else {
-        16.0 + test_col
+        16.0 + BP_COL + test_col
     };
 
     let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -1143,8 +1154,12 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                     && p.y >= text_rect.top()
                     && p.y < text_rect.bottom();
                 let on_test = test_col > 0.0
-                    && p.x >= rect.left() + 18.0
-                    && p.x < rect.left() + 18.0 + test_col
+                    && p.x >= rect.left() + 16.0 + BP_COL
+                    && p.x < rect.left() + 16.0 + BP_COL + test_col
+                    && p.y >= text_rect.top()
+                    && p.y < text_rect.bottom();
+                let on_bp = p.x >= rect.left() + 18.0
+                    && p.x < text_rect.left() - 10.0
                     && p.y >= text_rect.top()
                     && p.y < text_rect.bottom();
                 let mut folded = false;
@@ -1200,6 +1215,18 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                         out.run_test = Some(line);
                         folded = true;
                     }
+                } else if on_bp {
+                    let line = match wrap.as_ref() {
+                        Some(w) => w.line_at(p.y - text_rect.top() + view.scroll_y),
+                        None => {
+                            let row = ((p.y - text_rect.top() + view.scroll_y) / line_h)
+                                .floor()
+                                .max(0.0) as usize;
+                            view.folds.line_at_row(row)
+                        }
+                    };
+                    out.toggle_breakpoint = Some(line);
+                    folded = true;
                 } else if on_fold {
                     let line = match wrap.as_ref() {
                         Some(w) => w.line_at(p.y - text_rect.top() + view.scroll_y),
@@ -1775,6 +1802,20 @@ fn paint_editor(
         (((view.scroll_y + text_rect.height()) / line_h).ceil() as usize + 1).min(total_rows);
     let row_y = |row: usize| text_rect.top() + row as f32 * line_h - view.scroll_y;
 
+    // Debugger execution line: a soft yellow row.
+    if let Some(exec) = style.execution_line {
+        if exec < buffer.line_count() && !folds.hidden(exec) {
+            let cy = row_y(folds.row_of(exec));
+            if cy + line_h > text_rect.top() && cy < text_rect.bottom() {
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(rect.left(), cy), pos2(rect.right(), cy + line_h)),
+                    0.0,
+                    theme.yellow.gamma_multiply(0.14),
+                );
+            }
+        }
+    }
+
     // Active line tint.
     if focused {
         let cy = row_y(folds.row_of(buffer.cursor.line));
@@ -2070,6 +2111,50 @@ fn paint_editor(
         }
     }
 
+    // Breakpoint dots and the debugger's execution arrow, in the breakpoint
+    // column between the fold chevrons and the test markers.
+    for &(line, enabled) in &style.breakpoints {
+        let line = line as usize;
+        if line >= buffer.line_count() || folds.hidden(line) {
+            continue;
+        }
+        let row = folds.row_of(line);
+        if row < first || row >= last {
+            continue;
+        }
+        let cy = row_y(row);
+        if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
+            continue;
+        }
+        let center = pos2(rect.left() + 16.0 + BP_COL * 0.5, cy + line_h * 0.5);
+        if enabled {
+            gutter_painter.circle_filled(center, 4.5, theme.red);
+        } else {
+            gutter_painter.circle_stroke(center, 4.0, Stroke::new(1.4, theme.text_disabled));
+        }
+    }
+    if let Some(exec) = style.execution_line {
+        if exec < buffer.line_count() && !folds.hidden(exec) {
+            let row = folds.row_of(exec);
+            if row >= first && row < last {
+                let cy = row_y(row);
+                if cy + line_h >= text_rect.top() && cy <= text_rect.bottom() {
+                    let center = pos2(rect.left() + 16.0 + BP_COL * 0.5, cy + line_h * 0.5);
+                    let tri = vec![
+                        pos2(center.x - 4.0, center.y - 4.5),
+                        pos2(center.x - 4.0, center.y + 4.5),
+                        pos2(center.x + 4.5, center.y),
+                    ];
+                    gutter_painter.add(egui::Shape::convex_polygon(
+                        tri,
+                        theme.yellow,
+                        Stroke::NONE,
+                    ));
+                }
+            }
+        }
+    }
+
     // Fold chevrons in the gutter and a badge on collapsed lines.
     if wrap.is_none() {
         for row in first..last {
@@ -2147,7 +2232,10 @@ fn paint_editor(
                 continue;
             }
             let box_rect = Rect::from_min_size(
-                pos2(rect.left() + 18.0, cy + (line_h - 14.0) * 0.5),
+                pos2(
+                    rect.left() + 16.0 + BP_COL + 2.0,
+                    cy + (line_h - 14.0) * 0.5,
+                ),
                 vec2(14.0, 14.0),
             );
             let hovered = ui.rect_contains_pointer(box_rect);
@@ -2447,7 +2535,10 @@ fn paint_wrapped(
                 .unwrap_or(row_h)
                 .max(row_h);
             let box_rect = Rect::from_min_size(
-                pos2(rect.left() + 18.0, top + (height - 14.0) * 0.5),
+                pos2(
+                    rect.left() + 16.0 + BP_COL + 2.0,
+                    top + (height - 14.0) * 0.5,
+                ),
                 vec2(14.0, 14.0),
             );
             let hovered = ui.rect_contains_pointer(box_rect);
@@ -2456,6 +2547,52 @@ fn paint_wrapped(
                 .as_deref()
                 .and_then(|p| crate::test_runner::mark_for(p, tf.line));
             crate::ui::tests_view::paint_marker(&gutter_painter, box_rect, state, hovered, theme);
+        }
+    }
+
+    if let Some(exec) = style.execution_line {
+        let exec = exec.min(buffer.line_count().saturating_sub(1));
+        if !view.folds.hidden(exec) {
+            let top = top_of(exec);
+            let h = wrap.heights.get(exec).copied().unwrap_or(row_h).max(row_h);
+            painter.rect_filled(
+                Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), top + h)),
+                0.0,
+                theme.yellow.gamma_multiply(0.14),
+            );
+        }
+    }
+    {
+        let gutter_painter = painter.with_clip_rect(Rect::from_min_max(
+            rect.min,
+            pos2(text_rect.left(), rect.max.y),
+        ));
+        for &(line, enabled) in &style.breakpoints {
+            let line = line as usize;
+            if line < first || line >= last || view.folds.hidden(line) {
+                continue;
+            }
+            let top = top_of(line);
+            let height = wrap.heights.get(line).copied().unwrap_or(row_h).max(row_h);
+            let center = pos2(rect.left() + 16.0 + BP_COL * 0.5, top + height * 0.5);
+            if enabled {
+                gutter_painter.circle_filled(center, 4.5, theme.red);
+            } else {
+                gutter_painter.circle_stroke(center, 4.0, Stroke::new(1.4, theme.text_disabled));
+            }
+        }
+        if let Some(exec) = style.execution_line {
+            if exec >= first && exec < last && !view.folds.hidden(exec) {
+                let top = top_of(exec);
+                let height = wrap.heights.get(exec).copied().unwrap_or(row_h).max(row_h);
+                let center = pos2(rect.left() + 16.0 + BP_COL * 0.5, top + height * 0.5);
+                let tri = vec![
+                    pos2(center.x - 4.0, center.y - 4.5),
+                    pos2(center.x - 4.0, center.y + 4.5),
+                    pos2(center.x + 4.5, center.y),
+                ];
+                gutter_painter.add(egui::Shape::convex_polygon(tri, theme.yellow, Stroke::NONE));
+            }
         }
     }
 
@@ -4654,6 +4791,7 @@ target column",
             command: None,
             selection_action: None,
             run_test: None,
+            toggle_breakpoint: None,
             ghost_done: false,
         };
         let mut frame = ctx.run_ui(raw(events), |ui| {
@@ -4682,6 +4820,8 @@ target column",
             sticky: 0,
             indent: None,
             problems: Vec::new(),
+            breakpoints: Vec::new(),
+            execution_line: None,
         }
     }
 

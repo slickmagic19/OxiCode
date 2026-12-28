@@ -273,6 +273,42 @@ pub const ACTIONS: &[Action] = &[
         category: "Tabs",
         default: "Ctrl+Shift+Tab",
     },
+    // Debug
+    Action {
+        id: "toggle_breakpoint",
+        title: "Toggle Breakpoint",
+        desc: "Add or remove a breakpoint on the caret line.",
+        category: "Debug",
+        default: "F9",
+    },
+    Action {
+        id: "debug_start",
+        title: "Start / Continue Debugging",
+        desc: "Start debugging, or continue to the next breakpoint.",
+        category: "Debug",
+        default: "F5",
+    },
+    Action {
+        id: "debug_step_over",
+        title: "Step Over",
+        desc: "Run the current line and stop on the next one.",
+        category: "Debug",
+        default: "F10",
+    },
+    Action {
+        id: "debug_step_out",
+        title: "Step Out",
+        desc: "Run until the current function returns.",
+        category: "Debug",
+        default: "Shift+F11",
+    },
+    Action {
+        id: "debug_stop",
+        title: "Stop Debugging",
+        desc: "Disconnect from the debugger and end the session.",
+        category: "Debug",
+        default: "Shift+F5",
+    },
 ];
 
 pub fn action(id: &str) -> Option<&'static Action> {
