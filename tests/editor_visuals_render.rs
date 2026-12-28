@@ -536,7 +536,8 @@ fn clicking_a_collapsed_chevron_toggles_the_fold() {
     let frame = render_direct(&ctx, size, &mut file, &style);
     let font = theme::mono_font(style.font_size);
     let (row_h, char_w) = ctx.fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, '0')));
-    let gutter_w = 2.0 * char_w + 24.0;
+    // The gutter carries the digits, the fold column and the breakpoint column.
+    let gutter_w = 2.0 * char_w + 24.0 + 14.0;
     let separator = frame
         .shapes
         .iter()
