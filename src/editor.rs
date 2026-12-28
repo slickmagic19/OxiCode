@@ -620,11 +620,18 @@ impl Buffer {
         } else {
             String::new()
         };
-        let next_indent = if opens && is_closing_only(&after) {
-            base_indent.clone()
-        } else {
-            format!("{base_indent}{extra}")
-        };
+        if opens && is_closing_only(&after) {
+            let inner_indent = format!("{base_indent}{extra}");
+            self.lines[self.cursor.line] = before.clone();
+            self.lines
+                .insert(self.cursor.line + 1, inner_indent.clone());
+            self.lines
+                .insert(self.cursor.line + 2, format!("{base_indent}{after}"));
+            self.cursor = Pos::new(self.cursor.line + 1, inner_indent.chars().count());
+            self.touched();
+            return;
+        }
+        let next_indent = format!("{base_indent}{extra}");
         self.lines[self.cursor.line] = before.clone();
         self.lines
             .insert(self.cursor.line + 1, format!("{next_indent}{after}"));
