@@ -892,6 +892,8 @@ pub struct EditorOutput {
     pub zoom: f32,
     /// Something the editor menu asked for that only the app can carry out.
     pub command: Option<EditorCommand>,
+    /// An agent action picked from the selection menu.
+    pub selection_action: Option<crate::ui::agent_panel::SelectionAction>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -914,6 +916,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         save: false,
         zoom: 0.0,
         command: None,
+        selection_action: None,
     };
     let font = theme::mono_font(style.font_size);
     let (row_h, char_w) = ui
@@ -1314,6 +1317,15 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             if crate::ui::menu_item(ui, theme, "Select All", "Ctrl+A", true) {
                 buffer.select_all();
                 ui.close();
+            }
+            if has_sel {
+                crate::ui::menu_gap(ui);
+                for action in crate::ui::agent_panel::SelectionAction::ALL {
+                    if crate::ui::menu_item(ui, theme, action.label(), "", true) {
+                        out.selection_action = Some(action);
+                        ui.close();
+                    }
+                }
             }
             crate::ui::menu_gap(ui);
             if crate::ui::menu_item(ui, theme, "Toggle Comment", "Ctrl+/", true) {
@@ -4072,6 +4084,7 @@ target column",
             save: false,
             zoom: 0.0,
             command: None,
+            selection_action: None,
         };
         let mut frame = ctx.run_ui(raw(events), |ui| {
             handle_keys(

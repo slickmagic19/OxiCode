@@ -72,6 +72,8 @@ pub struct OxiApp {
     agent: AgentData,
     agent_ui: AgentUi,
     agent_cmd: agent::WorkerHandle,
+    /// Per-turn snapshots of files the agent changed, for "Revert this turn".
+    checkpoints: crate::checkpoints::Checkpoints,
     agent_rx: Receiver<Ev>,
     palette: PaletteState,
     /// Side-by-side Markdown preview beside the focused editor (Ctrl+K V).
@@ -485,6 +487,7 @@ impl OxiApp {
             },
             agent_cmd,
             agent_rx,
+            checkpoints: crate::checkpoints::Checkpoints::new(),
             palette: PaletteState::default(),
             preview: crate::ui::preview_view::PreviewState::default(),
             settings_open: false,
@@ -2145,6 +2148,25 @@ _Exported from OxiCode_
                     if text.is_empty() {
                         continue;
                     }
+                    let open_paths: Vec<std::path::PathBuf> = self
+                        .open
+                        .iter()
+                        .filter_map(|f| f.buffer.path.clone())
+                        .collect();
+                    let index: &[String] = if self.index.is_empty() {
+                        &self.agent_ui.mention_files
+                    } else {
+                        &self.index
+                    };
+                    self.checkpoints.begin_turn(
+                        self.agent.active.clone(),
+                        &text,
+                        self.workspace.as_deref(),
+                        index,
+                        &open_paths,
+                        self.agent.messages.len(),
+                    );
+                    self.agent_ui.revert_confirm = None;
                     self.agent_ui.composer.clear();
                     self.agent_ui.stick_bottom = true;
                     self.agent.error = None;
@@ -2315,7 +2337,73 @@ _Exported from OxiCode_
                     self.agent_cmd.send(Cmd::CancelSignIn);
                 }
                 AgentAction::InstallKilo => self.agent_cmd.send(Cmd::InstallKilo),
+                AgentAction::RevertTurn(id) => match self.checkpoints.revert(id) {
+                    Ok(outcome) => {
+                        crate::checkpoints::reload_buffers(&mut self.open, &outcome.paths);
+                        self.agent_ui.turn_checkpoints =
+                            self.checkpoints.view_for(self.agent.active.as_deref());
+                        let msg = if outcome.files.len() == 1 {
+                            format!("Reverted {} to its pre-turn content", outcome.files[0])
+                        } else {
+                            format!(
+                                "Reverted {} files to their pre-turn content",
+                                outcome.files.len()
+                            )
+                        };
+                        self.toast(msg, false);
+                    }
+                    Err(err) => self.toast(err, true),
+                },
             }
+        }
+    }
+
+    /// Run an editor selection action through the agent panel: Ask and Send
+    /// pre-fill the composer, Explain and Fix send right away.
+    fn selection_agent_action(
+        &mut self,
+        idx: usize,
+        action: crate::ui::agent_panel::SelectionAction,
+    ) {
+        let workspace = self.workspace.clone();
+        let Some((text, path, start_line, end_line)) = self.open.get(idx).and_then(|file| {
+            let (a, b) = file.buffer.selection()?;
+            let text = file.buffer.selected_text();
+            if text.trim().is_empty() {
+                return None;
+            }
+            let (lo, hi) = if (a.line, a.col) <= (b.line, b.col) {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let end_line = if hi.col == 0 && hi.line > lo.line {
+                hi.line
+            } else {
+                hi.line + 1
+            };
+            let path = file.buffer.path.as_deref().map(|p| {
+                workspace
+                    .as_deref()
+                    .and_then(|root| p.strip_prefix(root).ok())
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| p.display().to_string())
+            });
+            Some((text, path, lo.line + 1, end_line))
+        }) else {
+            return;
+        };
+        let req = crate::ui::agent_panel::SelectionRequest {
+            action,
+            path,
+            start_line,
+            end_line,
+            text,
+        };
+        let send = crate::ui::agent_panel::apply_selection_action(&mut self.agent_ui, &req);
+        self.agent_open = true;
+        if let Some(act) = send {
+            self.handle_agent_actions(vec![act]);
         }
     }
 
@@ -4918,6 +5006,9 @@ _Exported from OxiCode_
                     EditorCommand::GotoDefinition => self.goto_definition(),
                 }
             }
+            if let Some(action) = out.selection_action {
+                self.selection_agent_action(idx, action);
+            }
             if out.zoom != 0.0 {
                 let next = if out.zoom <= -1000.0 {
                     12.5
@@ -5692,6 +5783,12 @@ _Exported from OxiCode_
 
     fn agent_section(&mut self, ui: &mut Ui) {
         self.agent.titles = self.settings.session_titles.clone();
+        self.checkpoints.observe(
+            self.agent.active.as_deref(),
+            &self.agent.messages,
+            self.workspace.as_deref(),
+        );
+        self.agent_ui.turn_checkpoints = self.checkpoints.view_for(self.agent.active.as_deref());
         if self.agent_ui.mention_files.is_empty() {
             if let Some(root) = &self.workspace {
                 self.agent_ui.mention_files = fs_ops::index_files(root, fs_ops::MAX_INDEX_FILES);
