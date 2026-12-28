@@ -123,6 +123,10 @@ pub struct OxiApp {
     diag_running: bool,
     diag_rx: Option<std::sync::mpsc::Receiver<Vec<crate::diagnostics::Diagnostic>>>,
     diag_pending: bool,
+    /// Workspace linter problems (clippy, eslint, ruff, go vet) and its worker.
+    lint_problems: Vec<crate::diagnostics::Diagnostic>,
+    lint_rx: Option<std::sync::mpsc::Receiver<crate::lint::LintOutcome>>,
+    lint_running: bool,
     /// Language server client, its merged problems and popup state.
     lsp: crate::lsp::LspManager,
     lsp_problems: Vec<crate::diagnostics::Diagnostic>,
@@ -311,44 +315,82 @@ struct ComparePick {
     files: Vec<String>,
 }
 
-/// Run the language's formatter over `text` and return what it produced.
-/// rustfmt reads stdin with `--emit stdout`; prettier takes a virtual filename
-/// so it picks the right parser.
-fn format_source(path: &std::path::Path, text: &str) -> Result<String, String> {
-    use crate::lang::Lang;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+/// How one language's formatter is invoked over stdin, plus an optional
+/// fallback tool used when the first one is not installed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FmtSpec {
+    pub program: &'static str,
+    pub args: Vec<String>,
+    pub fallback: Option<(&'static str, Vec<String>)>,
+}
 
-    let (program, args): (&str, Vec<String>) = match crate::lang::detect(path) {
-        Lang::Rust => (
-            "rustfmt",
-            vec![
-                "--edition".into(),
-                "2021".into(),
-                "--emit".into(),
-                "stdout".into(),
-            ],
-        ),
+impl FmtSpec {
+    fn new<const N: usize>(program: &'static str, args: [&str; N]) -> Self {
+        Self {
+            program,
+            args: args.iter().map(|a| a.to_string()).collect(),
+            fallback: None,
+        }
+    }
+}
+
+/// Pick the formatter for a language, with the virtual filename some tools
+/// need. `None` when the language has no formatter.
+pub fn format_spec(lang: crate::lang::Lang, file_name: &str) -> Option<FmtSpec> {
+    use crate::lang::Lang;
+    let name = if file_name.is_empty() {
+        "file"
+    } else {
+        file_name
+    };
+    let spec = match lang {
+        Lang::Rust => FmtSpec::new("rustfmt", ["--edition", "2021", "--emit", "stdout"]),
         Lang::JavaScript
         | Lang::TypeScript
+        | Lang::Jsx
+        | Lang::Tsx
         | Lang::Json
         | Lang::Css
         | Lang::Markdown
-        | Lang::Html => {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "file".into());
-            (
-                program_for_prettier(),
-                vec!["--stdin-filepath".into(), name],
-            )
+        | Lang::Html => FmtSpec::new(program_for_prettier(), ["--stdin-filepath", name]),
+        Lang::Python => FmtSpec {
+            program: "black",
+            args: vec!["-q".into(), "-".into()],
+            fallback: Some((
+                "ruff",
+                vec![
+                    "format".into(),
+                    "--stdin-filename".into(),
+                    name.into(),
+                    "-".into(),
+                ],
+            )),
+        },
+        Lang::Go => FmtSpec::new("gofmt", [] as [&str; 0]),
+        Lang::C | Lang::Cpp => {
+            let flag = format!("--assume-filename={name}");
+            FmtSpec::new("clang-format", [flag.as_str()])
         }
-        _ => return Err("No formatter for this language".into()),
+        _ => return None,
     };
+    Some(spec)
+}
 
+enum RunFmt {
+    Ok(String),
+    Missing,
+    Failed(String),
+}
+
+fn spawn_formatter(
+    program: &str,
+    args: &[String],
+    text: &str,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
     let mut cmd = Command::new(program);
-    cmd.args(&args)
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -357,18 +399,35 @@ fn format_source(path: &std::path::Path, text: &str) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| format!("{program} is not on PATH"))?;
+    let mut child = cmd.spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(text.as_bytes());
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("{program} failed: {e}"))?;
+    child.wait_with_output()
+}
+
+fn run_formatter(program: &str, args: &[String], text: &str) -> RunFmt {
+    let out = match spawn_formatter(program, args, text) {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            {
+                match spawn_formatter(&format!("{program}.cmd"), args, text) {
+                    Ok(out) => out,
+                    Err(_) => return RunFmt::Missing,
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = err;
+                return RunFmt::Missing;
+            }
+        }
+        Err(err) => return RunFmt::Failed(format!("{program} failed: {err}")),
+    };
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
+        return RunFmt::Failed(if err.is_empty() {
             format!("{program} failed")
         } else {
             err
@@ -376,9 +435,144 @@ fn format_source(path: &std::path::Path, text: &str) -> Result<String, String> {
     }
     let formatted = String::from_utf8_lossy(&out.stdout).to_string();
     if formatted.trim().is_empty() {
-        return Err(format!("{program} returned nothing"));
+        return RunFmt::Failed(format!("{program} returned nothing"));
     }
-    Ok(formatted)
+    RunFmt::Ok(formatted)
+}
+
+/// Run the language's formatter over `text` and return what it produced.
+/// rustfmt reads stdin with `--emit stdout`; prettier takes a virtual filename
+/// so it picks the right parser.
+fn format_source(path: &std::path::Path, text: &str) -> Result<String, String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let spec = format_spec(crate::lang::detect(path), &name)
+        .ok_or_else(|| "No formatter for this language".to_string())?;
+    match run_formatter(spec.program, &spec.args, text) {
+        RunFmt::Ok(out) => Ok(out),
+        RunFmt::Missing => match spec.fallback {
+            Some((program, args)) => match run_formatter(program, &args, text) {
+                RunFmt::Ok(out) => Ok(out),
+                RunFmt::Missing => Err(format!("{program} is not on PATH")),
+                RunFmt::Failed(e) => Err(e),
+            },
+            None => Err(format!("{} is not on PATH", spec.program)),
+        },
+        RunFmt::Failed(e) => Err(e),
+    }
+}
+
+struct LineHunk {
+    old_start: usize,
+    old_end: usize,
+    new: Vec<String>,
+}
+
+/// Line-level differences between two texts from a longest-common-subsequence
+/// alignment: each hunk replaces `old_start..old_end` with `new`.
+fn line_hunks(old: &[&str], new: &[&str]) -> Vec<LineHunk> {
+    let (n, m) = (old.len(), new.len());
+    if n > 4000 || m > 4000 || n * m > 4_000_000 {
+        return Vec::new();
+    }
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old[i] == new[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut hunks = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n || j < m {
+        if i < n && j < m && old[i] == new[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let (start_i, start_j) = (i, j);
+        while i < n || j < m {
+            if i < n && j < m && old[i] == new[j] {
+                break;
+            }
+            if j < m && (i == n || dp[i][j + 1] >= dp[i + 1][j]) {
+                j += 1;
+            } else {
+                i += 1;
+            }
+        }
+        hunks.push(LineHunk {
+            old_start: start_i,
+            old_end: i,
+            new: new[start_j..j].iter().map(|s| s.to_string()).collect(),
+        });
+    }
+    hunks
+}
+
+fn trim_lines(text: &str, start: usize, end: usize) -> Option<String> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut changed = false;
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if idx >= start && idx <= end {
+            let cut = line.trim_end();
+            if cut.len() != line.len() {
+                changed = true;
+                out.push(cut.to_string());
+                continue;
+            }
+        }
+        out.push((*line).to_string());
+    }
+    changed.then(|| out.join("\n"))
+}
+
+/// Format only lines `start_line..=end_line` (0-based) of `text`. The whole
+/// document is fed to the formatter and its line diff is applied only where a
+/// change falls completely inside the range; if the formatter rejects the
+/// document or touches nothing inside the range, trailing whitespace in the
+/// range is trimmed instead.
+pub fn format_range(
+    path: &std::path::Path,
+    text: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Result<String, String> {
+    let orig: Vec<&str> = text.split('\n').collect();
+    let last = orig.len().saturating_sub(1);
+    let start = start_line.min(last);
+    let end = end_line.min(last).max(start);
+    let formatted = match format_source(path, text) {
+        Ok(formatted) => formatted,
+        Err(err) => return trim_lines(text, start, end).ok_or(err),
+    };
+    let new_lines: Vec<&str> = formatted.split('\n').collect();
+    let mut result: Vec<String> = orig.iter().map(|l| l.to_string()).collect();
+    let mut changed = false;
+    let hunks = line_hunks(&orig, &new_lines);
+    for hunk in hunks.into_iter().rev() {
+        let inside = hunk.old_start >= start
+            && hunk.old_end <= end + 1
+            && (hunk.old_start < hunk.old_end || hunk.old_start <= end);
+        if !inside {
+            continue;
+        }
+        result.splice(hunk.old_start..hunk.old_end, hunk.new.iter().cloned());
+        changed = true;
+    }
+    if changed {
+        let next = result.join("\n");
+        if next != text {
+            return Ok(next);
+        }
+    }
+    Ok(trim_lines(text, start, end).unwrap_or_else(|| text.to_string()))
 }
 
 /// prettier is a `.cmd` shim on Windows, so spawn the wrapper there.
@@ -623,6 +817,9 @@ impl OxiApp {
             diag_running: false,
             diag_rx: None,
             diag_pending: false,
+            lint_problems: Vec::new(),
+            lint_rx: None,
+            lint_running: false,
             lsp: crate::lsp::LspManager::new(),
             lsp_problems: Vec::new(),
             lsp_hover: None,
@@ -4855,6 +5052,92 @@ _Exported from OxiCode_
         }
     }
 
+    /// Format only the lines the selection touches, leaving the rest alone.
+    fn format_selection(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let Some(path) = self.open[idx].buffer.path.clone() else {
+            self.toast("Save the file before formatting it", true);
+            return;
+        };
+        let Some((start, end)) = self.open[idx].buffer.selection() else {
+            self.toast("Select the code to format first", true);
+            return;
+        };
+        let last_line = if end.col == 0 && end.line > start.line {
+            end.line - 1
+        } else {
+            end.line
+        };
+        let text = self.open[idx].buffer.text();
+        match format_range(&path, &text, start.line, last_line) {
+            Ok(next) if next != text => {
+                self.open[idx].buffer.replace_all_text(&next);
+                self.open[idx].preview = false;
+                self.toast("Formatted selection", false);
+            }
+            Ok(_) => self.toast("Selection is already formatted", false),
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// Run the workspace's linters on a background thread and fold their
+    /// findings into the Problems panel.
+    fn run_lint(&mut self) {
+        let Some(ws) = self.workspace.clone() else {
+            self.toast("Open a folder before running lint", true);
+            return;
+        };
+        if self.lint_running {
+            self.toast("Lint is already running", false);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.lint_rx = Some(rx);
+        self.lint_running = true;
+        self.problems_open = true;
+        self.toast("Running workspace lint…", false);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::lint::lint_workspace_detailed(&ws));
+        });
+    }
+
+    fn poll_lint(&mut self) {
+        let received = match &self.lint_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(outcome) => Some(Some(outcome)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+            },
+            None => None,
+        };
+        match received {
+            Some(Some(outcome)) => {
+                self.lint_rx = None;
+                self.lint_running = false;
+                let count = outcome.diagnostics.len();
+                self.lint_problems = outcome.diagnostics;
+                if outcome.notes.is_empty() {
+                    self.toast(
+                        format!(
+                            "Lint found {count} problem{}",
+                            if count == 1 { "" } else { "s" }
+                        ),
+                        false,
+                    );
+                } else {
+                    self.toast(outcome.notes.join(" · "), true);
+                }
+            }
+            Some(None) => {
+                self.lint_rx = None;
+                self.lint_running = false;
+            }
+            None => {}
+        }
+    }
+
     /// Ctrl+= / Ctrl+- / Ctrl+0: step the editor font, `-1000` resets it.
     fn zoom_font(&mut self, delta: f32) {
         let next = if delta <= -1000.0 {
@@ -5066,6 +5349,8 @@ _Exported from OxiCode_
             C::QuickFix => self.quick_fix(),
             C::SignatureHelp => self.signature_help(),
             C::FormatDocument => self.format_active(),
+            C::FormatSelection => self.format_selection(),
+            C::RunLint => self.run_lint(),
             C::FindInFile => {
                 if let Some(idx) = self.active {
                     self.open[idx].view.find_open = true;
@@ -7225,7 +7510,7 @@ _Exported from OxiCode_
             if crate::ui::problems_view::badge(
                 ui,
                 &self.merged_problems(),
-                self.diag_running,
+                self.diag_running || self.lint_running,
                 theme::active(),
             ) {
                 self.toggle_problems();
@@ -7696,9 +7981,11 @@ _Exported from OxiCode_
     }
 
     fn merged_problems(&self) -> Vec<crate::diagnostics::Diagnostic> {
-        let mut out = self.problems.clone();
-        out.extend(self.lsp_problems.iter().cloned());
-        out
+        crate::diagnostics::merge_problems([
+            self.problems.clone(),
+            self.lsp_problems.clone(),
+            self.lint_problems.clone(),
+        ])
     }
 
     fn lsp_anchor(&self, ctx: &egui::Context) -> egui::Pos2 {
@@ -9523,6 +9810,10 @@ impl eframe::App for OxiApp {
             self.poll_diagnostics();
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+        if self.lint_running {
+            self.poll_lint();
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
         self.poll_lsp(&ctx);
         if self.tests_open && self.workspace.is_some() && self.test_tree_root != self.workspace {
             self.refresh_test_tree();
@@ -9765,7 +10056,7 @@ impl eframe::App for OxiApp {
                 let outcome = crate::ui::problems_view::show(
                     ui,
                     &merged,
-                    self.diag_running,
+                    self.diag_running || self.lint_running,
                     workspace.as_deref(),
                     theme::active(),
                 );
