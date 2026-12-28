@@ -622,6 +622,377 @@ fn entry_row(ui: &mut Ui, entry: &GitEntry, staged: bool, theme: &Theme, out: &m
     });
 }
 
+// ---------------------------------------------------------------------------
+// Hunk-aware diff viewer modal
+// ---------------------------------------------------------------------------
+
+/// Cached parse of the open file's diffs plus the pending revert confirmation
+/// and the last action's notice.
+#[derive(Default)]
+pub struct DiffUi {
+    loaded: Option<(String, String)>,
+    pub unstaged: crate::git::ParsedDiff,
+    pub staged: crate::git::ParsedDiff,
+    /// `(staged, hunk index)` waiting for the Revert confirmation.
+    pub pending_revert: Option<(bool, usize)>,
+    /// Last action's message and whether it is an error.
+    pub notice: Option<(String, bool)>,
+}
+
+impl DiffUi {
+    fn sync(&mut self, root: &std::path::Path, path: &str, text: &str) {
+        let key = (path.to_string(), text.to_string());
+        if self.loaded.as_ref() == Some(&key) {
+            return;
+        }
+        self.loaded = Some(key);
+        self.unstaged =
+            crate::git::unstaged_diff(root, path).unwrap_or_else(|err| crate::git::ParsedDiff {
+                header: format!("Could not read diff: {err}"),
+                ..Default::default()
+            });
+        self.staged =
+            crate::git::staged_diff(root, path).unwrap_or_else(|err| crate::git::ParsedDiff {
+                header: format!("Could not read staged diff: {err}"),
+                ..Default::default()
+            });
+        self.pending_revert = None;
+    }
+}
+
+#[derive(Default)]
+pub struct DiffOutcome {
+    pub close: bool,
+    /// The path whose working tree or index changed, so the app can refresh
+    /// Git status and reload a clean open tab.
+    pub changed_path: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HunkOp {
+    Stage,
+    Unstage,
+    Revert,
+}
+
+enum DiffClick {
+    StageHunk,
+    UnstageHunk,
+    AskRevert,
+    ConfirmRevert,
+    CancelRevert,
+}
+
+/// Diff viewer modal: every unstaged hunk gets Stage Hunk / Revert Hunk and
+/// every staged hunk gets Unstage Hunk. Reverting asks for confirmation in
+/// place before touching the working tree.
+pub fn diff_modal(
+    ctx: &egui::Context,
+    diff_view: &mut Option<(String, String)>,
+    state: &mut DiffUi,
+    root: Option<&std::path::Path>,
+    theme: &Theme,
+) -> DiffOutcome {
+    let mut out = DiffOutcome::default();
+    let Some((path, text)) = diff_view.clone() else {
+        return out;
+    };
+    let Some(root) = root else {
+        return out;
+    };
+    state.sync(root, &path, &text);
+
+    let screen = ctx.content_rect();
+    let width = 820.0f32.min(screen.width() - 60.0);
+    let height = (screen.height() - 120.0).min(620.0);
+    let mut close = false;
+    let mut op: Option<(HunkOp, crate::git::Hunk)> = None;
+
+    egui::Area::new(egui::Id::unique("diff-scrim"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.left_top())
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            if resp.clicked() {
+                close = true;
+            }
+        });
+
+    let unstaged = state.unstaged.clone();
+    let staged = state.staged.clone();
+    let pending = state.pending_revert;
+    let notice = state.notice.clone();
+    let changed_lines = unstaged
+        .hunks
+        .iter()
+        .chain(staged.hunks.iter())
+        .map(|h| h.lines.len())
+        .sum::<usize>();
+
+    egui::Area::new(egui::Id::unique("diff-modal"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos2(
+            screen.center().x - width / 2.0,
+            (screen.center().y - height / 2.0).max(screen.top() + 30.0),
+        ))
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme.panel)
+                .stroke(egui::Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(space::RADIUS_L))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 16],
+                    blur: 40,
+                    spread: 0,
+                    color: Color32::from_black_alpha(120),
+                })
+                .inner_margin(egui::Margin::ZERO)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.horizontal(|ui| {
+                        ui.add_space(space::M);
+                        ui.label(
+                            RichText::new("Diff")
+                                .size(11.0)
+                                .color(theme.text_faint)
+                                .extra_letter_spacing(0.6),
+                        );
+                        ui.label(RichText::new(&path).size(11.5).color(theme.text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(space::S);
+                            if crate::ui::icon_button(ui, Icon::Close, 22.0, "Close", theme).clicked()
+                            {
+                                close = true;
+                            }
+                            ui.label(
+                                RichText::new(format!("{changed_lines} diff lines"))
+                                    .size(10.0)
+                                    .color(theme.text_disabled),
+                            );
+                        });
+                    });
+                    crate::ui::hline(ui, theme);
+                    if let Some((message, is_error)) = &notice {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(space::M);
+                            ui.label(
+                                RichText::new(message)
+                                    .size(11.0)
+                                    .color(if *is_error { theme.red } else { theme.green }),
+                            );
+                        });
+                    }
+                    crate::ui::vscroll(ui, "diff-body")
+                        .max_height(height - 42.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(width - 2.0);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let mut any = false;
+                            for (is_staged, parsed, title) in [
+                                (false, &unstaged, "Unstaged Changes"),
+                                (true, &staged, "Staged Changes"),
+                            ] {
+                                if parsed.binary {
+                                    any = true;
+                                    crate::ui::section_label(ui, title, theme);
+                                    diff_message_row(
+                                        ui,
+                                        "Binary file — hunk actions are not available. Stage or unstage the whole file from the Changes list.",
+                                        theme,
+                                    );
+                                    continue;
+                                }
+                                if parsed.hunks.is_empty() {
+                                    continue;
+                                }
+                                any = true;
+                                crate::ui::section_label(ui, title, theme);
+                                for (hi, hunk) in parsed.hunks.iter().enumerate() {
+                                    if let Some(click) = hunk_header_row(ui, hunk, is_staged, theme)
+                                    {
+                                        match click {
+                                            DiffClick::StageHunk => {
+                                                op = Some((HunkOp::Stage, hunk.clone()))
+                                            }
+                                            DiffClick::UnstageHunk => {
+                                                op = Some((HunkOp::Unstage, hunk.clone()))
+                                            }
+                                            DiffClick::AskRevert => {
+                                                state.pending_revert = Some((is_staged, hi))
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    for line in &hunk.lines {
+                                        diff_line_row(ui, line, theme);
+                                    }
+                                    if pending == Some((is_staged, hi)) {
+                                        if let Some(click) = revert_confirm_row(ui, theme) {
+                                            match click {
+                                                DiffClick::ConfirmRevert => {
+                                                    op = Some((HunkOp::Revert, hunk.clone()));
+                                                    state.pending_revert = None;
+                                                }
+                                                DiffClick::CancelRevert => {
+                                                    state.pending_revert = None;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    ui.add_space(space::S);
+                                }
+                            }
+                            if !any {
+                                ui.add_space(space::L);
+                                diff_message_row(ui, "No remaining changes for this file.", theme);
+                                ui.add_space(space::L);
+                            }
+                        });
+                });
+        });
+
+    if let Some((kind, hunk)) = op {
+        let result = match kind {
+            HunkOp::Stage => crate::git::stage_hunk(root, &path, &hunk),
+            HunkOp::Unstage => crate::git::unstage_hunk(root, &path, &hunk),
+            HunkOp::Revert => crate::git::revert_hunk(root, &path, &hunk),
+        };
+        match result {
+            Ok(()) => {
+                let label = match kind {
+                    HunkOp::Stage => "Staged hunk",
+                    HunkOp::Unstage => "Unstaged hunk",
+                    HunkOp::Revert => "Reverted hunk",
+                };
+                state.notice = Some((label.to_string(), false));
+                state.pending_revert = None;
+                out.changed_path = Some(path.clone());
+                let fresh = crate::git::combined_diff(root, &path).unwrap_or_default();
+                *diff_view = Some((path.clone(), fresh));
+                state.loaded = None;
+            }
+            Err(err) => {
+                state.notice = Some((err, true));
+                state.pending_revert = None;
+            }
+        }
+    }
+    if close {
+        out.close = true;
+    } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if state.pending_revert.is_some() {
+            state.pending_revert = None;
+        } else {
+            out.close = true;
+        }
+    }
+    out
+}
+
+fn diff_message_row(ui: &mut Ui, message: &str, theme: &Theme) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(space::M);
+        ui.label(RichText::new(message).size(11.0).color(theme.text_dim));
+    });
+    ui.add_space(space::S);
+}
+
+fn hunk_header_row(
+    ui: &mut Ui,
+    hunk: &crate::git::Hunk,
+    staged: bool,
+    theme: &Theme,
+) -> Option<DiffClick> {
+    let mut click = None;
+    ui.horizontal(|ui| {
+        ui.add_space(space::M);
+        let label = format!("{}  +{} -{}", hunk.label(), hunk.added(), hunk.removed());
+        ui.add(
+            egui::Label::new(
+                RichText::new(label)
+                    .font(theme::mono_font(10.5))
+                    .color(theme.accent),
+            )
+            .truncate(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(space::S);
+            if staged {
+                if crate::ui::secondary_button(ui, "Unstage Hunk", theme).clicked() {
+                    click = Some(DiffClick::UnstageHunk);
+                }
+            } else {
+                if crate::ui::secondary_button(ui, "Revert Hunk", theme).clicked() {
+                    click = Some(DiffClick::AskRevert);
+                }
+                if crate::ui::secondary_button(ui, "Stage Hunk", theme).clicked() {
+                    click = Some(DiffClick::StageHunk);
+                }
+            }
+        });
+    });
+    click
+}
+
+fn revert_confirm_row(ui: &mut Ui, theme: &Theme) -> Option<DiffClick> {
+    let mut click = None;
+    ui.horizontal(|ui| {
+        ui.add_space(space::M);
+        ui.label(
+            RichText::new("Revert this hunk? Working-tree changes in it will be lost.")
+                .size(11.0)
+                .color(theme.yellow),
+        );
+        if crate::ui::secondary_button(ui, "Revert", theme).clicked() {
+            click = Some(DiffClick::ConfirmRevert);
+        }
+        if crate::ui::ghost_button(ui, "Cancel", theme).clicked() {
+            click = Some(DiffClick::CancelRevert);
+        }
+    });
+    click
+}
+
+fn diff_line_row(ui: &mut Ui, line: &str, theme: &Theme) {
+    let added = line.starts_with('+') && !line.starts_with("+++");
+    let removed = line.starts_with('-') && !line.starts_with("---");
+    let color = if line.starts_with("+++") || line.starts_with("---") {
+        theme.text_faint
+    } else if added {
+        theme.green
+    } else if removed {
+        theme.red
+    } else if line.starts_with("@@") {
+        theme.accent
+    } else if line.starts_with('\\') {
+        theme.text_faint
+    } else {
+        theme.text_dim
+    };
+    let bg = if added {
+        Color32::from_rgba_unmultiplied(0x30, 0xd1, 0x58, 16)
+    } else if removed {
+        Color32::from_rgba_unmultiplied(0xf4, 0x45, 0x3a, 16)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 0.0, bg);
+    }
+    ui.painter().text(
+        pos2(rect.left() + space::M, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        line,
+        theme::mono_font(11.0),
+        color,
+    );
+}
+
 fn status_badge(entry: &GitEntry, staged: bool, theme: &Theme) -> (String, Color32) {
     let code = if staged { entry.index } else { entry.work };
     let (letter, color) = match code {

@@ -97,6 +97,10 @@ pub struct OxiApp {
     close_confirm: Option<usize>,
     pending_discard: Option<String>,
     diff_view: Option<(String, String)>,
+    diff_ui: crate::ui::git_view::DiffUi,
+    blame_key: Option<(std::path::PathBuf, u128, String)>,
+    blame_lines: std::collections::HashMap<usize, crate::git::BlameLine>,
+    blame: Option<crate::git::BlameLine>,
     applied_font: f32,
     applied_scale: f32,
     sidebar_width: f32,
@@ -495,6 +499,10 @@ impl OxiApp {
             close_confirm: None,
             pending_discard: None,
             diff_view: None,
+            diff_ui: crate::ui::git_view::DiffUi::default(),
+            blame_key: None,
+            blame_lines: std::collections::HashMap::new(),
+            blame: None,
             title: String::new(),
             started: Instant::now(),
             pending_session_focus: false,
@@ -949,6 +957,10 @@ _Exported from OxiCode_
         self.ws_symbols_pending = false;
         self.search = SearchState::default();
         self.git = crate::ui::git_view::GitUi::default();
+        self.diff_ui = crate::ui::git_view::DiffUi::default();
+        self.blame_key = None;
+        self.blame_lines.clear();
+        self.blame = None;
         if self.terminal.visible {
             self.terminal.restart(&root);
         }
@@ -4205,8 +4217,11 @@ _Exported from OxiCode_
                 }
                 if let Some(rel) = outcome.diff {
                     if let Some(root) = self.workspace.clone() {
-                        match crate::git::diff(&root, &rel) {
-                            Ok(text) => self.diff_view = Some((rel, text)),
+                        match crate::git::combined_diff(&root, &rel) {
+                            Ok(text) => {
+                                self.diff_ui = crate::ui::git_view::DiffUi::default();
+                                self.diff_view = Some((rel, text));
+                            }
                             Err(err) => self.toast(err, true),
                         }
                     }
@@ -4828,6 +4843,7 @@ _Exported from OxiCode_
                 crate::ui::image_view::show(ui, image, theme::active());
                 return;
             }
+            editor_view::conflict_strip(ui, &mut self.open[idx], theme::active());
             // A tab switch hands the keyboard to the editor that just became
             // active, the way VS Code does, so the arrows work without a click.
             let active_path = self.open[idx].buffer.path.clone();
@@ -5215,9 +5231,69 @@ _Exported from OxiCode_
         }
     }
 
+    /// Query `git blame` for the active file's caret line, cached per line
+    /// until the file, its timestamp or the repository head changes.
+    fn refresh_blame(&mut self) {
+        let Some(idx) = self.active else {
+            self.blame = None;
+            return;
+        };
+        let Some(root) = self.workspace.clone() else {
+            self.blame = None;
+            return;
+        };
+        let Some(file) = self.open.get(idx) else {
+            self.blame = None;
+            return;
+        };
+        if file.image.is_some() || file.buffer.dirty || !self.git.status.repo {
+            self.blame = None;
+            return;
+        }
+        let Some(path) = file.buffer.path.clone() else {
+            self.blame = None;
+            return;
+        };
+        let Ok(rel) = path.strip_prefix(&root) else {
+            self.blame = None;
+            return;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let line = file.buffer.cursor.line + 1;
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let head = self
+            .git
+            .info
+            .commits
+            .first()
+            .map(|c| c.hash.clone())
+            .unwrap_or_default();
+        let key = (path, mtime, head);
+        if self.blame_key.as_ref() != Some(&key) {
+            self.blame_key = Some(key);
+            self.blame_lines.clear();
+        }
+        self.blame = match self.blame_lines.get(&line) {
+            Some(blame) => Some(blame.clone()),
+            None => match crate::git::blame_line(&root, &rel, line) {
+                Ok(blame) => {
+                    self.blame_lines.insert(line, blame.clone());
+                    Some(blame)
+                }
+                Err(_) => None,
+            },
+        };
+    }
+
     fn statusbar(&mut self, ui: &mut Ui) {
         let mut sign_in = false;
         let mut start_update = false;
+        self.refresh_blame();
         ui.horizontal_centered(|ui| {
             ui.add_space(space::L);
             let mut shown_path = false;
@@ -5240,6 +5316,10 @@ _Exported from OxiCode_
                     let _ = label;
                     if file.buffer.dirty {
                         ui.label(RichText::new("●").size(9.0).color(theme::active().accent));
+                    }
+                    if let Some(blame) = &self.blame {
+                        ui.add_space(space::M);
+                        editor_view::blame_label(ui, blame, theme::active());
                     }
                     shown_path = true;
 
@@ -5885,123 +5965,45 @@ _Exported from OxiCode_
     }
 
     fn diff_modal(&mut self, ctx: &egui::Context) {
-        let Some((path, diff)) = self.diff_view.clone() else {
+        if self.diff_view.is_none() {
             return;
-        };
-        let mut close = false;
-        let screen = ctx.content_rect();
-        let width = 820.0f32.min(screen.width() - 60.0);
-        let height = (screen.height() - 120.0).min(620.0);
-        egui::Area::new(Id::unique("diff-scrim"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.left_top())
-            .show(ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
-                if resp.clicked() {
-                    close = true;
-                }
-            });
-        egui::Area::new(Id::unique("diff-modal"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(pos2(
-                screen.center().x - width / 2.0,
-                (screen.center().y - height / 2.0).max(screen.top() + 30.0),
-            ))
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(theme::active().panel)
-                    .stroke(Stroke::new(1.0, theme::active().border_strong))
-                    .corner_radius(CornerRadius::same(space::RADIUS_L))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 16],
-                        blur: 40,
-                        spread: 0,
-                        color: Color32::from_black_alpha(120),
-                    })
-                    .inner_margin(Margin::ZERO)
-                    .show(ui, |ui| {
-                        ui.set_width(width);
-                        ui.horizontal(|ui| {
-                            ui.add_space(space::M);
-                            ui.label(
-                                RichText::new("Diff")
-                                    .size(11.0)
-                                    .color(theme::active().text_faint)
-                                    .extra_letter_spacing(0.6),
-                            );
-                            ui.label(RichText::new(&path).size(11.5).color(theme::active().text));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add_space(space::S);
-                                    if crate::ui::icon_button(
-                                        ui,
-                                        crate::icons::Icon::Close,
-                                        22.0,
-                                        "Close",
-                                        theme::active(),
-                                    )
-                                    .clicked()
-                                    {
-                                        close = true;
-                                    }
-                                    ui.label(
-                                        RichText::new(format!("{} lines", diff.lines().count()))
-                                            .size(10.0)
-                                            .color(theme::active().text_disabled),
-                                    );
-                                },
-                            );
-                        });
-                        crate::ui::hline(ui, theme::active());
-                        crate::ui::vscroll(ui, "diff-body")
-                            .max_height(height - 42.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.set_width(width - 2.0);
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                for line in diff.lines() {
-                                    let color =
-                                        if line.starts_with("+++") || line.starts_with("---") {
-                                            theme::active().text_faint
-                                        } else if line.starts_with('+') {
-                                            theme::active().green
-                                        } else if line.starts_with('-') {
-                                            theme::active().red
-                                        } else if line.starts_with("@@") {
-                                            theme::active().accent
-                                        } else {
-                                            theme::active().text_dim
-                                        };
-                                    let bg = if line.starts_with('+') {
-                                        Color32::from_rgba_unmultiplied(0x30, 0xd1, 0x58, 16)
-                                    } else if line.starts_with('-') {
-                                        Color32::from_rgba_unmultiplied(0xf4, 0x45, 0x3a, 16)
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    };
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        vec2(ui.available_width(), 17.0),
-                                        Sense::hover(),
-                                    );
-                                    if bg != Color32::TRANSPARENT {
-                                        ui.painter().rect_filled(rect, 0.0, bg);
-                                    }
-                                    ui.painter().text(
-                                        pos2(rect.left() + space::M, rect.center().y),
-                                        egui::Align2::LEFT_CENTER,
-                                        line,
-                                        crate::theme::mono_font(11.0),
-                                        color,
-                                    );
-                                }
-                            });
-                    });
-            });
-        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        }
+        let root = self.workspace.clone();
+        let outcome = crate::ui::git_view::diff_modal(
+            ctx,
+            &mut self.diff_view,
+            &mut self.diff_ui,
+            root.as_deref(),
+            theme::active(),
+        );
+        if outcome.close {
             self.diff_view = None;
+        }
+        if let Some(rel) = outcome.changed_path {
+            self.refresh_git();
+            self.blame_key = None;
+            self.blame_lines.clear();
+            self.blame = None;
+            if let Some(root) = root {
+                let abs = root.join(&rel);
+                for file in self.open.iter_mut() {
+                    if file.buffer.path.as_deref() == Some(abs.as_path()) && !file.buffer.dirty {
+                        if let Ok(text) = std::fs::read_to_string(&abs) {
+                            file.buffer.reload(&text);
+                        }
+                    }
+                }
+                if let Some(second) = self.second.as_mut() {
+                    for file in second.open.iter_mut() {
+                        if file.buffer.path.as_deref() == Some(abs.as_path()) && !file.buffer.dirty
+                        {
+                            if let Ok(text) = std::fs::read_to_string(&abs) {
+                                file.buffer.reload(&text);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
