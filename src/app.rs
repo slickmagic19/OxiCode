@@ -39,6 +39,12 @@ pub struct OxiApp {
     /// Symbols across the workspace, filled by the index job for Ctrl+T.
     ws_symbols: Vec<(String, String, usize)>,
     ws_symbols_pending: bool,
+    /// Workspace symbol cache backing F12, Shift+F12 and the palette.
+    symbol_index: crate::symbols::SymbolIndex,
+    symbol_index_root: Option<PathBuf>,
+    /// Find-references overlay state and its current rows.
+    references: palette::ReferencesUi,
+    reference_items: Vec<palette::ReferenceItem>,
     jobs_tx: Sender<JobResult>,
     jobs_rx: Receiver<JobResult>,
     open: Vec<OpenFile>,
@@ -150,7 +156,7 @@ enum DragEdge {
 enum JobResult {
     Index(Vec<String>),
     Search(Vec<SearchHit>),
-    Symbols(Vec<(String, String, usize)>),
+    Symbols(PathBuf, crate::symbols::SymbolIndex),
 }
 
 use crate::ui::sidebar::{self, View as SidebarView};
@@ -447,6 +453,10 @@ impl OxiApp {
             index_pending: false,
             ws_symbols: Vec::new(),
             ws_symbols_pending: false,
+            symbol_index: crate::symbols::SymbolIndex::default(),
+            symbol_index_root: None,
+            references: palette::ReferencesUi::default(),
+            reference_items: Vec::new(),
             jobs_tx,
             jobs_rx,
             open: Vec::new(),
@@ -947,6 +957,10 @@ _Exported from OxiCode_
         self.index.clear();
         self.ws_symbols.clear();
         self.ws_symbols_pending = false;
+        self.symbol_index = crate::symbols::SymbolIndex::default();
+        self.symbol_index_root = None;
+        self.references.open = false;
+        self.reference_items.clear();
         self.search = SearchState::default();
         self.git = crate::ui::git_view::GitUi::default();
         if self.terminal.visible {
@@ -983,40 +997,21 @@ _Exported from OxiCode_
         }
     }
 
-    /// Fill the workspace symbol list once: read every indexed file whose size
-    /// is sane and pull out its definitions.
+    /// Build the workspace symbol cache once per folder: every source file
+    /// under the root gets its outline extracted off the UI thread.
     fn ensure_workspace_symbols(&mut self) {
-        if self.ws_symbols_pending || !self.ws_symbols.is_empty() || self.workspace.is_none() {
-            return;
-        }
         let Some(root) = self.workspace.clone() else {
             return;
         };
+        if self.ws_symbols_pending || self.symbol_index_root.as_deref() == Some(root.as_path()) {
+            return;
+        }
         self.ws_symbols_pending = true;
+        self.symbol_index_root = Some(root.clone());
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
-            let files = fs_ops::index_files(&root, fs_ops::MAX_INDEX_FILES);
-            let mut out = Vec::new();
-            for rel in files.iter().take(6000) {
-                let path = root.join(rel);
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    continue;
-                };
-                if meta.len() > 400_000 {
-                    continue;
-                }
-                let Ok(text) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
-                let lines: Vec<&str> = text.lines().collect();
-                for (name, line) in palette::file_symbols_for(&path, &lines) {
-                    out.push((name.trim().to_string(), rel.clone(), line));
-                }
-                if out.len() > 60_000 {
-                    break;
-                }
-            }
-            let _ = tx.send(JobResult::Symbols(out));
+            let index = crate::symbols::SymbolIndex::build(&root);
+            let _ = tx.send(JobResult::Symbols(root, index));
         });
     }
 
@@ -1444,6 +1439,18 @@ _Exported from OxiCode_
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
+                if let Some(rel) = self
+                    .workspace
+                    .as_ref()
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                {
+                    if let Some(saved) = self.open.get(idx) {
+                        self.symbol_index
+                            .update_file_text(&rel, &saved.buffer.text());
+                        self.ws_symbols = self.symbol_index.workspace_symbols();
+                    }
+                }
                 self.toast(format!("Saved {name}"), false);
                 self.tree.invalidate();
                 self.refresh_recovery();
@@ -1745,9 +1752,12 @@ _Exported from OxiCode_
                     self.search.results = hits;
                     self.search.running = false;
                 }
-                JobResult::Symbols(found) => {
-                    self.ws_symbols = found;
-                    self.ws_symbols_pending = false;
+                JobResult::Symbols(root, index) => {
+                    if self.workspace.as_deref() == Some(root.as_path()) {
+                        self.ws_symbols = index.workspace_symbols();
+                        self.symbol_index = index;
+                        self.ws_symbols_pending = false;
+                    }
                 }
             }
         }
@@ -3235,6 +3245,10 @@ _Exported from OxiCode_
         }
         self.workspace = None;
         self.index.clear();
+        self.symbol_index = crate::symbols::SymbolIndex::default();
+        self.symbol_index_root = None;
+        self.ws_symbols.clear();
+        self.ws_symbols_pending = false;
         self.tree = crate::ui::explorer::TreeState::default();
         self.remember_open_files();
         self.ensure_title(&egui::Context::default());
@@ -3263,52 +3277,101 @@ _Exported from OxiCode_
         Some(word)
     }
 
-    /// F12: jump to the workspace definition of the word under the caret.
+    /// F12: jump to the definition of the word under the caret. The open
+    /// buffer's own outline wins, then the workspace symbol index ranked by
+    /// same language and nearest path.
     fn goto_definition(&mut self) {
         let Some(word) = self.word_at_caret() else {
             return;
         };
-        if self.ws_symbols.is_empty() {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let same = {
+            let Some(file) = self.open.get(idx) else {
+                return;
+            };
+            let lines: Vec<&str> = (0..file.buffer.line_count())
+                .map(|i| file.buffer.line(i))
+                .collect();
+            crate::symbols::definition_in_lines(file.buffer.path.as_deref(), &lines, &word)
+        };
+        if let Some(def) = same {
+            self.goto(idx, def.line, 1);
+            return;
+        }
+        let (current_rel, current_lang) =
+            match self.open.get(idx).and_then(|f| f.buffer.path.as_ref()) {
+                Some(path) => (Some(self.rel_key(path)), crate::lang::detect(path)),
+                None => (None, crate::lang::Lang::Plain),
+            };
+        if self.workspace.is_some()
+            && (self.ws_symbols_pending
+                || self.symbol_index_root.as_deref() != self.workspace.as_deref())
+        {
             self.ensure_workspace_symbols();
             self.toast("Indexing symbols — try again in a moment", false);
             return;
         }
-        let current = self
-            .active
-            .and_then(|idx| self.open.get(idx))
-            .and_then(|f| f.buffer.path.clone())
-            .map(|p| self.rel_key(&p));
-        let mut hits: Vec<(String, String, usize)> = self
-            .ws_symbols
-            .iter()
-            .filter(|(name, _, _)| name == &word)
-            .cloned()
-            .collect();
-        if hits.is_empty() {
-            self.toast(format!("No definition found for {word}"), true);
-            return;
+        if let Some(def) =
+            self.symbol_index
+                .find_definition(&word, current_rel.as_deref(), current_lang)
+        {
+            if let Some(root) = self.workspace.clone() {
+                self.open_file(root.join(&def.rel), Some(def.line), Some(1));
+                return;
+            }
         }
-        hits.sort_by_key(|(_, path, line)| {
-            let same = current.as_deref() != Some(path.as_str());
-            (same, path.clone(), *line)
-        });
-        if let Some(root) = self.workspace.clone() {
-            let (_, path, line) = hits[0].clone();
-            self.open_file(root.join(path), Some(line), Some(1));
-        }
+        self.toast(format!("No definition found for {word}"), true);
     }
 
-    /// Shift+F12: list the word's uses in the search pane.
+    /// Shift+F12: collect word-boundary usages across the workspace and show
+    /// them in a palette-style list.
     fn find_references(&mut self) {
         let Some(word) = self.word_at_caret() else {
             return;
         };
-        self.search.query = word;
-        self.search.case = true;
-        self.search.whole_word = true;
-        self.sidebar_open = true;
-        self.set_sidebar_view(SidebarView::Search);
-        self.run_search();
+        let Some(root) = self.workspace.clone() else {
+            self.toast("Open a folder to find references", true);
+            return;
+        };
+        let local = self
+            .active
+            .and_then(|idx| self.open.get(idx))
+            .and_then(|f| {
+                f.buffer
+                    .path
+                    .as_deref()
+                    .map(|p| (self.rel_key(p), f.buffer.text()))
+            });
+        let mut refs =
+            crate::symbols::collect_references(&root, &word, crate::symbols::MAX_REFERENCES);
+        if let Some((rel, text)) = local {
+            // The open buffer may hold unsaved edits the disk scan misses.
+            refs.retain(|r| r.rel != rel);
+            let mut local_refs = Vec::new();
+            crate::symbols::references_in_text(&rel, &word, &text, &mut local_refs);
+            local_refs.append(&mut refs);
+            refs = local_refs;
+            refs.truncate(crate::symbols::MAX_REFERENCES);
+        }
+        if refs.is_empty() {
+            self.toast(format!("No references to {word}"), true);
+            return;
+        }
+        self.reference_items = refs
+            .into_iter()
+            .map(|r| palette::ReferenceItem {
+                rel: r.rel,
+                line: r.line,
+                col: r.col,
+                snippet: r.snippet,
+            })
+            .collect();
+        self.references.open = true;
+        self.references.title = word;
+        self.references.selected = 0;
+        self.references.focus = true;
     }
 
     /// Shift+Alt+F: format the focused buffer in place.
@@ -3421,6 +3484,25 @@ _Exported from OxiCode_
                         self.open_file(root.join(path), Some(line), Some(1));
                     }
                 }
+            }
+        }
+    }
+
+    fn handle_references(&mut self, ctx: &egui::Context) {
+        if !self.references.open {
+            return;
+        }
+        if let Some(hit) = palette::show_references(
+            ctx,
+            &mut self.references,
+            &self.reference_items,
+            theme::active(),
+        ) {
+            if let (Some(item), Some(root)) = (
+                self.reference_items.get(hit).cloned(),
+                self.workspace.clone(),
+            ) {
+                self.open_file(root.join(&item.rel), Some(item.line), Some(item.col + 1));
             }
         }
     }
@@ -4640,99 +4722,34 @@ _Exported from OxiCode_
     }
 
     /// Path and symbol trail above the editor: `src › ui › app.rs › OxiApp › menu_bar`.
-    /// Symbol crumbs jump to their line; path crumbs are just orientation.
+    /// Enclosing symbols come from the file's outline (outermost to innermost
+    /// for the cursor line); symbol crumbs jump to their 1-based line.
     fn breadcrumbs(&mut self, ui: &mut Ui, idx: usize) {
         let theme = theme::active();
-        let (rel, line, chain) = {
+        let crumbs = {
             let Some(file) = self.open.get(idx) else {
                 return;
             };
             let Some(path) = file.buffer.path.clone() else {
                 return;
             };
-            let line = file.buffer.cursor.line;
-            let mut chain: Vec<usize> = file.view.folds.ancestors(line);
-            if palette::header_name(file.buffer.line(line)).is_some() {
-                chain.push(line);
+            let lines: Vec<&str> = (0..file.buffer.line_count())
+                .map(|i| file.buffer.line(i))
+                .collect();
+            let outline = palette::file_outline_for(&path, &lines);
+            let line = file.buffer.cursor.line + 1;
+            let enclosing = crate::symbols::enclosing_symbols(&outline, line);
+            let mut crumbs: Vec<(String, Option<usize>)> = Vec::new();
+            for part in self.rel_key(&path).split('/').filter(|p| !p.is_empty()) {
+                crumbs.push((part.to_string(), None));
             }
-            (self.rel_key(&path), line, chain)
+            for sym in enclosing {
+                crumbs.push((sym.name, Some(sym.line)));
+            }
+            crumbs
         };
-        let mut crumbs: Vec<(String, Option<usize>)> = Vec::new();
-        for part in rel.split('/').filter(|p| !p.is_empty()) {
-            crumbs.push((part.to_string(), None));
-        }
-        for at in chain {
-            if let Some(file) = self.open.get(idx) {
-                if let Some(name) = palette::header_name(file.buffer.line(at)) {
-                    crumbs.push((name, Some(at)));
-                }
-            }
-        }
-        let _ = line;
-        if crumbs.is_empty() {
-            return;
-        }
-
-        const H: f32 = 22.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, theme.panel);
-        // Live click targets only while the pointer is on the strip; the rest
-        // of the time the crumbs are plain painting.
-        let live = ui.rect_contains_pointer(rect);
-        let font = theme::ui_font(11.0);
-        let mut x = rect.left() + space::M;
-        let mut jump: Option<usize> = None;
-        for (i, (label, target)) in crumbs.iter().enumerate() {
-            let galley = ui
-                .painter()
-                .layout_no_wrap(label.clone(), font.clone(), theme.text_dim);
-            let w = galley.size().x;
-            if x + w > rect.right() - space::M {
-                break;
-            }
-            let item = egui::Rect::from_min_size(
-                pos2(x, rect.top() + (H - galley.size().y) * 0.5),
-                vec2(w, galley.size().y),
-            );
-            let sense = if live { Sense::click() } else { Sense::hover() };
-            let resp = ui.interact(item, ui.make_persistent_id(("crumb", idx, i)), sense);
-            // One layout per crumb; only the hovered one is laid out again in
-            // the brighter colour, so an idle strip stays cheap.
-            let color = match target {
-                Some(_) if resp.hovered() => theme.text,
-                Some(_) => theme.text_dim,
-                None => theme.text_faint,
-            };
-            if color == theme.text_dim {
-                ui.painter().galley(item.min, galley, color);
-            } else {
-                let galley = ui
-                    .painter()
-                    .layout_no_wrap(label.clone(), font.clone(), color);
-                ui.painter().galley(item.min, galley, color);
-            }
-            if resp.clicked() {
-                jump = *target;
-            }
-            x += w;
-            if i + 1 < crumbs.len() {
-                let sep =
-                    ui.painter()
-                        .layout_no_wrap("›".to_owned(), font.clone(), theme.text_disabled);
-                ui.painter().galley(
-                    pos2(x + 4.0, rect.top() + (H - sep.size().y) * 0.5),
-                    sep.clone(),
-                    theme.text_disabled,
-                );
-                x += sep.size().x + 8.0;
-            }
-        }
-        ui.painter().line_segment(
-            [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(1.0, theme.border_soft),
-        );
-        if let Some(target) = jump {
-            self.goto(idx, target + 1, 1);
+        if let Some(target) = palette::breadcrumb_bar(ui, &crumbs, theme) {
+            self.goto(idx, target, 1);
         }
     }
 
@@ -6863,7 +6880,7 @@ impl eframe::App for OxiApp {
         }
         // Settings lives in the editor area like a VS Code settings tab, so
         // the ordinary shortcuts (panels, tabs, save) stay live while it is up.
-        if !self.palette.open && self.fs_prompt.is_none() {
+        if !self.palette.open && !self.references.open && self.fs_prompt.is_none() {
             self.handle_shortcuts(&ctx);
         }
         if let Some(on) = self.want_fullscreen.take() {
@@ -7102,6 +7119,7 @@ impl eframe::App for OxiApp {
         }
 
         self.handle_palette(&ctx);
+        self.handle_references(&ctx);
         self.modals(&ctx);
         if (self.pending_discard.is_some() || self.diff_view.is_some())
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
