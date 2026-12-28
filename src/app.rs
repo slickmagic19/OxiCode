@@ -175,6 +175,11 @@ pub struct OxiApp {
     want_fullscreen: Option<bool>,
     /// First frame a buffer was seen dirty, for Auto Save.
     autosave_at: Option<Instant>,
+    /// The split pane a New Chat request belongs to.
+    pending_new_pane: usize,
+    /// The session store changed and should be flushed to disk.
+    agent_store_dirty: bool,
+    agent_store_saved_at: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,6 +196,13 @@ enum JobResult {
 }
 
 use crate::ui::sidebar::{self, View as SidebarView};
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// The files walked by the header's back and forward arrows.
 ///
@@ -457,6 +469,11 @@ impl OxiApp {
         let (ev_tx, agent_rx) = channel();
         let notifier = crate::notify::Notifier::spawn();
         let agent_cmd = agent::spawn(ev_tx, notifier.sender());
+        let agent_store = {
+            let mut store = crate::agent::sessions::SessionStore::load();
+            store.merge_titles(&settings.session_titles, &settings.pinned_sessions);
+            store
+        };
         let mut app = Self {
             settings_page: settings_view::Page::EditorFonts,
             updater: {
@@ -485,6 +502,9 @@ impl OxiApp {
             fullscreen: false,
             want_fullscreen: None,
             autosave_at: None,
+            pending_new_pane: 0,
+            agent_store_dirty: false,
+            agent_store_saved_at: Instant::now(),
             applied_font: settings.mono_size,
             applied_scale: settings.ui_scale,
             applied_font_family: settings.font_family_key().to_string(),
@@ -523,7 +543,10 @@ impl OxiApp {
             creating: None,
             fs_prompt: None,
             add_model: None,
-            agent: AgentData::default(),
+            agent: AgentData {
+                store: agent_store,
+                ..AgentData::default()
+            },
             agent_ui: AgentUi {
                 templates: crate::config::load_templates(),
                 ..AgentUi::new()
@@ -2086,6 +2109,15 @@ _Exported from OxiCode_
                 Ev::Sessions(sessions) => {
                     self.agent.sessions_loading = false;
                     self.agent.sessions = sessions;
+                    let folder = self
+                        .workspace
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.agent
+                        .store
+                        .upsert_server(&self.agent.sessions, &folder, now_ms());
+                    self.agent_store_dirty = true;
                     let keep = self
                         .agent
                         .active
@@ -2123,6 +2155,15 @@ _Exported from OxiCode_
                     status,
                 } => {
                     trim_messages(&mut messages);
+                    let model = self
+                        .settings
+                        .model
+                        .as_ref()
+                        .map(|m| format!("{} {}", m.provider_id, m.model_id));
+                    self.agent
+                        .store
+                        .sync_messages(&session, &messages, model.as_deref(), now_ms());
+                    self.agent_store_dirty = true;
                     if self.agent.active.as_deref() == Some(session.as_str())
                         || self.agent.active.is_none()
                     {
@@ -2137,14 +2178,22 @@ _Exported from OxiCode_
                     }
                 }
                 Ev::SessionCreated(id) => {
+                    let pane = self.pending_new_pane.min(1);
+                    self.pending_new_pane = 0;
                     self.agent.active = Some(id.clone());
+                    self.agent.store.ensure_record(&id, now_ms());
+                    self.agent_store_dirty = true;
+                    self.agent_ui.pane_sessions[pane] = Some(id.clone());
+                    if pane == 0 && !self.agent_ui.split {
+                        self.agent_ui.pane_sessions[0] = Some(id.clone());
+                    }
                     self.agent.messages.clear();
                     self.agent.todos.clear();
                     self.agent.run_error = None;
                     self.agent.run = crate::agent::RunStatus::Idle;
                     self.agent.messages_loading = true;
                     self.agent_cmd.send(Cmd::SelectSession(id));
-                    self.pending_session_focus = true;
+                    self.pending_session_focus = pane == 0;
                     self.remember_session();
                 }
                 Ev::SessionGone(id) => {
@@ -2246,13 +2295,187 @@ _Exported from OxiCode_
         }
     }
 
+    /// Send the draft from one split pane to that pane's conversation without
+    /// touching the other pane's draft, transcript or session.
+    fn submit_pane_send(&mut self, pane: usize) {
+        let pane = if self.agent_ui.split { pane.min(1) } else { 0 };
+        let target = if self.agent_ui.split {
+            self.agent_ui.pane_sessions[pane]
+                .clone()
+                .or_else(|| (pane == 0).then(|| self.agent.active.clone()).flatten())
+        } else {
+            self.agent.active.clone()
+        };
+        let (mut text, mut atts) = {
+            let ui_state = if pane == 0 {
+                &mut self.agent_ui
+            } else {
+                match self.agent_ui.second.as_deref_mut() {
+                    Some(second) => second,
+                    None => return,
+                }
+            };
+            let text = ui_state.composer.trim().to_string();
+            let atts = std::mem::take(&mut ui_state.attachments);
+            (text, atts)
+        };
+        let (mention_atts, mention_notices) =
+            crate::ui::agent_panel::mention_attachments(&text, self.workspace.as_deref());
+        atts.extend(mention_atts);
+        for notice in mention_notices {
+            self.toast(notice, true);
+        }
+        let mut images: Vec<(String, Vec<u8>)> = Vec::new();
+        let vision = self.model_reads_images();
+        for a in &atts {
+            if let Some(image) = &a.image {
+                if vision && !image.png.is_empty() {
+                    images.push((a.name.clone(), image.png.to_vec()));
+                    continue;
+                }
+                text.push_str(&format!(
+                    "\n\nAttached image: {} ({}x{})",
+                    a.name, image.width, image.height
+                ));
+                continue;
+            }
+            text.push_str(&format!(
+                "\n\nAttached file: {}\n```\n{}\n```",
+                a.name, a.content
+            ));
+        }
+        if !atts.is_empty() {
+            let ui_state = if pane == 0 {
+                &mut self.agent_ui
+            } else {
+                self.agent_ui.second.as_deref_mut().unwrap()
+            };
+            ui_state.next_att_id += 1;
+            let id = format!("a{}", ui_state.next_att_id);
+            text.push_str(&format!("\n[[oxi:att:{id}]]"));
+            ui_state.sent.push((id, atts));
+            if ui_state.sent.len() > 24 {
+                ui_state.sent.remove(0);
+            }
+        }
+        if text.is_empty() {
+            return;
+        }
+        // Route the worker to this pane's conversation before sending.
+        if let Some(session) = &target {
+            if self.agent.active.as_deref() != Some(session.as_str()) {
+                self.agent_cmd.send(Cmd::SelectSession(session.clone()));
+                self.agent.active = Some(session.clone());
+            }
+        }
+        let open_paths: Vec<std::path::PathBuf> = self
+            .open
+            .iter()
+            .filter_map(|f| f.buffer.path.clone())
+            .collect();
+        let index: &[String] = if self.index.is_empty() {
+            &self.agent_ui.mention_files
+        } else {
+            &self.index
+        };
+        let message_count = self.agent.session_message_count(target.as_deref());
+        self.checkpoints.begin_turn(
+            self.agent.active.clone(),
+            &text,
+            self.workspace.as_deref(),
+            index,
+            &open_paths,
+            message_count,
+        );
+        {
+            let ui_state = if pane == 0 {
+                &mut self.agent_ui
+            } else {
+                self.agent_ui.second.as_deref_mut().unwrap()
+            };
+            ui_state.revert_confirm = None;
+            ui_state.composer.clear();
+            ui_state.stick_bottom = true;
+        }
+        self.agent.error = None;
+        self.agent.run_error = None;
+        self.agent_cmd.send(Cmd::Send {
+            text,
+            model: self.settings.model.clone(),
+            agent: self.settings.agent.clone(),
+            variant: self.reasoning_variant(),
+            images,
+        });
+    }
+
+    /// Route an action that came from split pane B. Sends and session picks
+    /// stay inside that pane; everything else falls through to the shared
+    /// handler.
+    fn handle_pane_action(&mut self, pane: usize, action: AgentAction) {
+        if pane == 0 {
+            self.handle_agent_actions(vec![action]);
+            return;
+        }
+        match action {
+            AgentAction::Send => self.submit_pane_send(1),
+            AgentAction::SelectSession(id) => {
+                self.handle_agent_actions(vec![AgentAction::SelectInPane { pane: 1, id }]);
+            }
+            AgentAction::NewSession => {
+                self.agent_ui.focused_pane = 1;
+                self.pending_new_pane = 1;
+                self.agent_cmd.send(Cmd::NewSession);
+            }
+            AgentAction::Suggest(text) => {
+                if let Some(second) = self.agent_ui.second.as_deref_mut() {
+                    second.composer = text;
+                    second.focus_composer = true;
+                }
+            }
+            AgentAction::EditPrompt(idx) => {
+                let id = self.agent_ui.pane_sessions[1].clone();
+                let msg = id.as_deref().and_then(|id| {
+                    self.agent
+                        .store
+                        .messages_for(id)
+                        .into_iter()
+                        .nth(idx)
+                        .or_else(|| {
+                            (self.agent.active.as_deref() == Some(id))
+                                .then(|| self.agent.messages.get(idx).cloned())
+                                .flatten()
+                        })
+                });
+                if let Some(msg) = msg {
+                    if let Some(second) = self.agent_ui.second.as_deref_mut() {
+                        second.composer = msg.plain_text();
+                        second.focus_composer = true;
+                    }
+                }
+            }
+            other => self.handle_agent_actions(vec![other]),
+        }
+    }
+
+    fn save_agent_store(&mut self) {
+        self.agent.store.save();
+        self.agent_store_dirty = false;
+        self.agent_store_saved_at = Instant::now();
+    }
+
     fn handle_agent_actions(&mut self, actions: Vec<AgentAction>) {
         for action in actions {
             match action {
                 AgentAction::NewSession => {
+                    if self.agent_ui.split && self.agent_ui.focused_pane == 1 {
+                        self.pending_new_pane = 1;
+                    } else {
+                        self.pending_new_pane = 0;
+                    }
                     self.agent_cmd.send(Cmd::NewSession);
                 }
                 AgentAction::SelectSession(id) => {
+                    self.agent_ui.pane_sessions[0] = Some(id.clone());
                     if self.agent.active.as_deref() != Some(id.as_str()) {
                         self.agent.messages.clear();
                         self.agent.todos.clear();
@@ -2264,7 +2487,76 @@ _Exported from OxiCode_
                     self.agent_cmd.send(Cmd::SelectSession(id));
                     self.remember_session();
                 }
-                AgentAction::DeleteSession(id) => self.agent_cmd.send(Cmd::DeleteSession(id)),
+                AgentAction::DeleteSession(id) => {
+                    if let Some(rec) = self.agent.store.remove(&id) {
+                        let _ = rec;
+                    }
+                    if self.agent_ui.pane_sessions[0].as_deref() == Some(id.as_str()) {
+                        self.agent_ui.pane_sessions[0] = None;
+                    }
+                    if self.agent_ui.pane_sessions[1].as_deref() == Some(id.as_str()) {
+                        self.agent_ui.pane_sessions[1] = None;
+                    }
+                    self.save_agent_store();
+                    self.agent_cmd.send(Cmd::DeleteSession(id));
+                }
+                AgentAction::ToggleSessionSidebar => {
+                    self.agent_ui.sidebar_open = !self.agent_ui.sidebar_open;
+                }
+                AgentAction::ToggleSplit => {
+                    if !self.agent_ui.split {
+                        let active = self.agent.active.clone();
+                        let other = self
+                            .agent
+                            .store
+                            .filtered("")
+                            .iter()
+                            .map(|r| r.id.clone())
+                            .find(|id| Some(id) != active.as_ref());
+                        let templates = self.agent_ui.templates.clone();
+                        let mention_files = self.agent_ui.mention_files.clone();
+                        self.agent_ui
+                            .toggle_split(active.as_deref(), other.as_deref());
+                        if let Some(second) = self.agent_ui.second.as_deref_mut() {
+                            second.templates = templates;
+                            second.mention_files = mention_files;
+                            second.sidebar_open = false;
+                        }
+                    } else {
+                        self.agent_ui.toggle_split(None, None);
+                    }
+                }
+                AgentAction::RenameSessionTo { id, title } => {
+                    self.agent.store.rename(&id, &title);
+                    self.settings
+                        .session_titles
+                        .insert(id.clone(), title.clone());
+                    self.save_user_settings();
+                    self.agent.titles = self.settings.session_titles.clone();
+                    self.save_agent_store();
+                }
+                AgentAction::RestoreSession(record) => {
+                    self.agent.store.restore(*record);
+                    self.save_agent_store();
+                    self.agent_cmd.send(Cmd::Refresh);
+                }
+                AgentAction::SelectInPane { pane, id } => {
+                    let pane = pane.min(1);
+                    self.agent_ui.select_in_pane(pane, &id);
+                    if self.agent.active.as_deref() != Some(id.as_str()) {
+                        self.agent.messages.clear();
+                        self.agent.todos.clear();
+                        self.agent.messages_loading = true;
+                        self.agent.run_error = None;
+                    }
+                    self.agent.active = Some(id.clone());
+                    self.agent.run = crate::agent::RunStatus::Idle;
+                    self.agent_cmd.send(Cmd::SelectSession(id));
+                    self.remember_session();
+                }
+                AgentAction::Pane { pane, action } => {
+                    self.handle_pane_action(pane, *action);
+                }
                 AgentAction::Refresh => self.agent_cmd.send(Cmd::Refresh),
                 AgentAction::Restart => {
                     self.agent.status = crate::agent::AgentStatus::Starting;
@@ -2327,80 +2619,7 @@ _Exported from OxiCode_
                         self.agent_ui.attachments.remove(idx);
                     }
                 }
-                AgentAction::Send => {
-                    let mut text = self.agent_ui.composer.trim().to_string();
-                    let mut atts = std::mem::take(&mut self.agent_ui.attachments);
-                    let (mention_atts, mention_notices) =
-                        crate::ui::agent_panel::mention_attachments(
-                            &text,
-                            self.workspace.as_deref(),
-                        );
-                    atts.extend(mention_atts);
-                    for notice in mention_notices {
-                        self.toast(notice, true);
-                    }
-                    let mut images: Vec<(String, Vec<u8>)> = Vec::new();
-                    let vision = self.model_reads_images();
-                    for a in &atts {
-                        if let Some(image) = &a.image {
-                            if vision && !image.png.is_empty() {
-                                images.push((a.name.clone(), image.png.to_vec()));
-                                continue;
-                            }
-                            text.push_str(&format!(
-                                "\n\nAttached image: {} ({}x{})",
-                                a.name, image.width, image.height
-                            ));
-                            continue;
-                        }
-                        text.push_str(&format!(
-                            "\n\nAttached file: {}\n```\n{}\n```",
-                            a.name, a.content
-                        ));
-                    }
-                    if !atts.is_empty() {
-                        self.agent_ui.next_att_id += 1;
-                        let id = format!("a{}", self.agent_ui.next_att_id);
-                        text.push_str(&format!("\n[[oxi:att:{id}]]"));
-                        self.agent_ui.sent.push((id, atts));
-                        if self.agent_ui.sent.len() > 24 {
-                            self.agent_ui.sent.remove(0);
-                        }
-                    }
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let open_paths: Vec<std::path::PathBuf> = self
-                        .open
-                        .iter()
-                        .filter_map(|f| f.buffer.path.clone())
-                        .collect();
-                    let index: &[String] = if self.index.is_empty() {
-                        &self.agent_ui.mention_files
-                    } else {
-                        &self.index
-                    };
-                    self.checkpoints.begin_turn(
-                        self.agent.active.clone(),
-                        &text,
-                        self.workspace.as_deref(),
-                        index,
-                        &open_paths,
-                        self.agent.messages.len(),
-                    );
-                    self.agent_ui.revert_confirm = None;
-                    self.agent_ui.composer.clear();
-                    self.agent_ui.stick_bottom = true;
-                    self.agent.error = None;
-                    self.agent.run_error = None;
-                    self.agent_cmd.send(Cmd::Send {
-                        text,
-                        model: self.settings.model.clone(),
-                        agent: self.settings.agent.clone(),
-                        variant: self.reasoning_variant(),
-                        images,
-                    });
-                }
+                AgentAction::Send => self.submit_pane_send(0),
                 AgentAction::KeepChange { path, fp } => {
                     let session = self.agent.active.clone().unwrap_or_default();
                     self.agent_ui
@@ -2473,10 +2692,13 @@ _Exported from OxiCode_
                 AgentAction::TogglePin(id) => {
                     if let Some(pos) = self.settings.pinned_sessions.iter().position(|p| p == &id) {
                         self.settings.pinned_sessions.remove(pos);
+                        self.agent.store.set_pinned(&id, false);
                     } else {
-                        self.settings.pinned_sessions.push(id);
+                        self.settings.pinned_sessions.push(id.clone());
+                        self.agent.store.set_pinned(&id, true);
                     }
                     self.save_user_settings();
+                    self.agent_store_dirty = true;
                 }
                 AgentAction::RenameSession(id) => {
                     let current = self
@@ -5622,11 +5844,7 @@ _Exported from OxiCode_
     /// Open a tab dragged onto a split edge in the other pane, splitting when
     /// the editor is not split yet.
     fn drop_tab_to_split(&mut self, idx: usize, side: palette::SplitSide) {
-        let Some(path) = self
-            .open
-            .get(idx)
-            .and_then(|f| f.buffer.path.clone())
-        else {
+        let Some(path) = self.open.get(idx).and_then(|f| f.buffer.path.clone()) else {
             return;
         };
         self.move_tab_to_other(idx);
@@ -6432,6 +6650,9 @@ _Exported from OxiCode_
             self.pending_session_focus = false;
             self.agent_ui.focus_composer = true;
         }
+        if self.agent_store_dirty && self.agent_store_saved_at.elapsed().as_millis() >= 1200 {
+            self.save_agent_store();
+        }
     }
 
     fn open_add_model(&mut self, provider_mode: bool) {
@@ -6584,6 +6805,8 @@ _Exported from OxiCode_
             }
             self.save_user_settings();
             self.agent.titles = self.settings.session_titles.clone();
+            self.agent.store.rename(&id, &name);
+            self.save_agent_store();
             self.toast(
                 format!(
                     "Renamed session to {}",
@@ -8075,11 +8298,20 @@ impl eframe::App for OxiApp {
         }
 
         if self.agent_open {
+            // Split chat needs room for two transcripts and the sidebar; widen
+            // the panel for the split view without changing the saved width.
+            let panel_w = if self.agent_ui.split {
+                let avail = ui.available_width();
+                let want = (avail * 0.72).clamp(self.agent_width, 880.0);
+                want.min((avail - 220.0).max(self.agent_width))
+            } else {
+                self.agent_width
+            };
             let panel = egui::Panel::right("agent")
                 .resizable(false)
-                .default_size(self.agent_width)
-                .min_size(self.agent_width)
-                .max_size(self.agent_width)
+                .default_size(panel_w)
+                .min_size(panel_w)
+                .max_size(panel_w)
                 .frame(
                     Frame::new()
                         .fill(theme::active().panel)
@@ -8126,11 +8358,7 @@ impl eframe::App for OxiApp {
                     Order::Foreground,
                     Id::unique("tab-split-drop"),
                 ));
-                painter.rect_filled(
-                    rect,
-                    0.0,
-                    theme::active().accent.gamma_multiply(0.22),
-                );
+                painter.rect_filled(rect, 0.0, theme::active().accent.gamma_multiply(0.22));
                 painter.rect_stroke(
                     rect,
                     0.0,

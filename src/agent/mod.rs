@@ -1,6 +1,7 @@
 pub mod client;
 pub mod events;
 pub mod kilo;
+pub mod sessions;
 pub mod types;
 pub mod worker;
 
