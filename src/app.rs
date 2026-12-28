@@ -2721,7 +2721,7 @@ _Exported from OxiCode_
                     ui.close();
                 }
                 crate::ui::menu_gap(ui);
-                if crate::ui::menu_item(ui, theme, "Go to Symbol in Editor…", "Ctrl+Shift+O", true)
+                if crate::ui::menu_item(ui, theme, "Go to Symbol in File…", "Ctrl+Shift+O", true)
                 {
                     self.open_palette(PaletteMode::Symbols);
                     ui.close();
@@ -3114,7 +3114,7 @@ _Exported from OxiCode_
 
     /// Symbols of the focused editor, rebuilt only while the palette is open on
     /// them so an idle editor costs nothing.
-    fn active_symbols(&self) -> Vec<(String, usize)> {
+    fn active_symbols(&self) -> Vec<palette::OutlineSymbol> {
         if self.palette.mode != PaletteMode::Symbols {
             return Vec::new();
         }
@@ -3125,8 +3125,8 @@ _Exported from OxiCode_
             .map(|i| file.buffer.line(i))
             .collect();
         match file.buffer.path.as_deref() {
-            Some(path) => palette::file_symbols_for(path, &lines),
-            None => palette::file_symbols(&lines),
+            Some(path) => palette::file_outline_for(path, &lines),
+            None => palette::file_outline(&lines),
         }
     }
 
