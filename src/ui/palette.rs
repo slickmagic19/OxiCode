@@ -1,7 +1,9 @@
 use crate::icons::{self, Icon};
 use crate::theme::{self, Theme};
 use crate::util::{fuzzy_indices, fuzzy_score, middle_ellipsis};
-use egui::{pos2, vec2, Color32, CornerRadius, Key, Margin, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{
+    pos2, vec2, Color32, CornerRadius, Key, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PaletteMode {
@@ -92,7 +94,7 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Go to Line…", Command::GotoLine, "Ctrl+G"),
         ("Go to Symbol in File…", Command::GotoSymbol, "Ctrl+Shift+O"),
         ("Go to Definition", Command::GotoDefinition, "F12"),
-        ("Go to References", Command::FindReferences, "Shift+F12"),
+        ("Find References", Command::FindReferences, "Shift+F12"),
         ("Format Document", Command::FormatDocument, "Shift+Alt+F"),
         ("Find in File…", Command::FindInFile, "Ctrl+F"),
         ("Replace in File…", Command::ReplaceInFile, "Ctrl+H"),
@@ -1447,6 +1449,277 @@ fn empty_hint(ui: &mut Ui, text: &str, theme: &Theme) {
 /// Public for the status bar/command descriptions.
 pub fn describe(cmd: Command) -> &'static str {
     command_label(cmd)
+}
+
+/// One find-references row shown in the reference list overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferenceItem {
+    pub rel: String,
+    /// 1-based line.
+    pub line: usize,
+    /// 0-based char column.
+    pub col: usize,
+    pub snippet: String,
+}
+
+/// Open/selection state for the references overlay (Shift+F12).
+#[derive(Default)]
+pub struct ReferencesUi {
+    pub open: bool,
+    pub title: String,
+    pub selected: usize,
+    pub focus: bool,
+}
+
+/// Palette-style list of reference hits: file:line plus the matching source
+/// line. Enter or a click returns the row's index; Escape closes.
+pub fn show_references(
+    ctx: &egui::Context,
+    state: &mut ReferencesUi,
+    items: &[ReferenceItem],
+    theme: &Theme,
+) -> Option<usize> {
+    if !state.open {
+        return None;
+    }
+    let screen = ctx.content_rect();
+    let panel_w = 640.0f32.min(screen.width() - 40.0);
+    let mut chosen: Option<usize> = None;
+    let mut close = false;
+    let count = items.len();
+    state.selected = state.selected.min(count.saturating_sub(1));
+
+    egui::Area::new(egui::Id::unique("references-scrim"))
+        .order(crate::ui::SCRIM_ORDER)
+        .fixed_pos(pos2(0.0, 0.0))
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+            if resp.clicked() {
+                close = true;
+            }
+        });
+
+    let anchor = pos2(
+        screen.center().x - panel_w / 2.0,
+        (screen.top() + (screen.height() * 0.16).max(56.0))
+            .min((screen.bottom() - 300.0).max(screen.top() + 24.0)),
+    );
+    egui::Area::new(egui::Id::unique("references-panel"))
+        .order(crate::ui::MODAL_ORDER)
+        .fixed_pos(anchor)
+        .interactable(true)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme.surface)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(theme::space::RADIUS_L))
+                .inner_margin(Margin::ZERO)
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 18],
+                    blur: 48,
+                    spread: 0,
+                    color: Color32::from_black_alpha(200),
+                })
+                .show(ui, |ui| {
+                    ui.set_width(panel_w);
+                    ui.allocate_ui_with_layout(
+                        vec2(panel_w, 48.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add_space(theme::space::L);
+                            let (irect, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            icons::paint(ui.painter(), irect, Icon::Search, theme.text_faint, 1.3);
+                            ui.add_space(theme::space::XS);
+                            ui.label(
+                                RichText::new(format!(
+                                    "References to {}  ·  {} result{}",
+                                    state.title,
+                                    count,
+                                    if count == 1 { "" } else { "s" }
+                                ))
+                                .size(13.0)
+                                .color(theme.text),
+                            );
+                            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                            let up = ui.input(|i| i.key_pressed(Key::ArrowUp));
+                            let down = ui.input(|i| i.key_pressed(Key::ArrowDown));
+                            let esc = ui.input(|i| i.key_pressed(Key::Escape));
+                            if esc {
+                                close = true;
+                            }
+                            if up && count > 0 {
+                                state.selected = (state.selected + count - 1) % count;
+                            }
+                            if down && count > 0 {
+                                state.selected = (state.selected + 1) % count;
+                            }
+                            if enter && count > 0 {
+                                chosen = Some(state.selected);
+                            }
+                        },
+                    );
+                    crate::ui::hline(ui, theme);
+                    ui.add_space(theme::space::XS);
+                    crate::ui::vscroll(ui, "references-results")
+                        .max_height(360.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if items.is_empty() {
+                                empty_hint(ui, "No references found", theme);
+                            }
+                            for (idx, item) in items.iter().enumerate() {
+                                let selected = idx == state.selected;
+                                let resp = row(ui, panel_w, selected, theme, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}:{}", item.rel, item.line))
+                                            .size(11.0)
+                                            .color(theme.text_faint),
+                                    );
+                                    ui.add_space(theme::space::S);
+                                    ui.label(
+                                        RichText::new(item.snippet.as_str())
+                                            .size(12.0)
+                                            .color(theme.text),
+                                    );
+                                });
+                                if resp.clicked() {
+                                    chosen = Some(idx);
+                                }
+                            }
+                        });
+                    crate::ui::hline(ui, theme);
+                    ui.horizontal(|ui| {
+                        ui.add_space(theme::space::L);
+                        ui.label(
+                            RichText::new("↑↓ select  ·  Enter open  ·  esc close")
+                                .size(10.0)
+                                .color(theme.text_faint),
+                        );
+                    });
+                    ui.add_space(theme::space::S);
+                });
+        });
+
+    if chosen.is_some() || close {
+        state.open = false;
+        state.selected = 0;
+    }
+    chosen
+}
+
+/// Height of the breadcrumb strip above the editor.
+pub const BREADCRUMB_H: f32 = 22.0;
+
+/// Compact breadcrumb bar: path segments first, then the enclosing symbols
+/// (outermost to innermost). Segments with a line target are clickable and
+/// return that 1-based line. Returns `None` when nothing was clicked.
+pub fn breadcrumb_bar(
+    ui: &mut Ui,
+    crumbs: &[(String, Option<usize>)],
+    theme: &Theme,
+) -> Option<usize> {
+    if crumbs.is_empty() {
+        return None;
+    }
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), BREADCRUMB_H), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, theme.panel);
+    let live = ui.rect_contains_pointer(rect);
+    let font = theme::ui_font(11.0);
+    let sep_font = font.clone();
+    let sep = ui
+        .painter()
+        .layout_no_wrap("›".to_owned(), sep_font, theme.text_disabled);
+    let sep_w = sep.size().x;
+    let gap = sep_w + 8.0;
+    let pad = theme::space::M;
+    let avail = (rect.width() - 2.0 * pad).max(1.0);
+
+    let widths: Vec<f32> = crumbs
+        .iter()
+        .map(|(label, _)| {
+            ui.painter()
+                .layout_no_wrap(label.clone(), font.clone(), theme.text_dim)
+                .size()
+                .x
+        })
+        .collect();
+    let mut total: f32 = widths.iter().sum::<f32>() + gap * (crumbs.len().saturating_sub(1)) as f32;
+    // Drop leading path crumbs until the trail fits, always keeping at least
+    // the file name and the innermost symbol so the end stays readable.
+    let mut start = 0usize;
+    while total > avail && crumbs.len().saturating_sub(start) > 2 {
+        total -= widths[start] + gap;
+        start += 1;
+    }
+
+    let painter = ui.painter().with_clip_rect(rect);
+    let mut x = rect.left() + pad;
+    let mut jump: Option<usize> = None;
+    if start > 0 {
+        let dots = painter.layout_no_wrap("…".to_owned(), font.clone(), theme.text_disabled);
+        let w = dots.size().x;
+        if x + w <= rect.right() - pad {
+            painter.galley(
+                pos2(x, rect.top() + (BREADCRUMB_H - dots.size().y) * 0.5),
+                dots,
+                theme.text_disabled,
+            );
+            x += w + gap;
+        }
+    }
+    for (offset, (label, target)) in crumbs[start..].iter().enumerate() {
+        let i = start + offset;
+        let w = widths[i];
+        if x > rect.right() - pad {
+            break;
+        }
+        let item = Rect::from_min_size(
+            pos2(x, rect.top() + (BREADCRUMB_H - 16.0) * 0.5),
+            vec2(w.max(1.0), 16.0),
+        );
+        let sense = if live && target.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let resp = ui.interact(item, ui.make_persistent_id(("crumb-bar", i)), sense);
+        let color = match target {
+            Some(_) if resp.hovered() => theme.text,
+            Some(_) => theme.text_dim,
+            None => theme.text_faint,
+        };
+        let galley = painter.layout_no_wrap(label.clone(), font.clone(), color);
+        painter.galley(
+            pos2(
+                item.left(),
+                rect.top() + (BREADCRUMB_H - galley.size().y) * 0.5,
+            ),
+            galley,
+            color,
+        );
+        if resp.clicked() {
+            jump = *target;
+        }
+        x += w;
+        if i + 1 < crumbs.len() {
+            painter.galley(
+                pos2(x + 4.0, rect.top() + (BREADCRUMB_H - sep.size().y) * 0.5),
+                sep.clone(),
+                theme.text_disabled,
+            );
+            x += gap;
+        }
+    }
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, theme.border_soft),
+    );
+    jump
 }
 
 #[cfg(test)]
