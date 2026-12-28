@@ -20,6 +20,7 @@ pub mod model_config;
 pub mod notify;
 pub mod recovery;
 pub mod terminal;
+pub mod test_runner;
 pub mod theme;
 pub mod ui;
 pub mod update;

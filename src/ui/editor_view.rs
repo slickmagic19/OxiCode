@@ -756,6 +756,8 @@ pub struct EditorOutput {
     pub zoom: f32,
     /// Something the editor menu asked for that only the app can carry out.
     pub command: Option<EditorCommand>,
+    /// 0-based line of the test whose gutter play marker was clicked.
+    pub run_test: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -778,6 +780,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         save: false,
         zoom: 0.0,
         command: None,
+        run_test: None,
     };
     let font = theme::mono_font(style.font_size);
     let (row_h, char_w) = ui
@@ -786,10 +789,19 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
     let row_h = row_h.max(10.0);
     let char_w = char_w.max(4.0);
     let digits = file.buffer.line_count().max(1).to_string().len().max(2);
+    // Test functions get their own gutter column: a play marker (or the run's
+    // pass/fail mark) right after the fold chevrons.
+    let test_fns = {
+        let lines: Vec<&str> = (0..file.buffer.line_count())
+            .map(|i| file.buffer.line(i))
+            .collect();
+        crate::test_runner::test_functions(&lines)
+    };
+    let test_col = if test_fns.is_empty() { 0.0 } else { 16.0 };
     let gutter_w = if style.line_numbers {
-        digits as f32 * char_w + 24.0
+        digits as f32 * char_w + 24.0 + test_col
     } else {
-        16.0
+        16.0 + test_col
     };
 
     let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -967,6 +979,11 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                     && p.x < rect.left() + 18.0
                     && p.y >= text_rect.top()
                     && p.y < text_rect.bottom();
+                let on_test = test_col > 0.0
+                    && p.x >= rect.left() + 18.0
+                    && p.x < rect.left() + 18.0 + test_col
+                    && p.y >= text_rect.top()
+                    && p.y < text_rect.bottom();
                 let mut folded = false;
                 let goto_def = ui.input(|i| i.modifiers.command);
                 let add_caret = ui.input(|i| i.modifiers.alt);
@@ -1006,6 +1023,20 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                     );
                     buffer.add_caret(pos, false);
                     view.last_input = now;
+                } else if on_test {
+                    let line = match wrap.as_ref() {
+                        Some(w) => w.line_at(p.y - text_rect.top() + view.scroll_y),
+                        None => {
+                            let row = ((p.y - text_rect.top() + view.scroll_y) / line_h)
+                                .floor()
+                                .max(0.0) as usize;
+                            view.folds.line_at_row(row)
+                        }
+                    };
+                    if test_fns.iter().any(|t| t.line == line) {
+                        out.run_test = Some(line);
+                        folded = true;
+                    }
                 } else if on_fold {
                     let line = match wrap.as_ref() {
                         Some(w) => w.line_at(p.y - text_rect.top() + view.scroll_y),
@@ -1381,6 +1412,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             now,
             wrap.as_ref(),
             wrap_w,
+            &test_fns,
         );
         view.wrap_layout = wrap;
 
@@ -1483,11 +1515,12 @@ fn paint_editor(
     now: f64,
     wrap: Option<&WrapLayout>,
     wrap_w: f32,
+    test_fns: &[crate::test_runner::TestFn],
 ) {
     if let Some(wrap) = wrap {
         paint_wrapped(
             ui, rect, text_rect, buffer, spans, view, theme, style, font, wrap, wrap_w, char_w,
-            focused, now,
+            focused, now, &test_fns,
         );
         return;
     }
@@ -1858,6 +1891,34 @@ fn paint_editor(
         }
     }
 
+    // Test markers: a play triangle per test function, replaced by the run's
+    // pass/fail state once it has finished.
+    if !test_fns.is_empty() {
+        for tf in test_fns {
+            if folds.hidden(tf.line) {
+                continue;
+            }
+            let row = folds.row_of(tf.line);
+            if row < first || row >= last {
+                continue;
+            }
+            let cy = row_y(row);
+            if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
+                continue;
+            }
+            let box_rect = Rect::from_min_size(
+                pos2(rect.left() + 18.0, cy + (line_h - 14.0) * 0.5),
+                vec2(14.0, 14.0),
+            );
+            let hovered = ui.rect_contains_pointer(box_rect);
+            let state = buffer
+                .path
+                .as_deref()
+                .and_then(|p| crate::test_runner::mark_for(p, tf.line));
+            crate::ui::tests_view::paint_marker(&gutter_painter, box_rect, state, hovered, theme);
+        }
+    }
+
     // Sticky scopes: the enclosing block headers that scrolled off the top,
     // pinned so the eye keeps its place, the way VS Code's sticky scroll does.
     let sticky = sticky_scopes(folds, folds.line_at_row(first), style.sticky);
@@ -2014,6 +2075,7 @@ fn paint_wrapped(
     char_w: f32,
     focused: bool,
     now: f64,
+    test_fns: &[crate::test_runner::TestFn],
 ) {
     if wrap.tops.is_empty() {
         return;
@@ -2101,6 +2163,35 @@ fn paint_wrapped(
                     theme.text_dim,
                 );
             }
+        }
+    }
+
+    if !test_fns.is_empty() {
+        let gutter_painter = painter.with_clip_rect(Rect::from_min_max(
+            rect.min,
+            pos2(text_rect.left(), rect.max.y),
+        ));
+        for tf in test_fns {
+            if tf.line < first || tf.line >= last || view.folds.hidden(tf.line) {
+                continue;
+            }
+            let top = top_of(tf.line);
+            let height = wrap
+                .heights
+                .get(tf.line)
+                .copied()
+                .unwrap_or(row_h)
+                .max(row_h);
+            let box_rect = Rect::from_min_size(
+                pos2(rect.left() + 18.0, top + (height - 14.0) * 0.5),
+                vec2(14.0, 14.0),
+            );
+            let hovered = ui.rect_contains_pointer(box_rect);
+            let state = buffer
+                .path
+                .as_deref()
+                .and_then(|p| crate::test_runner::mark_for(p, tf.line));
+            crate::ui::tests_view::paint_marker(&gutter_painter, box_rect, state, hovered, theme);
         }
     }
 
@@ -3936,6 +4027,7 @@ target column",
             save: false,
             zoom: 0.0,
             command: None,
+            run_test: None,
         };
         let mut frame = ctx.run_ui(raw(events), |ui| {
             handle_keys(
