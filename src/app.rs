@@ -1485,6 +1485,74 @@ _Exported from OxiCode_
         });
     }
 
+    fn replace_opts(&self) -> fs_ops::ReplaceOptions {
+        fs_ops::ReplaceOptions {
+            case_sensitive: self.search.case,
+            whole_word: self.search.whole_word,
+            regex: self.search.regex,
+        }
+    }
+
+    fn preview_replace(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let opts = self.replace_opts();
+        let preview =
+            fs_ops::preview_replace(&root, &self.search.query, &self.search.replacement, opts);
+        self.search.regex_error = preview.errors.first().cloned();
+        self.search.preview = Some(preview);
+    }
+
+    fn apply_replace(&mut self) {
+        self.search.preview = None;
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let opts = self.replace_opts();
+        let report =
+            fs_ops::replace_in_files(&root, &self.search.query, &self.search.replacement, opts);
+        if report.files_changed > 0 {
+            for (rel, _) in &report.per_file {
+                self.reload_panel_file(rel);
+            }
+            self.tree.invalidate();
+            self.run_search();
+        }
+        if report.errors.is_empty() {
+            self.toast(
+                format!(
+                    "Replaced {} {} in {} {}",
+                    report.replacements,
+                    if report.replacements == 1 {
+                        "match"
+                    } else {
+                        "matches"
+                    },
+                    report.files_changed,
+                    if report.files_changed == 1 {
+                        "file"
+                    } else {
+                        "files"
+                    }
+                ),
+                false,
+            );
+        } else {
+            self.toast(
+                format!(
+                    "Replaced {} in {} files; {} error{}: {}",
+                    report.replacements,
+                    report.files_changed,
+                    report.errors.len(),
+                    if report.errors.len() == 1 { "" } else { "s" },
+                    report.errors[0]
+                ),
+                true,
+            );
+        }
+    }
+
     fn open_palette(&mut self, mode: PaletteMode) {
         if mode == PaletteMode::Files {
             self.ensure_index();
@@ -3835,6 +3903,12 @@ _Exported from OxiCode_
                     explorer::show_search(ui, &mut self.search, root.as_deref(), theme::active());
                 if outcome.run {
                     self.run_search();
+                }
+                if outcome.preview {
+                    self.preview_replace();
+                }
+                if outcome.apply {
+                    self.apply_replace();
                 }
                 if let Some(hit) = outcome.open {
                     self.open_preview(hit.path, Some(hit.line), Some(hit.col));
