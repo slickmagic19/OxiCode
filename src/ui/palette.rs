@@ -51,6 +51,8 @@ pub enum Command {
     UnfoldRegion,
     FoldAll,
     UnfoldAll,
+    RunTestAtCursor,
+    RunAllTests,
 }
 
 pub struct PaletteState {
@@ -127,6 +129,12 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Refresh Agent", Command::RefreshAgent, ""),
         ("Restart Kilo Kernel", Command::RestartAgent, ""),
         ("Open Settings", Command::Settings, "Ctrl+,"),
+        (
+            "Run Test at Cursor",
+            Command::RunTestAtCursor,
+            "Ctrl+Shift+R",
+        ),
+        ("Run All Tests", Command::RunAllTests, "Ctrl+Shift+Alt+R"),
     ]
 }
 

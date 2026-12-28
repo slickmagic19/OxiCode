@@ -91,6 +91,11 @@ pub struct OxiApp {
     diag_running: bool,
     diag_rx: Option<std::sync::mpsc::Receiver<Vec<crate::diagnostics::Diagnostic>>>,
     diag_pending: bool,
+    /// Tests panel: visible, the running or most recent run, and whether its
+    /// gutter marks have been settled.
+    tests_open: bool,
+    test_run: Option<crate::test_runner::TestRun>,
+    test_settled: bool,
     window_focused: bool,
     attention: bool,
     closed_tabs: Vec<(std::path::PathBuf, crate::editor::Pos)>,
@@ -537,6 +542,9 @@ impl OxiApp {
             diag_running: false,
             diag_rx: None,
             diag_pending: false,
+            tests_open: false,
+            test_run: None,
+            test_settled: true,
             window_focused: true,
             attention: false,
             closed_tabs: Vec::new(),
@@ -699,6 +707,154 @@ impl OxiApp {
                     });
                 }
             }
+        }
+    }
+
+    fn toggle_tests(&mut self) {
+        self.tests_open = !self.tests_open;
+    }
+
+    fn stop_tests(&mut self) {
+        if let Some(run) = &self.test_run {
+            if !run.is_done() {
+                run.stop();
+            }
+        }
+    }
+
+    /// Run the test function at `line` (0-based) of open file `idx`, or the
+    /// whole suite when `line` is `None`. The run streams into the Tests panel.
+    fn start_test_at_line(&mut self, ctx: &egui::Context, idx: usize, line: Option<usize>) {
+        let Some(file) = self.open.get(idx) else {
+            return;
+        };
+        let Some(path) = file.buffer.path.clone() else {
+            self.toast("Save the file before running its tests", true);
+            return;
+        };
+        let Some((root, framework)) = crate::test_runner::detect_for_file(&path) else {
+            self.toast("No test runner found for this file", true);
+            return;
+        };
+        let test = match line {
+            Some(line) => {
+                let lines: Vec<&str> = (0..self.open[idx].buffer.line_count())
+                    .map(|i| self.open[idx].buffer.line(i))
+                    .collect();
+                crate::test_runner::test_at(&lines, line).filter(|t| t.line == line)
+            }
+            None => None,
+        };
+        if line.is_some() && test.is_none() {
+            self.toast("No test function on that line", true);
+            return;
+        }
+        if self.open[idx].buffer.dirty {
+            self.save_tab(idx);
+        }
+        let spec = crate::test_runner::build_command(
+            framework,
+            &root,
+            Some(&path),
+            test.as_ref().map(|t| t.name.as_str()),
+        );
+        let label = test
+            .as_ref()
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "All tests".to_string());
+        let mark_line = test.as_ref().map(|t| t.line);
+        if let Some(prev) = &self.test_run {
+            if !prev.is_done() {
+                prev.stop();
+            }
+        }
+        if let Some(mark) = mark_line {
+            crate::test_runner::set_mark(&path, mark, crate::test_runner::MarkState::Running);
+        } else {
+            crate::test_runner::clear_marks(&path);
+        }
+        let repaint_ctx = ctx.clone();
+        let repaint: std::sync::Arc<dyn Fn() + Send + Sync> =
+            std::sync::Arc::new(move || repaint_ctx.request_repaint());
+        self.test_run = Some(crate::test_runner::TestRun::start(
+            spec,
+            label,
+            Some(path),
+            mark_line,
+            Some(repaint),
+        ));
+        self.test_settled = false;
+        self.tests_open = true;
+    }
+
+    fn run_test_at_cursor(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.active else {
+            self.toast("Open a file with a test to run", true);
+            return;
+        };
+        let caret = self.open[idx].buffer.cursor.line;
+        self.start_test_at_line(ctx, idx, Some(caret));
+    }
+
+    fn run_all_tests(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.active else {
+            self.toast("Open a file to run its tests", true);
+            return;
+        };
+        self.start_test_at_line(ctx, idx, None);
+    }
+
+    /// Settle the gutter marks and announce the outcome once a run finishes.
+    fn poll_tests(&mut self) {
+        if self.test_settled {
+            return;
+        }
+        let Some(run) = &self.test_run else {
+            return;
+        };
+        let snap = run.snapshot();
+        if !snap.done {
+            return;
+        }
+        self.test_settled = true;
+        let label = run.label.clone();
+        let state = if snap.success == Some(true) {
+            crate::test_runner::MarkState::Passed
+        } else {
+            crate::test_runner::MarkState::Failed
+        };
+        match (run.file.clone(), run.line) {
+            (Some(path), Some(line)) => crate::test_runner::set_mark(&path, line, state),
+            (Some(path), None) => {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let lines: Vec<&str> = text.lines().collect();
+                for tf in crate::test_runner::test_functions(&lines) {
+                    let found = snap.results.iter().find(|(name, _)| {
+                        name == &tf.name
+                            || name.rsplit("::").next() == Some(tf.name.as_str())
+                            || name.rsplit('.').next() == Some(tf.name.as_str())
+                    });
+                    if let Some((_, ok)) = found {
+                        crate::test_runner::set_mark(
+                            &path,
+                            tf.line,
+                            if *ok {
+                                crate::test_runner::MarkState::Passed
+                            } else {
+                                crate::test_runner::MarkState::Failed
+                            },
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        if snap.success == Some(true) {
+            self.toast(format!("Tests passed · {label}"), false);
+        } else if snap.stopped {
+            self.toast("Test run stopped", false);
+        } else {
+            self.toast(format!("Tests failed · {label}"), true);
         }
     }
 
@@ -2833,6 +2989,12 @@ _Exported from OxiCode_
         if hit("problems") {
             self.toggle_problems();
         }
+        if Self::consume_shortcut(ctx, egui::Key::R, true, true, false) {
+            self.run_test_at_cursor(ctx);
+        }
+        if Self::consume_shortcut(ctx, egui::Key::R, true, true, true) {
+            self.run_all_tests(ctx);
+        }
         if cmd && pressed(egui::Key::Num1) && self.second.is_some() && self.open_on_right {
             self.focus_second();
         }
@@ -3318,6 +3480,20 @@ _Exported from OxiCode_
                 }
                 if crate::ui::menu_item(ui, theme, "Problems", "Ctrl+Shift+M", true) {
                     self.toggle_problems();
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Test Results", "", true) {
+                    self.toggle_tests();
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Run Test at Cursor", "Ctrl+Shift+R", true) {
+                    let ctx = ui.ctx().clone();
+                    self.run_test_at_cursor(&ctx);
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Run All Tests", "Ctrl+Shift+Alt+R", true) {
+                    let ctx = ui.ctx().clone();
+                    self.run_all_tests(&ctx);
                     ui.close();
                 }
                 crate::ui::menu_item(ui, theme, "Output", "Ctrl+Shift+U", false);
@@ -3826,6 +4002,10 @@ _Exported from OxiCode_
                         self.open_file(root.join(rel), None, None);
                     }
                 }
+                PaletteAction::Command(palette::Command::RunTestAtCursor) => {
+                    self.run_test_at_cursor(ctx)
+                }
+                PaletteAction::Command(palette::Command::RunAllTests) => self.run_all_tests(ctx),
                 PaletteAction::Command(cmd) => self.run_command(cmd),
                 PaletteAction::GotoLine(line) => {
                     if let Some(idx) = self.active {
@@ -3882,6 +4062,7 @@ _Exported from OxiCode_
         use palette::Command as C;
         match cmd {
             C::OpenFolder => self.choose_folder(),
+            C::RunTestAtCursor | C::RunAllTests => {}
             C::Save => self.save_active(),
             C::SaveAll => self.save_all(),
             C::ReopenTab => self.reopen_closed(),
@@ -5253,6 +5434,10 @@ _Exported from OxiCode_
             }
             if out.save {
                 self.save_tab(idx);
+            }
+            if let Some(line) = out.run_test {
+                let ctx = ui.ctx().clone();
+                self.start_test_at_line(&ctx, idx, Some(line));
             }
             if let Some(cmd) = out.command {
                 // Menu picks that need more than the buffer: they run here so
@@ -7593,6 +7778,12 @@ impl eframe::App for OxiApp {
             self.poll_diagnostics();
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+        if self.test_run.is_some() {
+            self.poll_tests();
+            if self.test_run.as_ref().is_some_and(|run| !run.is_done()) {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
         if self.api_open && self.api.sync_from_disk() {
             ctx.request_repaint();
         }
@@ -7808,6 +7999,56 @@ impl eframe::App for OxiApp {
                 }
                 if let Some((path, line, col)) = outcome.jump {
                     self.open_file(path, Some(line), Some(col));
+                }
+            });
+        }
+
+        if self.tests_open && !self.zen {
+            let height = 200.0;
+            let panel = egui::Panel::bottom("tests-shell")
+                .resizable(false)
+                .default_size(height)
+                .min_size(height)
+                .max_size(height)
+                .frame(
+                    Frame::new()
+                        .fill(theme::active().panel)
+                        .inner_margin(Margin::ZERO),
+                );
+            let snap = self.test_run.as_ref().map(|run| run.snapshot());
+            let empty = crate::test_runner::RunSnapshot::default();
+            panel.show(ui, |ui| {
+                let outcome = {
+                    let settled = snap.as_ref().unwrap_or(&empty);
+                    let view = crate::ui::tests_view::TestsView {
+                        label: self
+                            .test_run
+                            .as_ref()
+                            .map(|run| run.label.as_str())
+                            .unwrap_or(""),
+                        command: self
+                            .test_run
+                            .as_ref()
+                            .map(|run| run.command.as_str())
+                            .unwrap_or(""),
+                        running: self.test_run.is_some() && !settled.done,
+                        stopped: settled.stopped,
+                        success: settled.success,
+                        exit_code: settled.exit_code,
+                        summary: settled.summary,
+                        output: &settled.output,
+                    };
+                    crate::ui::tests_view::show(ui, &view, theme::active())
+                };
+                if outcome.close {
+                    self.tests_open = false;
+                }
+                if outcome.stop {
+                    self.stop_tests();
+                }
+                if outcome.clear {
+                    self.test_run = None;
+                    self.test_settled = true;
                 }
             });
         }

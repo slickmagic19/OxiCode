@@ -23,6 +23,7 @@ pub mod recovery;
 pub mod symbols;
 pub mod tasks;
 pub mod terminal;
+pub mod test_runner;
 pub mod theme;
 pub mod ui;
 pub mod update;

@@ -14,6 +14,7 @@ pub mod settings_view;
 pub mod sidebar;
 pub mod task_palette;
 pub mod terminal_view;
+pub mod tests_view;
 
 use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};
