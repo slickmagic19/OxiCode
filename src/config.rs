@@ -107,6 +107,10 @@ pub struct Settings {
     /// Keyboard shortcut overrides keyed by action id; values are chord
     /// strings such as `Ctrl+Shift+K`.
     pub keybindings: std::collections::BTreeMap<String, String>,
+    /// Show inline AI ghost-text suggestions after the caret.
+    pub ghost_text_enabled: bool,
+    /// Languages whose ghost-text suggestions are switched off.
+    pub ghost_text_disabled_languages: Vec<String>,
 }
 
 /// A named prompt the user saved from the agent composer.
@@ -197,6 +201,8 @@ fn workspace_owned(key: &str) -> bool {
             | "split_open"
             | "split_file"
             | "caret"
+            | "ghost_text_enabled"
+            | "ghost_text_disabled_languages"
             | "terminal_height"
             | "terminal_visible"
             | "auto_check_updates"
@@ -451,6 +457,8 @@ impl Default for Settings {
             caret: std::collections::BTreeMap::new(),
             restore_session: true,
             keybindings: std::collections::BTreeMap::new(),
+            ghost_text_enabled: true,
+            ghost_text_disabled_languages: Vec::new(),
         }
     }
 }

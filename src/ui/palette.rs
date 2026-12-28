@@ -53,6 +53,8 @@ pub enum Command {
     UnfoldAll,
     RunTestAtCursor,
     RunAllTests,
+    ToggleGhostText,
+    SuggestCompletion,
 }
 
 pub struct PaletteState {
@@ -135,6 +137,8 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
             "Ctrl+Shift+R",
         ),
         ("Run All Tests", Command::RunAllTests, "Ctrl+Shift+Alt+R"),
+        ("Toggle Ghost-Text Completion", Command::ToggleGhostText, ""),
+        ("Suggest Completion", Command::SuggestCompletion, "Alt+\\"),
     ]
 }
 
@@ -292,11 +296,9 @@ pub fn show_switcher(ctx: &egui::Context, state: &SwitcherState, theme: &Theme) 
                     } else {
                         0
                     };
-                    for (idx, path) in state.order.iter().enumerate().skip(start).take(shown)
-                    {
+                    for (idx, path) in state.order.iter().enumerate().skip(start).take(shown) {
                         let selected = idx == state.selected;
-                        let (rect, _) =
-                            ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+                        let (rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
                         if selected {
                             ui.painter().rect_filled(
                                 rect,
@@ -343,9 +345,11 @@ pub fn show_switcher(ctx: &egui::Context, state: &SwitcherState, theme: &Theme) 
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Ctrl+Tab cycle · release Ctrl or Enter to switch · Esc cancels")
-                                .size(9.5)
-                                .color(theme.text_disabled),
+                            RichText::new(
+                                "Ctrl+Tab cycle · release Ctrl or Enter to switch · Esc cancels",
+                            )
+                            .size(9.5)
+                            .color(theme.text_disabled),
                         );
                     });
                 });

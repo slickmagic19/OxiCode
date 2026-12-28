@@ -4,6 +4,7 @@ pub mod app;
 pub mod brand;
 pub mod checkpoints;
 pub mod clipboard;
+pub mod completion;
 pub mod config;
 pub mod design;
 pub mod diagnostics;
