@@ -1,5 +1,6 @@
 use crate::editor::{Buffer, Move, Pos};
 use crate::highlight::{Highlighter, Span};
+use crate::icons::Icon;
 use crate::theme::{self, Theme};
 use egui::{
     pos2, vec2, Color32, CornerRadius, CursorIcon, Event, FontId, Key, Margin, PointerButton, Rect,
@@ -393,6 +394,11 @@ pub struct ViewState {
     pub wrap_layout: Option<WrapLayout>,
     /// Collapsed regions for this file.
     pub folds: FoldState,
+    /// Merge-conflict blocks cached against the buffer revision, and which
+    /// one the conflict strip is currently pointing at.
+    conflict_rev: u64,
+    conflicts: Vec<crate::git::ConflictBlock>,
+    pub conflict_index: usize,
     /// Bracket nesting depth at the start of each line, cached per revision.
     depth_rev: u64,
     line_depth: Vec<u16>,
@@ -440,6 +446,9 @@ impl Default for ViewState {
             max_col_cache: (u64::MAX, 0),
             wrap_layout: None,
             folds: FoldState::default(),
+            conflict_rev: u64::MAX,
+            conflicts: Vec::new(),
+            conflict_index: 0,
             depth_rev: u64::MAX,
             line_depth: Vec::new(),
             caret_goal: None,
@@ -475,6 +484,133 @@ impl ViewState {
     fn depth_at(&self, line: usize) -> u16 {
         self.line_depth.get(line).copied().unwrap_or(0)
     }
+
+    /// Re-scan the buffer for conflict markers only when it changed.
+    pub fn ensure_conflicts(&mut self, buffer: &Buffer) {
+        if self.conflict_rev == buffer.rev {
+            return;
+        }
+        self.conflict_rev = buffer.rev;
+        self.conflicts = if buffer.lines.iter().any(|l| l.starts_with("<<<<<<<")) {
+            crate::git::detect_conflicts(&buffer.lines)
+        } else {
+            Vec::new()
+        };
+        if self.conflicts.is_empty() {
+            self.conflict_index = 0;
+        } else if self.conflict_index >= self.conflicts.len() {
+            self.conflict_index = self.conflicts.len() - 1;
+        }
+    }
+
+    pub fn conflict_count(&mut self, buffer: &Buffer) -> usize {
+        self.ensure_conflicts(buffer);
+        self.conflicts.len()
+    }
+}
+
+/// Banner above the editor for merge-conflict blocks: block navigation plus
+/// Accept Current / Accept Incoming / Accept Both, applied to the buffer as
+/// one undoable edit.
+pub fn conflict_strip(ui: &mut Ui, file: &mut OpenFile, theme: &Theme) {
+    file.view.ensure_conflicts(&file.buffer);
+    let total = file.view.conflicts.len();
+    if total == 0 {
+        return;
+    }
+    let index = file.view.conflict_index.min(total - 1);
+    let block = file.view.conflicts[index].clone();
+    let mut action: Option<crate::git::ConflictChoice> = None;
+    let mut nav: i32 = 0;
+
+    egui::Frame::new()
+        .fill(theme.surface_hi)
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(format!("Merge conflict {}/{}", index + 1, total))
+                        .size(11.5)
+                        .color(theme.yellow),
+                );
+                if crate::ui::icon_button(ui, Icon::ChevronLeft, 22.0, "Previous conflict", theme)
+                    .clicked()
+                {
+                    nav = -1;
+                }
+                if crate::ui::icon_button(ui, Icon::ChevronRight, 22.0, "Next conflict", theme)
+                    .clicked()
+                {
+                    nav = 1;
+                }
+                let ours_label = if block.ours_label.is_empty() {
+                    "HEAD"
+                } else {
+                    block.ours_label.as_str()
+                };
+                let theirs_label = if block.theirs_label.is_empty() {
+                    "incoming"
+                } else {
+                    block.theirs_label.as_str()
+                };
+                if crate::ui::secondary_button(ui, "Accept Current", theme)
+                    .on_hover_text(format!("Keep {ours_label}"))
+                    .clicked()
+                {
+                    action = Some(crate::git::ConflictChoice::Current);
+                }
+                if crate::ui::secondary_button(ui, "Accept Incoming", theme)
+                    .on_hover_text(format!("Keep {theirs_label}"))
+                    .clicked()
+                {
+                    action = Some(crate::git::ConflictChoice::Incoming);
+                }
+                if crate::ui::secondary_button(ui, "Accept Both", theme)
+                    .on_hover_text("Keep current then incoming")
+                    .clicked()
+                {
+                    action = Some(crate::git::ConflictChoice::Both);
+                }
+            });
+        });
+    crate::ui::hline(ui, theme);
+
+    if nav != 0 {
+        let next = if nav < 0 {
+            if index == 0 {
+                total - 1
+            } else {
+                index - 1
+            }
+        } else {
+            (index + 1) % total
+        };
+        file.view.conflict_index = next;
+        let line = file.view.conflicts[next].start;
+        file.buffer.set_cursor(Pos::new(line, 0), false);
+        file.view.reveal = true;
+    }
+    if let Some(choice) = action {
+        if crate::git::resolve_conflict(&mut file.buffer, &block, choice) {
+            file.view.conflict_rev = 0;
+            file.view.ensure_conflicts(&file.buffer);
+        }
+    }
+}
+
+/// Concise blame annotation for the status bar.
+pub fn blame_label(ui: &mut Ui, blame: &crate::git::BlameLine, theme: &Theme) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(blame.summary())
+                .size(11.0)
+                .color(theme.text_faint),
+        )
+        .truncate(),
+    )
+    .on_hover_text(blame.tooltip());
 }
 
 impl OpenFile {
