@@ -40,6 +40,22 @@ impl Diagnostic {
     }
 }
 
+/// Combine problems from several tools (checker, LSP, linters) into one list,
+/// keeping each entry's source tag and dropping exact duplicates.
+pub fn merge_problems(
+    groups: impl IntoIterator<Item = Vec<Diagnostic>>,
+) -> Vec<Diagnostic> {
+    let mut out: Vec<Diagnostic> = Vec::new();
+    for group in groups {
+        for problem in group {
+            if !out.contains(&problem) {
+                out.push(problem);
+            }
+        }
+    }
+    out
+}
+
 /// Which checker a folder gets, when it has one.
 pub fn checker_for(workspace: &Path) -> Option<&'static str> {
     if workspace.join("Cargo.toml").exists() {
