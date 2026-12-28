@@ -78,6 +78,9 @@ pub struct Settings {
     pub session_by_folder: std::collections::BTreeMap<String, String>,
     pub terminal_height: f32,
     pub terminal_visible: bool,
+    /// Shell profile id for new terminal sessions (`pwsh`, `powershell`,
+    /// `cmd`, `bash`, `zsh`, `fish`, `wsl`); `None` picks the platform default.
+    pub terminal_shell: Option<String>,
     pub open_files: Vec<String>,
     pub active_file: Option<String>,
     /// Collapsed regions per workspace-relative path, so folds come back with
@@ -212,6 +215,7 @@ fn workspace_owned(key: &str) -> bool {
             | "ghost_text_disabled_languages"
             | "terminal_height"
             | "terminal_visible"
+            | "terminal_shell"
             | "auto_check_updates"
             | "restore_session"
             | "keybindings"
@@ -449,6 +453,7 @@ impl Default for Settings {
             session_by_folder: std::collections::BTreeMap::new(),
             terminal_height: 190.0,
             terminal_visible: true,
+            terminal_shell: None,
             open_files: Vec::new(),
             active_file: None,
             folded: std::collections::BTreeMap::new(),

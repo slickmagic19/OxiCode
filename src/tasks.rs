@@ -8,6 +8,7 @@ pub enum TaskKind {
     Cargo,
     Npm,
     Make,
+    TasksJson,
 }
 
 impl TaskKind {
@@ -16,6 +17,7 @@ impl TaskKind {
             TaskKind::Cargo => "cargo",
             TaskKind::Npm => "npm",
             TaskKind::Make => "make",
+            TaskKind::TasksJson => "tasks",
         }
     }
 }
@@ -29,6 +31,9 @@ pub struct Task {
     pub kind: TaskKind,
     /// The file the task came from, e.g. `Cargo.toml`.
     pub source: String,
+    /// Working folder for the task, relative to the workspace root
+    /// (`options.cwd` in `.oxicode/tasks.json`).
+    pub cwd: Option<String>,
 }
 
 impl Task {
@@ -38,17 +43,119 @@ impl Task {
             command,
             kind,
             source: source.to_string(),
+            cwd: None,
         }
     }
 }
 
-/// Every task discoverable at `root`, in Cargo, npm, Make order.
+/// Every task discoverable at `root`, in Cargo, npm, Make, tasks.json order.
 pub fn detect(root: &Path) -> Vec<Task> {
     let mut out = Vec::new();
     out.extend(detect_cargo(root));
     out.extend(detect_npm(root));
     out.extend(detect_make(root));
+    out.extend(detect_tasks_json(root));
     out
+}
+
+/// The folder's task file: `.oxicode/tasks.json`, or a plain `tasks.json`.
+pub fn tasks_json_file(root: &Path) -> Option<std::path::PathBuf> {
+    [
+        root.join(".oxicode").join("tasks.json"),
+        root.join("tasks.json"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+/// Where the settings button should write a fresh task file, or the one that
+/// already exists.
+pub fn tasks_json_target(root: &Path) -> std::path::PathBuf {
+    tasks_json_file(root).unwrap_or_else(|| root.join(".oxicode").join("tasks.json"))
+}
+
+/// Tasks declared in `.oxicode/tasks.json` (or `tasks.json`), VS Code's simple
+/// shell format: `{"version":"2.0.0","tasks":[{"label":…,"type":"shell",
+/// "command":…,"args":[…],"options":{"cwd":…}}]}`. Malformed files yield no
+/// tasks rather than an error.
+pub fn detect_tasks_json(root: &Path) -> Vec<Task> {
+    let Some(path) = tasks_json_file(root) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let source = path
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| "tasks.json".to_string());
+    parse_tasks_json(&text, &source)
+}
+
+/// Parse the simple tasks.json shape into shell tasks.
+pub fn parse_tasks_json(text: &str, source: &str) -> Vec<Task> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(list) = json.get("tasks").and_then(|t| t.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in list {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(kind) = obj.get("type").and_then(|t| t.as_str()) {
+            if !kind.eq_ignore_ascii_case("shell") {
+                continue;
+            }
+        }
+        let Some(command) = obj.get("command").and_then(|c| c.as_str()) else {
+            continue;
+        };
+        if command.trim().is_empty() {
+            continue;
+        }
+        let mut parts = vec![command.to_string()];
+        if let Some(args) = obj.get("args").and_then(|a| a.as_array()) {
+            for arg in args {
+                let piece = match arg {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::Bool(b) => b.to_string(),
+                    _ => continue,
+                };
+                parts.push(quote_arg(&piece));
+            }
+        }
+        let line = parts.join(" ");
+        let label = obj
+            .get("label")
+            .and_then(|l| l.as_str())
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.to_string())
+            .unwrap_or_else(|| line.clone());
+        let cwd = obj
+            .get("options")
+            .and_then(|o| o.get("cwd"))
+            .and_then(|c| c.as_str())
+            .filter(|c| !c.trim().is_empty())
+            .map(|c| c.to_string());
+        let mut task = Task::new(TaskKind::TasksJson, source, label, line);
+        task.cwd = cwd;
+        out.push(task);
+    }
+    out
+}
+
+fn quote_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        "\"\"".to_string()
+    } else if arg.chars().any(|c| c.is_whitespace() || c == '"') {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    } else {
+        arg.to_string()
+    }
 }
 
 /// The four standard Cargo tasks when the folder has a `Cargo.toml`.
@@ -256,6 +363,72 @@ mod tests {
         assert_eq!(
             tasks.iter().filter(|t| t.kind == TaskKind::Cargo).count(),
             4
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tasks_json_parses_label_command_args_and_cwd() {
+        let text = r#"{
+            "version": "2.0.0",
+            "tasks": [
+                { "label": "Build release", "type": "shell", "command": "cargo", "args": ["build", "--release", "--features", "a b"] },
+                { "label": "Serve", "type": "shell", "command": "npm run dev", "options": { "cwd": "web" } },
+                { "label": "No type", "command": "echo hi" },
+                { "label": "Not shell", "type": "process", "command": "ignored" },
+                { "label": "No command" },
+                "garbage"
+            ]
+        }"#;
+        let tasks = parse_tasks_json(text, ".oxicode/tasks.json");
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].label, "Build release");
+        assert_eq!(tasks[0].command, "cargo build --release --features \"a b\"");
+        assert_eq!(tasks[0].cwd, None);
+        assert_eq!(tasks[0].kind, TaskKind::TasksJson);
+        assert_eq!(tasks[0].source, ".oxicode/tasks.json");
+        assert_eq!(tasks[1].label, "Serve");
+        assert_eq!(tasks[1].command, "npm run dev");
+        assert_eq!(tasks[1].cwd.as_deref(), Some("web"));
+        assert_eq!(tasks[2].label, "No type");
+        assert_eq!(tasks[2].command, "echo hi");
+    }
+
+    #[test]
+    fn tasks_json_tolerates_malformed_and_missing_shapes() {
+        assert!(parse_tasks_json("{ not json", "tasks.json").is_empty());
+        assert!(parse_tasks_json("[]", "tasks.json").is_empty());
+        assert!(parse_tasks_json(r#"{"version":"2.0.0"}"#, "tasks.json").is_empty());
+        assert!(parse_tasks_json(r#"{"tasks": "nope"}"#, "tasks.json").is_empty());
+    }
+
+    #[test]
+    fn tasks_json_is_discovered_from_dot_oxicode_or_root() {
+        let root = temp_workspace("tasksjson");
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(
+            root.join("tasks.json"),
+            r#"{"version":"2.0.0","tasks":[{"label":"Root task","type":"shell","command":"echo root"}]}"#,
+        )
+        .unwrap();
+        let labels: Vec<String> = detect(&root).into_iter().map(|t| t.label).collect();
+        assert!(labels.iter().any(|l| l == "Root task"));
+        assert_eq!(labels.iter().filter(|l| *l == "Root task").count(), 1);
+
+        std::fs::create_dir_all(root.join(".oxicode")).unwrap();
+        std::fs::write(
+            root.join(".oxicode").join("tasks.json"),
+            r#"{"version":"2.0.0","tasks":[{"label":"Nested task","type":"shell","command":"echo nested","options":{"cwd":"sub"}}]}"#,
+        )
+        .unwrap();
+        let tasks = detect_tasks_json(&root);
+        assert_eq!(tasks.len(), 1, ".oxicode/tasks.json wins over tasks.json");
+        assert_eq!(tasks[0].label, "Nested task");
+        assert_eq!(tasks[0].source, ".oxicode/tasks.json");
+        assert_eq!(tasks[0].cwd.as_deref(), Some("sub"));
+        assert_eq!(
+            tasks_json_target(&root),
+            root.join(".oxicode").join("tasks.json")
         );
         let _ = std::fs::remove_dir_all(&root);
     }

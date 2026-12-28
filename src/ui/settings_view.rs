@@ -29,6 +29,7 @@ pub struct SettingsAction {
     pub open_releases: bool,
     pub install_shell: bool,
     pub uninstall_shell: bool,
+    pub open_tasks_json: bool,
     pub close: bool,
 }
 
@@ -1708,6 +1709,67 @@ fn features(
             action.edited = true;
         }
         action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Terminal: Default Shell",
+        "Shell used for new terminal tabs. Auto picks the platform default.",
+    ) {
+        let shells = crate::terminal::detect_shells();
+        let default_name = crate::terminal::resolve_shell(None).name;
+        let mut labels: Vec<String> = vec![format!("Auto ({default_name})")];
+        labels.extend(shells.iter().map(|p| p.name.clone()));
+        let current = s
+            .terminal_shell
+            .as_deref()
+            .and_then(|id| shells.iter().position(|p| p.id.eq_ignore_ascii_case(id)))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let refs: Vec<&str> = labels.iter().map(|l| l.as_str()).collect();
+        let out = setting(
+            ui,
+            theme,
+            "Terminal: Default Shell",
+            "Shell used for new terminal tabs. Auto picks the platform default.",
+            s.terminal_shell != d.terminal_shell,
+            186.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "terminal-shell", &refs, current) {
+                Some(0) => {
+                    s.terminal_shell = None;
+                    true
+                }
+                Some(i) => {
+                    s.terminal_shell = shells.get(i - 1).map(|p| p.id.clone());
+                    true
+                }
+                None => false,
+            },
+        );
+        if out.reset {
+            s.terminal_shell = d.terminal_shell.clone();
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Terminal: Extra Tasks (tasks.json)",
+        "Declare shell tasks in .oxicode/tasks.json (or tasks.json); they join the Run Task picker.",
+    ) {
+        let _ = setting(
+            ui,
+            theme,
+            "Terminal: Extra Tasks (tasks.json)",
+            "Declare shell tasks in .oxicode/tasks.json (or tasks.json); they join the Run Task picker.",
+            false,
+            150.0,
+            26.0,
+            |ui| {
+                if crate::ui::secondary_button(ui, "Open tasks.json", theme).clicked() {
+                    action.open_tasks_json = true;
+                }
+                false
+            },
+        );
     }
 }
 

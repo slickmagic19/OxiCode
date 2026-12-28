@@ -1122,6 +1122,33 @@ impl OxiApp {
         self.settings.terminal_visible = self.terminal.visible;
     }
 
+    /// Show or hide the terminal's second pane.
+    fn toggle_terminal_split(&mut self) {
+        if !self.terminal.visible {
+            self.toggle_terminal();
+        }
+        let cwd = self.workspace_cwd();
+        self.terminal.toggle_split(&cwd);
+        self.settings.terminal_visible = self.terminal.visible;
+    }
+
+    /// Open `.oxicode/tasks.json` (creating a starter file when absent).
+    fn open_tasks_json(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            self.toast("Open a folder first to add workspace tasks", true);
+            return;
+        };
+        let path = crate::tasks::tasks_json_target(&root);
+        if !path.is_file() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let template = "{\n  \"version\": \"2.0.0\",\n  \"tasks\": [\n    {\n      \"label\": \"Example task\",\n      \"type\": \"shell\",\n      \"command\": \"echo hello\",\n      \"args\": [],\n      \"options\": { \"cwd\": \".\" }\n    }\n  ]\n}\n";
+            let _ = std::fs::write(&path, template);
+        }
+        self.open_file(path, None, None);
+    }
+
     /// Open the Run Task picker, rescanning the workspace for tasks.
     fn open_task_palette(&mut self) {
         let root = self.workspace.clone();
@@ -1138,13 +1165,25 @@ impl OxiApp {
         self.snippet_palette.open_for(lang);
     }
 
-    /// Run a detected task in a fresh terminal tab at the workspace root.
+    /// Run a detected task in a fresh terminal tab at the workspace root (or
+    /// the task's own `options.cwd`).
     fn run_task(&mut self, task: crate::tasks::Task) {
-        let cwd = self
+        let root = self
             .workspace
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
+        let cwd = match task.cwd.as_deref() {
+            Some(rel) if !rel.trim().is_empty() => {
+                let candidate = PathBuf::from(rel);
+                if candidate.is_absolute() {
+                    candidate
+                } else {
+                    root.join(candidate)
+                }
+            }
+            _ => root,
+        };
         if self.terminal.open_task(&cwd, &task.label, &task.command) {
             self.settings.terminal_visible = true;
         } else {
@@ -3960,6 +3999,9 @@ _Exported from OxiCode_
         if hit("toggle_terminal") {
             self.toggle_terminal();
         }
+        if hit("split_terminal") {
+            self.toggle_terminal_split();
+        }
         if hit("toggle_agent") {
             self.agent_open = !self.agent_open;
         }
@@ -4546,7 +4588,10 @@ _Exported from OxiCode_
                     }
                     ui.close();
                 }
-                crate::ui::menu_item(ui, theme, "Split Terminal", "Ctrl+Shift+5", false);
+                if crate::ui::menu_item(ui, theme, "Split Terminal", "Ctrl+Shift+5", true) {
+                    self.toggle_terminal_split();
+                    ui.close();
+                }
                 crate::ui::menu_gap(ui);
                 if crate::ui::menu_item(ui, theme, "Run Task…", "", true) {
                     self.open_task_palette();
@@ -5121,6 +5166,14 @@ _Exported from OxiCode_
             C::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             C::ToggleAgent => self.agent_open = !self.agent_open,
             C::ToggleTerminal => self.toggle_terminal(),
+            C::SplitTerminal => self.toggle_terminal_split(),
+            C::FindInTerminal => {
+                if !self.terminal.visible {
+                    self.toggle_terminal();
+                }
+                let pane = self.terminal.focused_pane();
+                self.terminal.search_in_mut(pane).open();
+            }
             C::ToggleWrap => self.toggle_word_wrap(),
             C::ShowGit => {
                 self.sidebar_open = true;
@@ -9137,6 +9190,9 @@ _Exported from OxiCode_
                     .unwrap_or_else(|| crate::update::releases_page(crate::update::REPO));
                 crate::update::open_url(&url);
             }
+            if action.open_tasks_json {
+                self.open_tasks_json();
+            }
             if action.install_shell || action.uninstall_shell {
                 let (result, done) = if action.install_shell {
                     (
@@ -9689,9 +9745,17 @@ impl eframe::App for OxiApp {
                         .fill(theme::active().panel)
                         .inner_margin(Margin::ZERO),
                 );
+            self.terminal.shell = self.settings.terminal_shell.clone();
             let resp = panel.show(ui, |ui| {
                 let outcome =
                     crate::ui::terminal_view::show(ui, &mut self.terminal, theme::active());
+                if outcome.split_toggle {
+                    let cwd = self
+                        .workspace
+                        .clone()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    self.terminal.toggle_split(&cwd);
+                }
                 if outcome.clear {
                     self.terminal.clear_active();
                 }
