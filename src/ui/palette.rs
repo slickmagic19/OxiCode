@@ -138,10 +138,210 @@ fn command_label(cmd: Command) -> &'static str {
         .unwrap_or("Command")
 }
 
-struct FileHit {
-    path: String,
-    score: i32,
-    recent: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileHit {
+    pub path: String,
+    pub score: i32,
+    pub recent: bool,
+}
+
+/// Quick-open ordering for the file mode. With an empty query the recently
+/// opened files come first in recency order, followed by the rest of the
+/// workspace; a query scores by fuzzy match with a boost for recents.
+pub fn file_hits(files: &[String], recent: &[String], query: &str) -> Vec<FileHit> {
+    let q = query.trim();
+    let mut hits: Vec<FileHit> = Vec::new();
+    if q.is_empty() {
+        for path in recent.iter().filter(|p| files.iter().any(|f| f == *p)) {
+            if hits.len() >= 80 {
+                break;
+            }
+            if hits.iter().any(|h| h.path == *path) {
+                continue;
+            }
+            hits.push(FileHit {
+                path: path.clone(),
+                score: 0,
+                recent: true,
+            });
+        }
+        for p in files {
+            if hits.len() >= 80 {
+                break;
+            }
+            if !recent.iter().any(|r| r == p) {
+                hits.push(FileHit {
+                    path: p.clone(),
+                    score: 0,
+                    recent: false,
+                });
+            }
+        }
+    } else {
+        for f in files {
+            if let Some(score) = fuzzy_score(q, f) {
+                let recent = recent.iter().any(|r| r == f);
+                hits.push(FileHit {
+                    path: f.clone(),
+                    score: if recent { score + RECENT_BOOST } else { score },
+                    recent,
+                });
+            }
+        }
+        hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+        hits.truncate(80);
+    }
+    hits
+}
+
+/// Combine the open tabs with their most-recently-used order: tabs that are
+/// still open come back newest-first, and anything not yet visited follows in
+/// tab order.
+pub fn mru_order(open: &[String], mru: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in mru {
+        if open.iter().any(|o| o == path) && !out.iter().any(|p| p == path) {
+            out.push(path.clone());
+        }
+    }
+    for path in open {
+        if !out.iter().any(|p| p == path) {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
+/// The docked edge of the editor area a dragged tab is hovering over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitSide {
+    Left,
+    Right,
+}
+
+/// Which edge of the editor pane `pos` is over, if any. The outer fifth on
+/// each side (below the tab strip) is the drop zone for a split.
+pub fn split_zone(pane: egui::Rect, tab_strip_h: f32, pos: egui::Pos2) -> Option<SplitSide> {
+    if pane.width() <= 0.0 || pos.y < pane.top() + tab_strip_h {
+        return None;
+    }
+    if !pane.contains(pos) {
+        return None;
+    }
+    let zone = (pane.width() * 0.20).clamp(36.0, 200.0);
+    if pos.x <= pane.left() + zone {
+        Some(SplitSide::Left)
+    } else if pos.x >= pane.right() - zone {
+        Some(SplitSide::Right)
+    } else {
+        None
+    }
+}
+
+/// State of the Ctrl+Tab most-recently-used tab switcher popup.
+#[derive(Default)]
+pub struct SwitcherState {
+    pub open: bool,
+    /// Display paths in MRU order, newest first.
+    pub order: Vec<String>,
+    pub selected: usize,
+}
+
+/// Draw the Ctrl+Tab switcher: open tabs in most-recently-used order with the
+/// selection highlighted.
+pub fn show_switcher(ctx: &egui::Context, state: &SwitcherState, theme: &Theme) {
+    if !state.open || state.order.is_empty() {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let width = 440.0f32.min(screen.width() - 40.0);
+    let anchor = pos2(
+        screen.center().x - width / 2.0,
+        (screen.top() + screen.height() * 0.22).max(screen.top() + 40.0),
+    );
+    egui::Area::new(egui::Id::unique("tab-switcher"))
+        .order(crate::ui::MODAL_ORDER)
+        .fixed_pos(anchor)
+        .interactable(true)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme.surface)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(theme::space::RADIUS_L))
+                .inner_margin(Margin::same(theme::space::S as i8))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 14],
+                    blur: 36,
+                    spread: 0,
+                    color: Color32::from_black_alpha(170),
+                })
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let shown = state.order.len().min(10);
+                    let start = if state.selected >= shown {
+                        state.selected + 1 - shown
+                    } else {
+                        0
+                    };
+                    for (idx, path) in state.order.iter().enumerate().skip(start).take(shown)
+                    {
+                        let selected = idx == state.selected;
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+                        if selected {
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(4),
+                                theme.accent_soft,
+                            );
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, theme.accent_line),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let (dir, name) = split_path(path);
+                        let color = if selected { theme.text } else { theme.text_dim };
+                        let name_w = ui
+                            .painter()
+                            .layout_no_wrap(name.clone(), theme::ui_font(12.5), color)
+                            .size()
+                            .x;
+                        ui.painter().text(
+                            pos2(rect.left() + 10.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            name,
+                            if selected {
+                                theme::ui_medium(12.5)
+                            } else {
+                                theme::ui_font(12.5)
+                            },
+                            color,
+                        );
+                        if !dir.is_empty() {
+                            let dir_x = rect.left() + 10.0 + name_w + 8.0;
+                            let available = (rect.right() - dir_x - 10.0).max(20.0);
+                            ui.painter().text(
+                                pos2(dir_x, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                crate::design::ellipsize(&dir, available, 5.6),
+                                theme::ui_font(10.5),
+                                theme.text_faint,
+                            );
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Ctrl+Tab cycle · release Ctrl or Enter to switch · Esc cancels")
+                                .size(9.5)
+                                .color(theme.text_disabled),
+                        );
+                    });
+                });
+        });
 }
 
 /// The name a header line declares, for breadcrumbs: `fn draw(` gives `draw`.
@@ -919,41 +1119,7 @@ pub fn show(
         }
         syms = scored.into_iter().map(|(_, sym)| sym).take(120).collect();
     } else if state.mode == PaletteMode::Files {
-        let q = state.query.trim();
-        if q.is_empty() {
-            for path in recent.iter().filter(|p| files.iter().any(|f| f == *p)) {
-                hits.push(FileHit {
-                    path: path.clone(),
-                    score: 0,
-                    recent: true,
-                });
-            }
-            for p in files {
-                if hits.len() >= 80 {
-                    break;
-                }
-                if !recent.iter().any(|r| r == p) {
-                    hits.push(FileHit {
-                        path: p.clone(),
-                        score: 0,
-                        recent: false,
-                    });
-                }
-            }
-        } else {
-            for f in files {
-                if let Some(score) = fuzzy_score(q, f) {
-                    let recent = recent.iter().any(|r| r == f);
-                    hits.push(FileHit {
-                        path: f.clone(),
-                        score: if recent { score + RECENT_BOOST } else { score },
-                        recent,
-                    });
-                }
-            }
-            hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
-            hits.truncate(80);
-        }
+        hits = file_hits(files, recent, &state.query);
     } else {
         let q = state.query.trim().to_lowercase();
         cmds = commands()
@@ -1088,7 +1254,26 @@ pub fn show(
                                 if hits.is_empty() {
                                     empty_hint(ui, "No matching files", theme);
                                 }
+                                let mut last_kind: Option<bool> = None;
                                 for (idx, hit) in hits.iter().enumerate() {
+                                    if state.query.trim().is_empty()
+                                        && last_kind != Some(hit.recent)
+                                    {
+                                        let label = if hit.recent {
+                                            "RECENT"
+                                        } else {
+                                            "WORKSPACE FILES"
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(theme::space::L);
+                                            ui.label(
+                                                RichText::new(label)
+                                                    .size(9.5)
+                                                    .color(theme.text_disabled),
+                                            );
+                                        });
+                                        last_kind = Some(hit.recent);
+                                    }
                                     let selected = idx == state.selected;
                                     let resp = row(ui, panel_w, selected, theme, |ui| {
                                         let (dir, name) = split_path(&hit.path);
