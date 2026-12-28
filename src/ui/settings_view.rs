@@ -29,6 +29,7 @@ pub struct SettingsAction {
     pub open_releases: bool,
     pub install_shell: bool,
     pub uninstall_shell: bool,
+    pub open_tasks_json: bool,
     pub close: bool,
 }
 
@@ -66,10 +67,12 @@ pub enum Page {
     /// File associations and exclude patterns for search and indexing.
     Workspace,
     Keybindings,
+    /// Log file location, recent log lines and the diagnostics export.
+    Diagnostics,
 }
 
 impl Page {
-    const ALL: [Page; 9] = [
+    const ALL: [Page; 10] = [
         Page::EditorFonts,
         Page::TextEditor,
         Page::Workbench,
@@ -79,6 +82,7 @@ impl Page {
         Page::SystemIntegration,
         Page::Workspace,
         Page::Keybindings,
+        Page::Diagnostics,
     ];
 
     fn label(self) -> &'static str {
@@ -92,6 +96,7 @@ impl Page {
             Page::SystemIntegration => "System Integration",
             Page::Workspace => "Workspace & Files",
             Page::Keybindings => "Keyboard Shortcuts",
+            Page::Diagnostics => "Diagnostics & Logs",
         }
     }
 
@@ -135,7 +140,7 @@ struct State {
     offset: f32,
     sections: Vec<(Page, f32)>,
     jump: Option<Page>,
-    counts: [usize; 9],
+    counts: [usize; 10],
     total: usize,
     /// Action id whose shortcut is waiting for the next key chord.
     capture: Option<String>,
@@ -250,7 +255,7 @@ pub fn show(
 
     // Pass one while searching: count matches per category without painting
     // anything, so empty sections stay out of the rail and the list.
-    let mut counts = [0usize; 9];
+    let mut counts = [0usize; 10];
     if searching {
         let mut dry = Rows::counting(&st.query);
         let mut sink = SettingsAction::default();
@@ -301,6 +306,9 @@ pub fn show(
             &mut st.capture,
         );
         counts[8] = dry.total - mark;
+        mark = dry.total;
+        diagnostics(ui, theme, &mut dry);
+        counts[9] = dry.total - mark;
         st.counts = counts;
         st.total = dry.total;
     }
@@ -466,6 +474,10 @@ pub fn show(
                 &mut st.capture,
             );
         }
+        if shown(9) {
+            heading(ui, Page::Diagnostics);
+            diagnostics(ui, theme, &mut rows);
+        }
         ui.add_space(40.0);
     });
 
@@ -504,6 +516,19 @@ pub fn show(
     }
     ctx.data_mut(|d| d.insert_temp(state_id(), st));
     action
+}
+
+/// Diagnostics & Logs: the log file, its last lines and the export button.
+/// The section itself lives in `diagnostics_view`; this row only makes it
+/// searchable.
+fn diagnostics(ui: &mut Ui, theme: &Theme, rows: &mut Rows<'_>) {
+    if rows.hit(
+        "Diagnostics: Logs & Export",
+        "Log file location, the last 40 log lines, open the logs folder and export a diagnostics bundle (API keys and tokens are never included).",
+    ) {
+        crate::ui::diagnostics_view::show(ui, theme);
+        ui.add_space(16.0);
+    }
 }
 
 // ── Chrome ──────────────────────────────────────────────────────────────────
@@ -1065,6 +1090,26 @@ fn text_editor(
         );
         if out.reset {
             s.rainbow_brackets = d.rainbow_brackets;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Auto Closing Brackets",
+        "Insert matching brackets and quotes as you type.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Auto Closing Brackets",
+            "Insert matching brackets and quotes as you type.",
+            s.auto_close_brackets != d.auto_close_brackets,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.auto_close_brackets),
+        );
+        if out.reset {
+            s.auto_close_brackets = d.auto_close_brackets;
             action.edited = true;
         }
         action.edited |= out.changed;
@@ -1708,6 +1753,67 @@ fn features(
             action.edited = true;
         }
         action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Terminal: Default Shell",
+        "Shell used for new terminal tabs. Auto picks the platform default.",
+    ) {
+        let shells = crate::terminal::detect_shells();
+        let default_name = crate::terminal::resolve_shell(None).name;
+        let mut labels: Vec<String> = vec![format!("Auto ({default_name})")];
+        labels.extend(shells.iter().map(|p| p.name.clone()));
+        let current = s
+            .terminal_shell
+            .as_deref()
+            .and_then(|id| shells.iter().position(|p| p.id.eq_ignore_ascii_case(id)))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let refs: Vec<&str> = labels.iter().map(|l| l.as_str()).collect();
+        let out = setting(
+            ui,
+            theme,
+            "Terminal: Default Shell",
+            "Shell used for new terminal tabs. Auto picks the platform default.",
+            s.terminal_shell != d.terminal_shell,
+            186.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "terminal-shell", &refs, current) {
+                Some(0) => {
+                    s.terminal_shell = None;
+                    true
+                }
+                Some(i) => {
+                    s.terminal_shell = shells.get(i - 1).map(|p| p.id.clone());
+                    true
+                }
+                None => false,
+            },
+        );
+        if out.reset {
+            s.terminal_shell = d.terminal_shell.clone();
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Terminal: Extra Tasks (tasks.json)",
+        "Declare shell tasks in .oxicode/tasks.json (or tasks.json); they join the Run Task picker.",
+    ) {
+        let _ = setting(
+            ui,
+            theme,
+            "Terminal: Extra Tasks (tasks.json)",
+            "Declare shell tasks in .oxicode/tasks.json (or tasks.json); they join the Run Task picker.",
+            false,
+            150.0,
+            26.0,
+            |ui| {
+                if crate::ui::secondary_button(ui, "Open tasks.json", theme).clicked() {
+                    action.open_tasks_json = true;
+                }
+                false
+            },
+        );
     }
 }
 

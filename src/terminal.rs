@@ -8,12 +8,238 @@ use std::sync::{Arc, Mutex};
 
 const MAX_OUTPUT: usize = 200_000;
 
+/// One shell OxiCode can start, with the arguments that read commands from
+/// piped stdin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellProfile {
+    /// Stable key stored in `Settings.terminal_shell` (`pwsh`, `powershell`,
+    /// `cmd`, `bash`, `zsh`, `fish`, `wsl`, or the basename of `$SHELL`).
+    pub id: String,
+    /// Display name shown on the terminal tab.
+    pub name: String,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl ShellProfile {
+    fn new(id: &str, name: &str, program: &str, args: &[&str]) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            program: program.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        }
+    }
+
+    fn arg_refs(&self) -> Vec<&str> {
+        self.args.iter().map(|a| a.as_str()).collect()
+    }
+}
+
+fn push_unique(out: &mut Vec<ShellProfile>, profile: ShellProfile) {
+    if !out.iter().any(|p| p.id == profile.id) {
+        out.push(profile);
+    }
+}
+
+/// Shells present on this machine, in the order the settings dropdown lists
+/// them.
+pub fn detect_shells() -> Vec<ShellProfile> {
+    detect_shells_in(cfg!(windows), &env_lookup, &find_program)
+}
+
+/// The detection rule with its environment and PATH probes injected, so tests
+/// can describe any machine.
+pub fn detect_shells_in(
+    windows: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Vec<ShellProfile> {
+    let mut out: Vec<ShellProfile> = Vec::new();
+    if windows {
+        if let Some(p) = find("pwsh") {
+            push_unique(
+                &mut out,
+                ShellProfile::new(
+                    "pwsh",
+                    "pwsh",
+                    &p.to_string_lossy(),
+                    &["-NoLogo", "-NoProfile", "-Command", "-"],
+                ),
+            );
+        }
+        if let Some(p) = find("powershell") {
+            push_unique(
+                &mut out,
+                ShellProfile::new(
+                    "powershell",
+                    "powershell",
+                    &p.to_string_lossy(),
+                    &["-NoLogo", "-NoProfile", "-Command", "-"],
+                ),
+            );
+        }
+        let cmd = find("cmd")
+            .or_else(|| env("COMSPEC").filter(|p| !p.is_empty()).map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+        push_unique(
+            &mut out,
+            ShellProfile::new("cmd", "cmd", &cmd.to_string_lossy(), &["/Q"]),
+        );
+        let bash = find("bash").or_else(|| {
+            env("ProgramFiles")
+                .filter(|p| !p.is_empty())
+                .map(|p| Path::new(&p).join("Git").join("bin").join("bash.exe"))
+        });
+        if let Some(p) = bash {
+            push_unique(
+                &mut out,
+                ShellProfile::new("bash", "git-bash", &p.to_string_lossy(), &["--login", "-i"]),
+            );
+        }
+        if let Some(p) = find("wsl") {
+            push_unique(
+                &mut out,
+                ShellProfile::new("wsl", "wsl", &p.to_string_lossy(), &["-e", "bash", "-i"]),
+            );
+        }
+    } else {
+        let mut saw_login = false;
+        if let Some(shell) = env("SHELL").filter(|s| !s.is_empty()) {
+            let name = Path::new(&shell)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "shell".to_string());
+            push_unique(&mut out, ShellProfile::new(&name, &name, &shell, &["-i"]));
+            saw_login = true;
+        }
+        for name in ["bash", "zsh", "fish"] {
+            if let Some(p) = find(name) {
+                push_unique(
+                    &mut out,
+                    ShellProfile::new(name, name, &p.to_string_lossy(), &["-i"]),
+                );
+            }
+        }
+        if out.is_empty() && !saw_login {
+            push_unique(&mut out, ShellProfile::new("sh", "sh", "/bin/sh", &["-i"]));
+        }
+    }
+    out
+}
+
+fn env_lookup(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+/// Look up a program by name on `PATH`, honouring Windows' `PATHEXT` suffixes.
+fn find_program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    find_in_dirs(name, &dirs, cfg!(windows))
+}
+
+fn find_in_dirs(name: &str, dirs: &[PathBuf], windows: bool) -> Option<PathBuf> {
+    let mut names = vec![name.to_string()];
+    if windows && !name.contains('.') {
+        names = vec![
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            format!("{name}.bat"),
+        ];
+        names.push(name.to_string());
+    }
+    for dir in dirs {
+        for candidate in &names {
+            let path = dir.join(candidate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// The shell a session uses when the user picked none, or a profile matching
+/// `id`. Falls back to the platform default when `id` is stale.
+pub fn resolve_shell(id: Option<&str>) -> ShellProfile {
+    let shells = detect_shells();
+    if let Some(id) = id {
+        if let Some(found) = shells.iter().find(|p| p.id.eq_ignore_ascii_case(id)) {
+            return found.clone();
+        }
+    }
+    let preferred: &[&str] = if cfg!(windows) {
+        &["powershell", "pwsh", "cmd"]
+    } else {
+        &[]
+    };
+    for want in preferred {
+        if let Some(found) = shells.iter().find(|p| p.id == *want) {
+            return found.clone();
+        }
+    }
+    if let Some(first) = shells.first() {
+        return first.clone();
+    }
+    if cfg!(windows) {
+        ShellProfile::new(
+            "powershell",
+            "powershell",
+            "powershell",
+            &["-NoLogo", "-NoProfile", "-Command", "-"],
+        )
+    } else {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        let name = Path::new(&shell)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "shell".to_string());
+        ShellProfile::new(&name, &name, &shell, &["-i"])
+    }
+}
+
+/// Name of the default shell on this platform, used to title fresh tabs.
+pub fn default_title() -> String {
+    resolve_shell(None).name
+}
+
+/// Byte ranges of every non-overlapping occurrence of `query` in `text`,
+/// compared ASCII-case-insensitively.
+pub fn search_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let q: Vec<char> = query.chars().collect();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let lower: Vec<char> = q.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + q.len() <= chars.len() {
+        let hit = (0..q.len()).all(|k| chars[i + k].1.to_ascii_lowercase() == lower[k]);
+        if hit {
+            let last = chars[i + q.len() - 1];
+            out.push((chars[i].0, last.0 + last.1.len_utf8()));
+            i += q.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 pub struct Terminal {
     child: Child,
     stdin: ChildStdin,
     buffer: Arc<Mutex<(String, u64)>>,
     /// Tab caption: the shell name or the task that owns this session.
     pub title: String,
+    /// Shell key (`powershell`, `bash`, …) the session was started with.
+    pub shell: String,
+    /// Shell display name shown in the prompt.
+    pub shell_name: String,
     pub cwd: PathBuf,
     pub input: String,
     pub history: Vec<String>,
@@ -21,38 +247,32 @@ pub struct Terminal {
     pub focus: bool,
 }
 
-/// Name of the default shell on this platform, used to title fresh tabs.
-pub fn default_title() -> String {
-    if cfg!(windows) {
-        "powershell".to_string()
-    } else {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-        Path::new(&shell)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "shell".to_string())
-    }
-}
-
 impl Terminal {
     pub fn spawn(cwd: &Path) -> Result<Self, String> {
-        Self::spawn_titled(cwd, &default_title())
+        Self::spawn_with_shell(cwd, None, None)
     }
 
     /// Spawn a shell session with a custom tab title.
     pub fn spawn_titled(cwd: &Path, title: &str) -> Result<Self, String> {
-        if cfg!(windows) {
-            Self::spawn_program(
-                cwd,
-                title,
-                "powershell",
-                &["-NoLogo", "-NoProfile", "-Command", "-"],
-            )
-        } else {
-            let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-            Self::spawn_program(cwd, title, &shell, &["-i"])
-        }
+        Self::spawn_with_shell(cwd, Some(title), None)
+    }
+
+    /// Spawn the configured shell (`None` picks the platform default), with an
+    /// optional tab caption that defaults to the shell's display name.
+    pub fn spawn_with_shell(
+        cwd: &Path,
+        title: Option<&str>,
+        shell: Option<&str>,
+    ) -> Result<Self, String> {
+        let profile = resolve_shell(shell);
+        let title = title
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| profile.name.clone());
+        let args = profile.arg_refs();
+        let mut term = Self::spawn_program(cwd, &title, &profile.program, &args)?;
+        term.shell = profile.id;
+        term.shell_name = profile.name;
+        Ok(term)
     }
 
     /// Spawn an arbitrary program with piped stdio; the tab logic runs on top.
@@ -112,6 +332,8 @@ impl Terminal {
             stdin,
             buffer,
             title: title.to_string(),
+            shell: String::new(),
+            shell_name: String::new(),
             cwd: cwd.to_path_buf(),
             input: String::new(),
             history: Vec::new(),
@@ -277,6 +499,97 @@ mod tests {
     fn strips_ansi_and_normalizes_crlf() {
         let raw = "\u{1b}[32mok\u{1b}[0m\r\nnext\rline";
         assert_eq!(clean_output(raw), "ok\nnext\nline");
+    }
+
+    fn env_from(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |key: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+                .filter(|v| !v.is_empty())
+        }
+    }
+
+    #[test]
+    fn windows_detects_pwsh_powershell_cmd_bash_wsl() {
+        let env = env_from(&[
+            ("COMSPEC", "C:\\Windows\\System32\\cmd.exe"),
+            ("ProgramFiles", "C:\\Program Files"),
+        ]);
+        let find = |name: &str| {
+            matches!(name, "pwsh" | "powershell" | "bash" | "wsl")
+                .then(|| PathBuf::from(format!("C:\\bin\\{name}.exe")))
+        };
+        let shells = detect_shells_in(true, &env, &find);
+        let ids: Vec<&str> = shells.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["pwsh", "powershell", "cmd", "bash", "wsl"]);
+        let bash = shells.iter().find(|s| s.id == "bash").unwrap();
+        assert_eq!(bash.name, "git-bash");
+        assert_eq!(bash.program, "C:\\bin\\bash.exe");
+        let cmd = shells.iter().find(|s| s.id == "cmd").unwrap();
+        assert_eq!(cmd.program, "C:\\Windows\\System32\\cmd.exe");
+        let pwsh = shells.iter().find(|s| s.id == "pwsh").unwrap();
+        assert_eq!(pwsh.args.last().map(String::as_str), Some("-"));
+    }
+
+    #[test]
+    fn windows_falls_back_to_program_files_bash_and_cmd() {
+        let env = env_from(&[("ProgramFiles", "C:\\Program Files")]);
+        let find = |name: &str| (name == "powershell").then(|| PathBuf::from("powershell.exe"));
+        let shells = detect_shells_in(true, &env, &find);
+        let ids: Vec<&str> = shells.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["powershell", "cmd", "bash"]);
+        let bash = shells.iter().find(|s| s.id == "bash").unwrap();
+        assert!(bash.program.ends_with("Git\\bin\\bash.exe"));
+    }
+
+    #[test]
+    fn unix_detects_login_shell_then_common_shells() {
+        let env = env_from(&[("SHELL", "/usr/bin/zsh")]);
+        let find = |name: &str| {
+            matches!(name, "bash" | "zsh" | "fish")
+                .then(|| PathBuf::from(format!("/usr/bin/{name}")))
+        };
+        let shells = detect_shells_in(false, &env, &find);
+        let ids: Vec<&str> = shells.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["zsh", "bash", "fish"]);
+        let zsh = &shells[0];
+        assert_eq!(zsh.program, "/usr/bin/zsh");
+        assert_eq!(zsh.args, vec!["-i".to_string()]);
+    }
+
+    #[test]
+    fn unix_without_shell_env_uses_first_found() {
+        let env = env_from(&[]);
+        let find = |name: &str| (name == "fish").then(|| PathBuf::from("/bin/fish"));
+        let shells = detect_shells_in(false, &env, &find);
+        let ids: Vec<&str> = shells.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["fish"]);
+    }
+
+    #[test]
+    fn search_matches_are_case_insensitive_and_non_overlapping() {
+        let text = "error: Error in ERROR handler\nerror again";
+        let hits = search_matches(text, "error");
+        assert_eq!(hits.len(), 4);
+        for (s, e) in &hits {
+            assert_eq!(text[*s..*e].to_ascii_lowercase(), "error");
+        }
+        assert_eq!(hits[0], (0, 5));
+        assert!(search_matches(text, "").is_empty());
+        assert!(search_matches(text, "missing").is_empty());
+        let overlap = search_matches("aaaa", "aa");
+        assert_eq!(overlap, vec![(0, 2), (2, 4)]);
+    }
+
+    #[test]
+    fn search_matches_handles_multibyte_text() {
+        let text = "héllo wörld héllo";
+        let hits = search_matches(text, "héllo");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(&text[hits[0].0..hits[0].1], "héllo");
+        assert_eq!(&text[hits[1].0..hits[1].1], "héllo");
     }
 
     #[test]

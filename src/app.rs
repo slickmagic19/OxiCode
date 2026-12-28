@@ -96,6 +96,8 @@ pub struct OxiApp {
     agent_cmd: agent::WorkerHandle,
     /// Per-turn snapshots of files the agent changed, for "Revert this turn".
     checkpoints: crate::checkpoints::Checkpoints,
+    /// Agent edits held until the person applies or rejects them.
+    pending_edits: crate::agent::pending::PendingEdits,
     agent_rx: Receiver<Ev>,
     palette: PaletteState,
     /// Run Task picker: Cargo, npm and Make tasks from the workspace root.
@@ -123,6 +125,10 @@ pub struct OxiApp {
     diag_running: bool,
     diag_rx: Option<std::sync::mpsc::Receiver<Vec<crate::diagnostics::Diagnostic>>>,
     diag_pending: bool,
+    /// Workspace linter problems (clippy, eslint, ruff, go vet) and its worker.
+    lint_problems: Vec<crate::diagnostics::Diagnostic>,
+    lint_rx: Option<std::sync::mpsc::Receiver<crate::lint::LintOutcome>>,
+    lint_running: bool,
     /// Language server client, its merged problems and popup state.
     lsp: crate::lsp::LspManager,
     lsp_problems: Vec<crate::diagnostics::Diagnostic>,
@@ -135,6 +141,10 @@ pub struct OxiApp {
     lsp_def_fallback: bool,
     lsp_ref_fallback: bool,
     lsp_toasted: Vec<String>,
+    /// Debugger: breakpoints, the live DAP session and the debug panel.
+    debug: crate::dap::DebugManager,
+    debug_open: bool,
+    debug_ui: crate::ui::debug_view::DebugUi,
     /// Tests panel: visible, the running or most recent run, and whether its
     /// gutter marks have been settled.
     tests_open: bool,
@@ -161,9 +171,14 @@ pub struct OxiApp {
     sidebar_open: bool,
     agent_open: bool,
     close_confirm: Option<usize>,
+    /// A large file waiting for the "Open anyway?" confirmation.
+    large_file_confirm: Option<PendingLargeFile>,
     pending_discard: Option<String>,
     diff_view: Option<(String, String)>,
     diff_ui: crate::ui::git_view::DiffUi,
+    /// Inline working-tree change markers in the editor (toggle from palette).
+    inline_changes: bool,
+    inline_key: Option<(std::path::PathBuf, u128, String)>,
     blame_key: Option<(std::path::PathBuf, u128, String)>,
     blame_lines: std::collections::HashMap<usize, crate::git::BlameLine>,
     blame: Option<crate::git::BlameLine>,
@@ -231,6 +246,15 @@ pub struct OxiApp {
     /// The session store changed and should be flushed to disk.
     agent_store_dirty: bool,
     agent_store_saved_at: Instant,
+}
+
+/// A file past the large-file threshold, held until the person confirms.
+struct PendingLargeFile {
+    path: PathBuf,
+    line: Option<usize>,
+    col: Option<usize>,
+    preview: bool,
+    bytes: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -311,44 +335,82 @@ struct ComparePick {
     files: Vec<String>,
 }
 
-/// Run the language's formatter over `text` and return what it produced.
-/// rustfmt reads stdin with `--emit stdout`; prettier takes a virtual filename
-/// so it picks the right parser.
-fn format_source(path: &std::path::Path, text: &str) -> Result<String, String> {
-    use crate::lang::Lang;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+/// How one language's formatter is invoked over stdin, plus an optional
+/// fallback tool used when the first one is not installed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FmtSpec {
+    pub program: &'static str,
+    pub args: Vec<String>,
+    pub fallback: Option<(&'static str, Vec<String>)>,
+}
 
-    let (program, args): (&str, Vec<String>) = match crate::lang::detect(path) {
-        Lang::Rust => (
-            "rustfmt",
-            vec![
-                "--edition".into(),
-                "2021".into(),
-                "--emit".into(),
-                "stdout".into(),
-            ],
-        ),
+impl FmtSpec {
+    fn new<const N: usize>(program: &'static str, args: [&str; N]) -> Self {
+        Self {
+            program,
+            args: args.iter().map(|a| a.to_string()).collect(),
+            fallback: None,
+        }
+    }
+}
+
+/// Pick the formatter for a language, with the virtual filename some tools
+/// need. `None` when the language has no formatter.
+pub fn format_spec(lang: crate::lang::Lang, file_name: &str) -> Option<FmtSpec> {
+    use crate::lang::Lang;
+    let name = if file_name.is_empty() {
+        "file"
+    } else {
+        file_name
+    };
+    let spec = match lang {
+        Lang::Rust => FmtSpec::new("rustfmt", ["--edition", "2021", "--emit", "stdout"]),
         Lang::JavaScript
         | Lang::TypeScript
+        | Lang::Jsx
+        | Lang::Tsx
         | Lang::Json
         | Lang::Css
         | Lang::Markdown
-        | Lang::Html => {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "file".into());
-            (
-                program_for_prettier(),
-                vec!["--stdin-filepath".into(), name],
-            )
+        | Lang::Html => FmtSpec::new(program_for_prettier(), ["--stdin-filepath", name]),
+        Lang::Python => FmtSpec {
+            program: "black",
+            args: vec!["-q".into(), "-".into()],
+            fallback: Some((
+                "ruff",
+                vec![
+                    "format".into(),
+                    "--stdin-filename".into(),
+                    name.into(),
+                    "-".into(),
+                ],
+            )),
+        },
+        Lang::Go => FmtSpec::new("gofmt", [] as [&str; 0]),
+        Lang::C | Lang::Cpp => {
+            let flag = format!("--assume-filename={name}");
+            FmtSpec::new("clang-format", [flag.as_str()])
         }
-        _ => return Err("No formatter for this language".into()),
+        _ => return None,
     };
+    Some(spec)
+}
 
+enum RunFmt {
+    Ok(String),
+    Missing,
+    Failed(String),
+}
+
+fn spawn_formatter(
+    program: &str,
+    args: &[String],
+    text: &str,
+) -> std::io::Result<std::process::Output> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
     let mut cmd = Command::new(program);
-    cmd.args(&args)
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -357,18 +419,35 @@ fn format_source(path: &std::path::Path, text: &str) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| format!("{program} is not on PATH"))?;
+    let mut child = cmd.spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(text.as_bytes());
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("{program} failed: {e}"))?;
+    child.wait_with_output()
+}
+
+fn run_formatter(program: &str, args: &[String], text: &str) -> RunFmt {
+    let out = match spawn_formatter(program, args, text) {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            {
+                match spawn_formatter(&format!("{program}.cmd"), args, text) {
+                    Ok(out) => out,
+                    Err(_) => return RunFmt::Missing,
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = err;
+                return RunFmt::Missing;
+            }
+        }
+        Err(err) => return RunFmt::Failed(format!("{program} failed: {err}")),
+    };
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
+        return RunFmt::Failed(if err.is_empty() {
             format!("{program} failed")
         } else {
             err
@@ -376,9 +455,144 @@ fn format_source(path: &std::path::Path, text: &str) -> Result<String, String> {
     }
     let formatted = String::from_utf8_lossy(&out.stdout).to_string();
     if formatted.trim().is_empty() {
-        return Err(format!("{program} returned nothing"));
+        return RunFmt::Failed(format!("{program} returned nothing"));
     }
-    Ok(formatted)
+    RunFmt::Ok(formatted)
+}
+
+/// Run the language's formatter over `text` and return what it produced.
+/// rustfmt reads stdin with `--emit stdout`; prettier takes a virtual filename
+/// so it picks the right parser.
+fn format_source(path: &std::path::Path, text: &str) -> Result<String, String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let spec = format_spec(crate::lang::detect(path), &name)
+        .ok_or_else(|| "No formatter for this language".to_string())?;
+    match run_formatter(spec.program, &spec.args, text) {
+        RunFmt::Ok(out) => Ok(out),
+        RunFmt::Missing => match spec.fallback {
+            Some((program, args)) => match run_formatter(program, &args, text) {
+                RunFmt::Ok(out) => Ok(out),
+                RunFmt::Missing => Err(format!("{program} is not on PATH")),
+                RunFmt::Failed(e) => Err(e),
+            },
+            None => Err(format!("{} is not on PATH", spec.program)),
+        },
+        RunFmt::Failed(e) => Err(e),
+    }
+}
+
+struct LineHunk {
+    old_start: usize,
+    old_end: usize,
+    new: Vec<String>,
+}
+
+/// Line-level differences between two texts from a longest-common-subsequence
+/// alignment: each hunk replaces `old_start..old_end` with `new`.
+fn line_hunks(old: &[&str], new: &[&str]) -> Vec<LineHunk> {
+    let (n, m) = (old.len(), new.len());
+    if n > 4000 || m > 4000 || n * m > 4_000_000 {
+        return Vec::new();
+    }
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old[i] == new[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut hunks = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n || j < m {
+        if i < n && j < m && old[i] == new[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let (start_i, start_j) = (i, j);
+        while i < n || j < m {
+            if i < n && j < m && old[i] == new[j] {
+                break;
+            }
+            if j < m && (i == n || dp[i][j + 1] >= dp[i + 1][j]) {
+                j += 1;
+            } else {
+                i += 1;
+            }
+        }
+        hunks.push(LineHunk {
+            old_start: start_i,
+            old_end: i,
+            new: new[start_j..j].iter().map(|s| s.to_string()).collect(),
+        });
+    }
+    hunks
+}
+
+fn trim_lines(text: &str, start: usize, end: usize) -> Option<String> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut changed = false;
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        if idx >= start && idx <= end {
+            let cut = line.trim_end();
+            if cut.len() != line.len() {
+                changed = true;
+                out.push(cut.to_string());
+                continue;
+            }
+        }
+        out.push((*line).to_string());
+    }
+    changed.then(|| out.join("\n"))
+}
+
+/// Format only lines `start_line..=end_line` (0-based) of `text`. The whole
+/// document is fed to the formatter and its line diff is applied only where a
+/// change falls completely inside the range; if the formatter rejects the
+/// document or touches nothing inside the range, trailing whitespace in the
+/// range is trimmed instead.
+pub fn format_range(
+    path: &std::path::Path,
+    text: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Result<String, String> {
+    let orig: Vec<&str> = text.split('\n').collect();
+    let last = orig.len().saturating_sub(1);
+    let start = start_line.min(last);
+    let end = end_line.min(last).max(start);
+    let formatted = match format_source(path, text) {
+        Ok(formatted) => formatted,
+        Err(err) => return trim_lines(text, start, end).ok_or(err),
+    };
+    let new_lines: Vec<&str> = formatted.split('\n').collect();
+    let mut result: Vec<String> = orig.iter().map(|l| l.to_string()).collect();
+    let mut changed = false;
+    let hunks = line_hunks(&orig, &new_lines);
+    for hunk in hunks.into_iter().rev() {
+        let inside = hunk.old_start >= start
+            && hunk.old_end <= end + 1
+            && (hunk.old_start < hunk.old_end || hunk.old_start <= end);
+        if !inside {
+            continue;
+        }
+        result.splice(hunk.old_start..hunk.old_end, hunk.new.iter().cloned());
+        changed = true;
+    }
+    if changed {
+        let next = result.join("\n");
+        if next != text {
+            return Ok(next);
+        }
+    }
+    Ok(trim_lines(text, start, end).unwrap_or_else(|| text.to_string()))
 }
 
 /// prettier is a `.cmd` shim on Windows, so spawn the wrapper there.
@@ -607,6 +821,7 @@ impl OxiApp {
             agent_cmd,
             agent_rx,
             checkpoints: crate::checkpoints::Checkpoints::new(),
+            pending_edits: crate::agent::pending::PendingEdits::new(),
             palette: PaletteState::default(),
             task_palette: crate::ui::task_palette::TaskPaletteState::default(),
             trash: crate::ui::trash_view::TrashState::default(),
@@ -623,6 +838,9 @@ impl OxiApp {
             diag_running: false,
             diag_rx: None,
             diag_pending: false,
+            lint_problems: Vec::new(),
+            lint_rx: None,
+            lint_running: false,
             lsp: crate::lsp::LspManager::new(),
             lsp_problems: Vec::new(),
             lsp_hover: None,
@@ -634,6 +852,9 @@ impl OxiApp {
             lsp_def_fallback: false,
             lsp_ref_fallback: false,
             lsp_toasted: Vec::new(),
+            debug: crate::dap::DebugManager::new(),
+            debug_open: false,
+            debug_ui: crate::ui::debug_view::DebugUi::default(),
             tests_open: false,
             test_run: None,
             test_settled: true,
@@ -656,9 +877,12 @@ impl OxiApp {
             terminal: crate::ui::terminal_view::TerminalUi::new(terminal_height),
             toasts: Vec::new(),
             close_confirm: None,
+            large_file_confirm: None,
             pending_discard: None,
             diff_view: None,
             diff_ui: crate::ui::git_view::DiffUi::default(),
+            inline_changes: true,
+            inline_key: None,
             blame_key: None,
             blame_lines: std::collections::HashMap::new(),
             blame: None,
@@ -1122,6 +1346,33 @@ impl OxiApp {
         self.settings.terminal_visible = self.terminal.visible;
     }
 
+    /// Show or hide the terminal's second pane.
+    fn toggle_terminal_split(&mut self) {
+        if !self.terminal.visible {
+            self.toggle_terminal();
+        }
+        let cwd = self.workspace_cwd();
+        self.terminal.toggle_split(&cwd);
+        self.settings.terminal_visible = self.terminal.visible;
+    }
+
+    /// Open `.oxicode/tasks.json` (creating a starter file when absent).
+    fn open_tasks_json(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            self.toast("Open a folder first to add workspace tasks", true);
+            return;
+        };
+        let path = crate::tasks::tasks_json_target(&root);
+        if !path.is_file() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let template = "{\n  \"version\": \"2.0.0\",\n  \"tasks\": [\n    {\n      \"label\": \"Example task\",\n      \"type\": \"shell\",\n      \"command\": \"echo hello\",\n      \"args\": [],\n      \"options\": { \"cwd\": \".\" }\n    }\n  ]\n}\n";
+            let _ = std::fs::write(&path, template);
+        }
+        self.open_file(path, None, None);
+    }
+
     /// Open the Run Task picker, rescanning the workspace for tasks.
     fn open_task_palette(&mut self) {
         let root = self.workspace.clone();
@@ -1138,13 +1389,25 @@ impl OxiApp {
         self.snippet_palette.open_for(lang);
     }
 
-    /// Run a detected task in a fresh terminal tab at the workspace root.
+    /// Run a detected task in a fresh terminal tab at the workspace root (or
+    /// the task's own `options.cwd`).
     fn run_task(&mut self, task: crate::tasks::Task) {
-        let cwd = self
+        let root = self
             .workspace
             .clone()
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
+        let cwd = match task.cwd.as_deref() {
+            Some(rel) if !rel.trim().is_empty() => {
+                let candidate = PathBuf::from(rel);
+                if candidate.is_absolute() {
+                    candidate
+                } else {
+                    root.join(candidate)
+                }
+            }
+            _ => root,
+        };
         if self.terminal.open_task(&cwd, &task.label, &task.command) {
             self.settings.terminal_visible = true;
         } else {
@@ -1536,6 +1799,11 @@ _Exported from OxiCode_
         }
         self.extra_roots = dedup.iter().skip(1).cloned().collect();
         self.workspace = Some(root.clone());
+        crate::logging::info(format!(
+            "Workspace opened: {} ({} roots)",
+            root.display(),
+            dedup.len()
+        ));
         self.open.clear();
         self.active = None;
         self.tree = TreeState::default();
@@ -1549,11 +1817,13 @@ _Exported from OxiCode_
         self.search = SearchState::default();
         self.git = crate::ui::git_view::GitUi::default();
         self.diff_ui = crate::ui::git_view::DiffUi::default();
+        self.inline_key = None;
         self.blame_key = None;
         self.blame_lines.clear();
         self.blame = None;
         self.lsp.shutdown();
         self.lsp.set_root(&root);
+        self.debug.shutdown();
         self.lsp_problems.clear();
         self.lsp_hover = None;
         self.lsp_signature = None;
@@ -1869,29 +2139,112 @@ _Exported from OxiCode_
             self.record_nav(path);
             return;
         }
+        if let Ok(meta) = std::fs::metadata(&path) {
+            match crate::fs_ops::classify_file(meta.len(), 0) {
+                crate::fs_ops::FileSizeClass::Huge => {
+                    let msg = format!(
+                        "{} is too large to open ({:.1} MB)",
+                        path.display(),
+                        meta.len() as f64 / 1_048_576.0
+                    );
+                    crate::logging::warn(&msg);
+                    self.toast(msg, true);
+                    return;
+                }
+                crate::fs_ops::FileSizeClass::Large => {
+                    self.large_file_confirm = Some(PendingLargeFile {
+                        path,
+                        line,
+                        col,
+                        preview,
+                        bytes: meta.len(),
+                    });
+                    return;
+                }
+                crate::fs_ops::FileSizeClass::Small => {}
+            }
+        }
         match fs_ops::read_text(&path) {
             Ok(text) => {
-                if let Some(root) = self.workspace.as_ref() {
-                    if let Ok(rel) = path.strip_prefix(root) {
-                        let rel = rel
-                            .to_string_lossy()
-                            .replace(std::path::MAIN_SEPARATOR, "/");
-                        self.settings.remember_file(&rel);
-                    }
+                if crate::fs_ops::needs_large_confirm(text.len() as u64, text.lines().count()) {
+                    self.large_file_confirm = Some(PendingLargeFile {
+                        path,
+                        line,
+                        col,
+                        preview,
+                        bytes: text.len() as u64,
+                    });
+                    return;
                 }
-                let buffer = Buffer::from_text(Some(path.clone()), &text);
-                let mut tab = OpenFile::new(buffer);
-                tab.preview = preview;
-                self.restore_folds(&mut tab);
-                self.place_tab(tab);
-                self.record_nav(path.clone());
-                if let Some(idx) = self.active {
-                    if let Some(line) = line {
-                        self.goto(idx, line, col.unwrap_or(1));
-                    }
-                }
+                self.open_text_tab(path, text, line, col, preview);
             }
-            Err(e) => self.toast(e, true),
+            Err(e) => {
+                crate::logging::warn(format!("Open failed: {e}"));
+                self.toast(e, true);
+            }
+        }
+    }
+
+    /// Mount a file that has already been read into a new tab. Files past
+    /// the 500 KB highlight cap open as plain text so the highlighter, ghost
+    /// text and language-server document sync all stay off for them.
+    fn open_text_tab(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        line: Option<usize>,
+        col: Option<usize>,
+        preview: bool,
+    ) {
+        if let Some(root) = self.workspace.as_ref() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel = rel
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                self.settings.remember_file(&rel);
+            }
+        }
+        let skip = crate::fs_ops::skip_highlighting(text.len());
+        let mut buffer = Buffer::from_text(Some(path.clone()), &text);
+        if skip {
+            buffer.lang = crate::lang::Lang::Plain;
+            crate::logging::info(format!(
+                "Opened large file {} ({} KB): highlighting, ghost text and LSP off",
+                path.display(),
+                text.len() / 1024
+            ));
+        }
+        let mut tab = OpenFile::new(buffer);
+        tab.preview = preview;
+        self.restore_folds(&mut tab);
+        self.place_tab(tab);
+        self.record_nav(path.clone());
+        if let Some(idx) = self.active {
+            if let Some(line) = line {
+                self.goto(idx, line, col.unwrap_or(1));
+            }
+        }
+    }
+
+    /// Read and open a large file the person explicitly confirmed.
+    fn open_large_file(&mut self, pending: PendingLargeFile) {
+        crate::logging::info(format!(
+            "Opening large file {} by request ({:.1} MB)",
+            pending.path.display(),
+            pending.bytes as f64 / 1_048_576.0
+        ));
+        match fs_ops::read_text(&pending.path) {
+            Ok(text) => self.open_text_tab(
+                pending.path,
+                text,
+                pending.line,
+                pending.col,
+                pending.preview,
+            ),
+            Err(e) => {
+                crate::logging::warn(format!("Large file open failed: {e}"));
+                self.toast(e, true);
+            }
         }
     }
 
@@ -2162,7 +2515,7 @@ _Exported from OxiCode_
                 file.buffer.replace_all_text(&text);
             }
         }
-        let text = file.buffer.text();
+        let text = file.buffer.disk_text();
         crate::history::snapshot_before_save(&path, &text);
         match fs_ops::write_text(&path, &text) {
             Ok(()) => {
@@ -2191,6 +2544,7 @@ _Exported from OxiCode_
                 true
             }
             Err(e) => {
+                crate::logging::warn(format!("Save failed for {}: {e}", path.display()));
                 self.toast(format!("Save failed: {e}"), true);
                 false
             }
@@ -2208,6 +2562,7 @@ _Exported from OxiCode_
         };
         match std::fs::read_to_string(&path) {
             Ok(text) => {
+                file.buffer.set_format_from_text(&text);
                 file.buffer.reload(&text);
                 file.buffer.mark_saved();
                 file.disk_mtime = std::fs::metadata(&path)
@@ -2244,11 +2599,10 @@ _Exported from OxiCode_
             .flatten();
         for file in self.open.iter_mut().chain(pane_files) {
             if file.buffer.path.as_deref() == Some(path) {
+                file.buffer.set_format_from_text(content);
                 file.buffer.reload(content);
                 file.buffer.mark_saved();
-                file.disk_mtime = std::fs::metadata(path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
+                file.disk_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
                 file.preview = false;
                 reloaded = true;
             }
@@ -2261,8 +2615,7 @@ _Exported from OxiCode_
 
     fn trash_modal(&mut self, ctx: &egui::Context) {
         use crate::ui::trash_view::TrashOutcome;
-        let Some(outcome) =
-            crate::ui::trash_view::show(ctx, &mut self.trash, theme::active())
+        let Some(outcome) = crate::ui::trash_view::show(ctx, &mut self.trash, theme::active())
         else {
             return;
         };
@@ -2270,11 +2623,7 @@ _Exported from OxiCode_
             let open_paths: Vec<PathBuf> = self
                 .open
                 .iter()
-                .chain(
-                    self.second
-                        .iter()
-                        .flat_map(|pane| pane.open.iter()),
-                )
+                .chain(self.second.iter().flat_map(|pane| pane.open.iter()))
                 .filter_map(|file| file.buffer.path.clone())
                 .filter(|p| p == &path || p.starts_with(&path))
                 .collect();
@@ -2991,6 +3340,15 @@ _Exported from OxiCode_
         for notice in mention_notices {
             self.toast(notice, true);
         }
+        if crate::agent::workspace_context::has_workspace_mention(&text) {
+            if let Some(root) = self.workspace.as_deref() {
+                text.push_str(&crate::agent::workspace_context::block(
+                    root,
+                    &self.symbol_index,
+                    crate::agent::workspace_context::DEFAULT_BUDGET,
+                ));
+            }
+        }
         let mut images: Vec<(String, Vec<u8>)> = Vec::new();
         let vision = self.model_reads_images();
         for a in &atts {
@@ -3065,9 +3423,10 @@ _Exported from OxiCode_
         }
         self.agent.error = None;
         self.agent.run_error = None;
+        let model = self.model_for_session(target.as_deref());
         self.agent_cmd.send(Cmd::Send {
             text,
-            model: self.settings.model.clone(),
+            model,
             agent: self.settings.agent.clone(),
             variant: self.reasoning_variant(),
             images,
@@ -3395,9 +3754,10 @@ _Exported from OxiCode_
                         self.agent_ui.stick_bottom = true;
                         self.agent.error = None;
                         self.agent.run_error = None;
+                        let model = self.model_for_session(self.agent.active.as_deref());
                         self.agent_cmd.send(Cmd::Send {
                             text,
-                            model: self.settings.model.clone(),
+                            model,
                             agent: self.settings.agent.clone(),
                             variant: self.reasoning_variant(),
                             images: Vec::new(),
@@ -3425,12 +3785,68 @@ _Exported from OxiCode_
                 AgentAction::AddModel => self.open_add_model(false),
                 AgentAction::AddProvider => self.open_add_model(true),
                 AgentAction::SetModel(m) => {
+                    let choice = Some(m.choice());
+                    if let Some(id) = self.agent.active.clone() {
+                        self.agent.store.set_model(&id, choice.clone());
+                        self.save_agent_store();
+                    }
                     self.settings.model = if m.provider_id.is_empty() && m.model_id.is_empty() {
                         None
                     } else {
                         Some(m.choice())
                     };
                     self.save_user_settings();
+                }
+                AgentAction::ApplyPending(id) => match self.pending_edits.apply(id) {
+                    Ok(edit) => {
+                        crate::checkpoints::reload_buffers(
+                            &mut self.open,
+                            std::slice::from_ref(&edit.path),
+                        );
+                        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
+                        self.sync_pending_to_panes();
+                        self.toast(format!("Applied {}", edit.rel), false);
+                    }
+                    Err(err) => self.toast(err, true),
+                },
+                AgentAction::RejectPending(id) => match self.pending_edits.reject(id) {
+                    Ok(edit) => {
+                        crate::checkpoints::reload_buffers(
+                            &mut self.open,
+                            std::slice::from_ref(&edit.path),
+                        );
+                        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
+                        self.sync_pending_to_panes();
+                        self.toast(format!("Rejected {}", edit.rel), false);
+                    }
+                    Err(err) => self.toast(err, true),
+                },
+                AgentAction::ApplyAllPending => {
+                    let session = self.agent.active.clone();
+                    let (done, errors) = self.pending_edits.apply_all(session.as_deref());
+                    let paths: Vec<std::path::PathBuf> =
+                        done.iter().map(|e| e.path.clone()).collect();
+                    crate::checkpoints::reload_buffers(&mut self.open, &paths);
+                    self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
+                    self.sync_pending_to_panes();
+                    if !done.is_empty() {
+                        self.toast(format!("Applied {} file(s)", done.len()), false);
+                    }
+                    if let Some(err) = errors.into_iter().next() {
+                        self.toast(err, true);
+                    }
+                }
+                AgentAction::RejectAllPending => {
+                    let session = self.agent.active.clone();
+                    let done = self.pending_edits.reject_all(session.as_deref());
+                    let paths: Vec<std::path::PathBuf> =
+                        done.iter().map(|e| e.path.clone()).collect();
+                    crate::checkpoints::reload_buffers(&mut self.open, &paths);
+                    self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
+                    self.sync_pending_to_panes();
+                    if !done.is_empty() {
+                        self.toast(format!("Rejected {} file(s)", done.len()), false);
+                    }
                 }
                 AgentAction::SetReasoning(variant) => {
                     self.settings.reasoning = variant;
@@ -3912,6 +4328,21 @@ _Exported from OxiCode_
         if hit("problems") {
             self.toggle_problems();
         }
+        if hit("toggle_breakpoint") {
+            self.toggle_breakpoint_at_cursor();
+        }
+        if hit("debug_start") {
+            self.debug_start_or_continue();
+        }
+        if hit("debug_step_over") {
+            self.debug_step_over();
+        }
+        if hit("debug_step_out") {
+            self.debug_step_out();
+        }
+        if hit("debug_stop") {
+            self.debug_stop();
+        }
         if Self::consume_shortcut(ctx, egui::Key::R, true, true, false) {
             self.run_test_at_cursor(ctx);
         }
@@ -3951,7 +4382,11 @@ _Exported from OxiCode_
         if hit("new_file") {
             self.new_untitled();
         }
-        if hit("toggle_fullscreen") {
+        // F11 steps into a call while the debugger is paused; otherwise it is
+        // the full-screen toggle (the two share the chord like VS Code does).
+        if !cmd && !shift && !alt && pressed(egui::Key::F11) && self.debug.is_stopped() {
+            self.debug_step_into();
+        } else if hit("toggle_fullscreen") {
             self.toggle_fullscreen();
         }
         if hit("toggle_sidebar") {
@@ -3959,6 +4394,9 @@ _Exported from OxiCode_
         }
         if hit("toggle_terminal") {
             self.toggle_terminal();
+        }
+        if hit("split_terminal") {
+            self.toggle_terminal_split();
         }
         if hit("toggle_agent") {
             self.agent_open = !self.agent_open;
@@ -4546,7 +4984,10 @@ _Exported from OxiCode_
                     }
                     ui.close();
                 }
-                crate::ui::menu_item(ui, theme, "Split Terminal", "Ctrl+Shift+5", false);
+                if crate::ui::menu_item(ui, theme, "Split Terminal", "Ctrl+Shift+5", true) {
+                    self.toggle_terminal_split();
+                    ui.close();
+                }
                 crate::ui::menu_gap(ui);
                 if crate::ui::menu_item(ui, theme, "Run Task…", "", true) {
                     self.open_task_palette();
@@ -4680,6 +5121,9 @@ _Exported from OxiCode_
         if self.open.iter().any(|f| f.buffer.dirty) {
             self.toast("Save your changes before closing the folder", true);
             return;
+        }
+        if let Some(root) = self.workspace.clone() {
+            crate::logging::info(format!("Workspace closed: {}", root.display()));
         }
         self.open.clear();
         self.active = None;
@@ -4855,6 +5299,92 @@ _Exported from OxiCode_
         }
     }
 
+    /// Format only the lines the selection touches, leaving the rest alone.
+    fn format_selection(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let Some(path) = self.open[idx].buffer.path.clone() else {
+            self.toast("Save the file before formatting it", true);
+            return;
+        };
+        let Some((start, end)) = self.open[idx].buffer.selection() else {
+            self.toast("Select the code to format first", true);
+            return;
+        };
+        let last_line = if end.col == 0 && end.line > start.line {
+            end.line - 1
+        } else {
+            end.line
+        };
+        let text = self.open[idx].buffer.text();
+        match format_range(&path, &text, start.line, last_line) {
+            Ok(next) if next != text => {
+                self.open[idx].buffer.replace_all_text(&next);
+                self.open[idx].preview = false;
+                self.toast("Formatted selection", false);
+            }
+            Ok(_) => self.toast("Selection is already formatted", false),
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// Run the workspace's linters on a background thread and fold their
+    /// findings into the Problems panel.
+    fn run_lint(&mut self) {
+        let Some(ws) = self.workspace.clone() else {
+            self.toast("Open a folder before running lint", true);
+            return;
+        };
+        if self.lint_running {
+            self.toast("Lint is already running", false);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.lint_rx = Some(rx);
+        self.lint_running = true;
+        self.problems_open = true;
+        self.toast("Running workspace lint…", false);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::lint::lint_workspace_detailed(&ws));
+        });
+    }
+
+    fn poll_lint(&mut self) {
+        let received = match &self.lint_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(outcome) => Some(Some(outcome)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+            },
+            None => None,
+        };
+        match received {
+            Some(Some(outcome)) => {
+                self.lint_rx = None;
+                self.lint_running = false;
+                let count = outcome.diagnostics.len();
+                self.lint_problems = outcome.diagnostics;
+                if outcome.notes.is_empty() {
+                    self.toast(
+                        format!(
+                            "Lint found {count} problem{}",
+                            if count == 1 { "" } else { "s" }
+                        ),
+                        false,
+                    );
+                } else {
+                    self.toast(outcome.notes.join(" · "), true);
+                }
+            }
+            Some(None) => {
+                self.lint_rx = None;
+                self.lint_running = false;
+            }
+            None => {}
+        }
+    }
+
     /// Ctrl+= / Ctrl+- / Ctrl+0: step the editor font, `-1000` resets it.
     fn zoom_font(&mut self, delta: f32) {
         let next = if delta <= -1000.0 {
@@ -4939,12 +5469,7 @@ _Exported from OxiCode_
         // "Insert Snippet…" in the command palette opens the snippet picker.
         if self.palette.open
             && self.palette.mode == PaletteMode::Commands
-            && self
-                .palette
-                .query
-                .trim()
-                .to_lowercase()
-                .contains("snippet")
+            && self.palette.query.trim().to_lowercase().contains("snippet")
         {
             self.palette.open = false;
             self.palette.query.clear();
@@ -5066,6 +5591,8 @@ _Exported from OxiCode_
             C::QuickFix => self.quick_fix(),
             C::SignatureHelp => self.signature_help(),
             C::FormatDocument => self.format_active(),
+            C::FormatSelection => self.format_selection(),
+            C::RunLint => self.run_lint(),
             C::FindInFile => {
                 if let Some(idx) = self.active {
                     self.open[idx].view.find_open = true;
@@ -5121,13 +5648,51 @@ _Exported from OxiCode_
             C::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             C::ToggleAgent => self.agent_open = !self.agent_open,
             C::ToggleTerminal => self.toggle_terminal(),
+            C::SplitTerminal => self.toggle_terminal_split(),
+            C::FindInTerminal => {
+                if !self.terminal.visible {
+                    self.toggle_terminal();
+                }
+                let pane = self.terminal.focused_pane();
+                self.terminal.search_in_mut(pane).open();
+            }
             C::ToggleWrap => self.toggle_word_wrap(),
+            C::MarkdownPreview => self.preview.toggle(),
             C::ShowGit => {
                 self.sidebar_open = true;
                 self.sidebar_view = SidebarView::Git;
                 self.refresh_git();
             }
+            C::ManagePromptTemplates => {
+                self.agent_ui.templates_open = true;
+                self.agent_open = true;
+            }
             C::ToggleGhostText => self.toggle_ghost_text(),
+            C::ToggleInlineChanges => {
+                self.inline_changes = !self.inline_changes;
+                self.inline_key = None;
+                self.toast(
+                    format!(
+                        "Inline changes {}",
+                        if self.inline_changes { "on" } else { "off" }
+                    ),
+                    false,
+                );
+            }
+            C::StashChanges => {
+                self.sidebar_open = true;
+                self.sidebar_view = SidebarView::Git;
+                self.refresh_git();
+                self.git.stashes_open = true;
+                self.git.stash_prompt_open = true;
+                self.git.focus_stash_message = true;
+            }
+            C::PopStash => {
+                if self.git_action(|root| crate::git::stash_pop(root, 0)) {
+                    self.inline_key = None;
+                    self.toast("Popped stash@{0}", false);
+                }
+            }
             C::SuggestCompletion => {
                 if let Some(idx) = self.active {
                     if let Some(file) = self.open.get_mut(idx) {
@@ -5163,6 +5728,14 @@ _Exported from OxiCode_
                 self.agent.status = crate::agent::AgentStatus::Starting;
                 self.agent_cmd.send(Cmd::Restart);
             }
+            C::DebugStart => self.debug_start_or_continue(),
+            C::DebugContinue => self.debug_continue(),
+            C::DebugStepOver => self.debug_step_over(),
+            C::DebugStepInto => self.debug_step_into(),
+            C::DebugStepOut => self.debug_step_out(),
+            C::DebugPause => self.debug_pause(),
+            C::DebugStop => self.debug_stop(),
+            C::ToggleBreakpoint => self.toggle_breakpoint_at_cursor(),
         }
     }
 
@@ -5183,10 +5756,53 @@ _Exported from OxiCode_
         }
     }
 
+    /// The model a conversation runs on: its own pick wins, otherwise the
+    /// saved default. A per-session empty choice means Auto (server default).
+    fn model_for_session(&self, session: Option<&str>) -> Option<crate::config::ModelChoice> {
+        let picked = session
+            .and_then(|id| self.agent.store.find(id))
+            .and_then(|rec| rec.model.clone());
+        match picked {
+            Some(m) if m.provider_id.is_empty() && m.model_id.is_empty() => None,
+            Some(m) => Some(m),
+            None => self.settings.model.clone(),
+        }
+    }
+
+    fn active_session_model(&self) -> Option<crate::config::ModelChoice> {
+        self.model_for_session(self.agent.active.as_deref())
+    }
+
+    fn sync_pending_to_panes(&mut self) {
+        let edits = self.pending_edits.edits().to_vec();
+        self.agent_ui.pending_edits = edits.clone();
+        if let Some(second) = self.agent_ui.second.as_deref_mut() {
+            second.pending_edits = edits;
+        }
+    }
+
+    /// Draw the prompt-templates manager window and persist its edits.
+    fn show_templates_manager(&mut self, ctx: &egui::Context) {
+        if !self.agent_ui.templates_open {
+            return;
+        }
+        let changed = agent_panel::templates_manager(
+            ctx,
+            &mut self.agent_ui.templates,
+            &mut self.agent_ui.templates_draft,
+            &mut self.agent_ui.templates_open,
+            theme::active(),
+        );
+        if changed {
+            crate::config::save_templates(&self.agent_ui.templates);
+        }
+    }
+
     /// Whether the selected model can actually see images; clipboard pictures
     /// only go over as file parts when it can.
     fn model_reads_images(&self) -> bool {
-        let Some(model) = self.settings.model.as_ref() else {
+        let model = self.active_session_model();
+        let Some(model) = model.as_ref() else {
             return false;
         };
         self.agent
@@ -5203,7 +5819,8 @@ _Exported from OxiCode_
     /// only while the selected model actually offers it.
     fn reasoning_variant(&self) -> Option<String> {
         let want = self.settings.reasoning.clone()?;
-        let model = self.settings.model.as_ref()?;
+        let active = self.active_session_model();
+        let model = active.as_ref()?;
         let offered = self
             .agent
             .models
@@ -5944,6 +6561,31 @@ _Exported from OxiCode_
                 if outcome.push {
                     self.git_action_msg(crate::git::push, "Pushed");
                 }
+                if let Some(message) = outcome.stash_push {
+                    if self.git_action(|root| crate::git::stash_push(root, &message)) {
+                        self.git.stash_message.clear();
+                        self.git.stash_prompt_open = false;
+                        self.inline_key = None;
+                        self.toast("Stashed changes", false);
+                    }
+                }
+                if let Some(index) = outcome.stash_apply {
+                    if self.git_action(|root| crate::git::stash_apply(root, index)) {
+                        self.inline_key = None;
+                        self.toast(format!("Applied stash@{{{index}}}"), false);
+                    }
+                }
+                if let Some(index) = outcome.stash_pop {
+                    if self.git_action(|root| crate::git::stash_pop(root, index)) {
+                        self.inline_key = None;
+                        self.toast(format!("Popped stash@{{{index}}}"), false);
+                    }
+                }
+                if let Some(index) = outcome.stash_drop {
+                    if self.git_action(|root| crate::git::stash_drop(root, index)) {
+                        self.toast(format!("Dropped stash@{{{index}}}"), false);
+                    }
+                }
             }
         }
         ui.add_space(space::S);
@@ -6457,7 +7099,23 @@ _Exported from OxiCode_
                 self.breadcrumbs(ui, idx);
             }
             ui.spacing_mut().item_spacing.y = gap;
+            self.refresh_inline_marks();
             let editor_path = self.open[idx].buffer.path.clone();
+            let debug_breakpoints: Vec<(u32, bool)> = editor_path
+                .as_deref()
+                .map(|p| {
+                    self.debug
+                        .breakpoints
+                        .all()
+                        .iter()
+                        .filter(|b| b.path == p)
+                        .map(|b| (b.line, b.enabled))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let debug_execution = self.debug.execution.as_ref().and_then(|(p, line)| {
+                (editor_path.as_deref() == Some(p.as_path())).then_some(*line as usize)
+            });
             let style = EditorStyle {
                 font_size: self.settings.mono_size,
                 line_numbers: self.settings.show_line_numbers,
@@ -6476,6 +7134,8 @@ _Exported from OxiCode_
                     .filter(|p| editor_path.as_deref() == Some(p.path.as_path()))
                     .map(|p| (p.line, p.col, p.is_error()))
                     .collect(),
+                breakpoints: debug_breakpoints,
+                execution_line: debug_execution,
             };
             if let Some(image) = self.open[idx].image.as_mut() {
                 if focused && self.preview.open {
@@ -6495,6 +7155,7 @@ _Exported from OxiCode_
                 crate::ui::image_view::show(ui, image, theme::active());
                 return;
             }
+            self.open[idx].view.auto_close = self.settings.auto_close_brackets;
             editor_view::conflict_strip(ui, &mut self.open[idx], theme::active());
             // A tab switch hands the keyboard to the editor that just became
             // active, the way VS Code does, so the arrows work without a click.
@@ -6537,6 +7198,11 @@ _Exported from OxiCode_
                 let ctx = ui.ctx().clone();
                 self.start_test_at_line(&ctx, idx, Some(line));
             }
+            if let Some(line) = out.toggle_breakpoint {
+                if let Some(path) = self.open[idx].buffer.path.clone() {
+                    self.debug.toggle_breakpoint(&path, line as u32);
+                }
+            }
             if let Some(cmd) = out.command {
                 // Menu picks that need more than the buffer: they run here so
                 // the editor stays ignorant of panels, tabs and the disk.
@@ -6556,6 +7222,7 @@ _Exported from OxiCode_
                     EditorCommand::ToggleTerminal => self.toggle_terminal(),
                     EditorCommand::GotoDefinition => self.goto_definition(),
                     EditorCommand::InsertSnippet => self.open_snippet_palette(),
+                    EditorCommand::RevertChange(line) => self.revert_inline_change(idx, line),
                 }
             }
             if let Some(action) = out.selection_action {
@@ -6622,6 +7289,16 @@ _Exported from OxiCode_
         );
         if out.close {
             self.preview.close();
+        }
+        if let Some(target) = out.open_link {
+            let mut bases = Vec::new();
+            if let Some(ws) = self.workspace.clone() {
+                bases.push(ws);
+            }
+            if let Some(parent) = path.as_deref().and_then(|p| p.parent()) {
+                bases.push(parent.to_path_buf());
+            }
+            self.open_link_target(&target, &bases);
         }
     }
 
@@ -6801,7 +7478,10 @@ _Exported from OxiCode_
                 return;
             }
         };
-        let buffer = Buffer::from_text(Some(path), &text);
+        let mut buffer = Buffer::from_text(Some(path), &text);
+        if crate::fs_ops::skip_highlighting(text.len()) {
+            buffer.lang = crate::lang::Lang::Plain;
+        }
         let mut tab = OpenFile::new(buffer);
         self.restore_folds(&mut tab);
         if self.second.is_none() {
@@ -7124,9 +7804,109 @@ _Exported from OxiCode_
         };
     }
 
+    /// Recomputes the active file's working-tree change markers when its path,
+    /// timestamp or HEAD changes. Untracked/unchanged files get no marks.
+    fn refresh_inline_marks(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        if idx >= self.open.len() {
+            return;
+        }
+        if !self.inline_changes {
+            if !self.open[idx].view.inline_marks.is_empty() {
+                self.open[idx].view.inline_marks.clear();
+            }
+            self.inline_key = None;
+            return;
+        }
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        if !self.git.status.repo || self.open[idx].image.is_some() {
+            if !self.open[idx].view.inline_marks.is_empty() {
+                self.open[idx].view.inline_marks.clear();
+            }
+            return;
+        }
+        let Some(path) = self.open[idx].buffer.path.clone() else {
+            return;
+        };
+        let Ok(rel) = path.strip_prefix(&root) else {
+            self.open[idx].view.inline_marks.clear();
+            return;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let head = self
+            .git
+            .info
+            .commits
+            .first()
+            .map(|c| c.hash.clone())
+            .unwrap_or_default();
+        let key = (path, mtime, head);
+        if self.inline_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.inline_key = Some(key);
+        let marks = crate::git::working_diff(&root, &rel)
+            .map(|diff| crate::git::line_marks(&diff))
+            .unwrap_or_default();
+        self.open[idx].view.inline_marks = marks;
+    }
+
+    /// Reverts the working-tree hunk containing one inline-marked line.
+    fn revert_inline_change(&mut self, idx: usize, line: usize) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let Some(path) = self.open.get(idx).and_then(|f| f.buffer.path.clone()) else {
+            return;
+        };
+        let Ok(rel) = path.strip_prefix(&root) else {
+            return;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let result = crate::git::working_diff(&root, &rel).and_then(|diff| {
+            let mark = crate::git::line_marks(&diff)
+                .into_iter()
+                .find(|m| m.line == line)
+                .ok_or_else(|| "No change to revert on this line.".to_string())?;
+            let hunk = diff
+                .hunks
+                .get(mark.hunk)
+                .ok_or_else(|| "That change is no longer available.".to_string())?;
+            crate::git::revert_working_hunk(&root, &rel, hunk)
+        });
+        match result {
+            Ok(()) => {
+                self.toast("Reverted change", false);
+                self.refresh_git();
+                self.inline_key = None;
+                self.blame_key = None;
+                self.blame = None;
+                if let Some(file) = self.open.get_mut(idx) {
+                    if !file.buffer.dirty {
+                        if let Ok(text) = std::fs::read_to_string(&path) {
+                            file.buffer.reload(&text);
+                        }
+                    }
+                }
+            }
+            Err(err) => self.toast(err, true),
+        }
+    }
+
     fn statusbar(&mut self, ui: &mut Ui) {
         let mut sign_in = false;
         let mut start_update = false;
+        let mut toggle_eol = false;
         self.refresh_blame();
         ui.horizontal_centered(|ui| {
             ui.add_space(space::L);
@@ -7204,10 +7984,25 @@ _Exported from OxiCode_
                         }
                         if image_dims.is_none() {
                             ui.label(
-                                RichText::new("UTF-8")
+                                RichText::new(file.buffer.encoding_label())
                                     .size(11.0)
                                     .color(theme::active().text_faint),
                             );
+                            let eol = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(file.buffer.eol_label())
+                                            .size(11.0)
+                                            .color(theme::active().text_faint),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(
+                                    "Click to switch between LF and CRLF (applied on save)",
+                                );
+                            if eol.clicked() {
+                                toggle_eol = true;
+                            }
                         }
                         ui.label(
                             RichText::new(if image_dims.is_some() {
@@ -7225,7 +8020,7 @@ _Exported from OxiCode_
             if crate::ui::problems_view::badge(
                 ui,
                 &self.merged_problems(),
-                self.diag_running,
+                self.diag_running || self.lint_running,
                 theme::active(),
             ) {
                 self.toggle_problems();
@@ -7262,6 +8057,13 @@ _Exported from OxiCode_
         if sign_in {
             self.agent_open = true;
             self.agent_cmd.send(Cmd::SignIn);
+        }
+        if toggle_eol {
+            if let Some(idx) = self.active {
+                if let Some(file) = self.open.get_mut(idx) {
+                    file.buffer.toggle_eol();
+                }
+            }
         }
     }
 
@@ -7515,25 +8317,38 @@ _Exported from OxiCode_
             self.workspace.as_deref(),
         );
         self.agent_ui.turn_checkpoints = self.checkpoints.view_for(self.agent.active.as_deref());
+        let staged = self.pending_edits.observe(
+            self.agent.active.as_deref(),
+            &self.agent.messages,
+            self.workspace.as_deref(),
+            &self.checkpoints,
+        );
+        if staged > 0 {
+            let paths: Vec<std::path::PathBuf> = self
+                .pending_edits
+                .edits()
+                .iter()
+                .map(|e| e.path.clone())
+                .collect();
+            crate::checkpoints::reload_buffers(&mut self.open, &paths);
+        }
+        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
+        if let Some(second) = self.agent_ui.second.as_deref_mut() {
+            second.pending_edits = self.pending_edits.edits().to_vec();
+        }
         if self.agent_ui.mention_files.is_empty() {
             if let Some(root) = &self.workspace {
                 self.agent_ui.mention_files = fs_ops::index_files(root, fs_ops::MAX_INDEX_FILES);
             }
         }
-        let model_label = self
-            .settings
-            .model
-            .as_ref()
-            .map(|m| m.label())
-            .unwrap_or_else(|| "Auto".into());
-        let _ = &model_label;
+        let session_model = self.active_session_model();
         let actions = agent_panel::show(
             ui,
             &self.agent,
             &mut self.agent_ui,
             theme::active(),
             agent_panel::AgentPrefs {
-                model: self.settings.model.as_ref(),
+                model: session_model.as_ref(),
                 agent_name: self.settings.agent.as_deref(),
                 full_auto: self.settings.full_auto,
                 free_only: self.settings.free_agents_only,
@@ -7542,6 +8357,7 @@ _Exported from OxiCode_
             },
         );
         self.handle_agent_actions(actions);
+        self.show_templates_manager(ui.ctx());
         if self.pending_session_focus {
             self.pending_session_focus = false;
             self.agent_ui.focus_composer = true;
@@ -7647,6 +8463,14 @@ _Exported from OxiCode_
     }
 
     fn lsp_prepare(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if self
+            .open
+            .iter()
+            .find(|f| f.buffer.path.as_deref() == Some(path))
+            .is_some_and(|f| crate::fs_ops::skip_highlighting(f.buffer.text().len()))
+        {
+            return Err("Language features are off for large files".into());
+        }
         let root = self.lsp_root_for(path);
         let result = self.lsp.ensure(&root, path);
         self.sync_lsp_documents();
@@ -7657,13 +8481,16 @@ _Exported from OxiCode_
         let Some(idx) = self.active else {
             return;
         };
-        let Some(path) = self
-            .open
-            .get(idx)
-            .and_then(|f| f.buffer.path.clone())
-        else {
+        let Some(path) = self.open.get(idx).and_then(|f| f.buffer.path.clone()) else {
             return;
         };
+        let large = self
+            .open
+            .get(idx)
+            .is_some_and(|f| crate::fs_ops::skip_highlighting(f.buffer.text().len()));
+        if large {
+            return;
+        }
         let root = self.lsp_root_for(&path);
         if let Err(message) = self.lsp.ensure(&root, &path) {
             if crate::lsp::language_for_path(&path).is_some()
@@ -7685,6 +8512,7 @@ _Exported from OxiCode_
                     .as_ref()
                     .map(|p| (p.clone(), f.buffer.text()))
             })
+            .filter(|(_, text)| !crate::fs_ops::skip_highlighting(text.len()))
             .collect();
         for (path, text) in files {
             if crate::lsp::language_for_path(&path)
@@ -7696,9 +8524,11 @@ _Exported from OxiCode_
     }
 
     fn merged_problems(&self) -> Vec<crate::diagnostics::Diagnostic> {
-        let mut out = self.problems.clone();
-        out.extend(self.lsp_problems.iter().cloned());
-        out
+        crate::diagnostics::merge_problems([
+            self.problems.clone(),
+            self.lsp_problems.clone(),
+            self.lint_problems.clone(),
+        ])
     }
 
     fn lsp_anchor(&self, ctx: &egui::Context) -> egui::Pos2 {
@@ -7713,10 +8543,7 @@ _Exported from OxiCode_
         let root = self.workspace.clone();
         let open = &self.open;
         crate::lsp::preview_workspace_edit(edit, root.as_deref(), &|path| {
-            if let Some(f) = open
-                .iter()
-                .find(|f| f.buffer.path.as_deref() == Some(path))
-            {
+            if let Some(f) = open.iter().find(|f| f.buffer.path.as_deref() == Some(path)) {
                 return Some(f.buffer.text());
             }
             std::fs::read_to_string(path).ok()
@@ -7758,10 +8585,8 @@ _Exported from OxiCode_
             }
             if let Some(root) = root.as_ref() {
                 if let Ok(rel) = file.path.strip_prefix(root) {
-                    self.symbol_index.update_file_text(
-                        &rel.to_string_lossy().replace('\\', "/"),
-                        &file.new,
-                    );
+                    self.symbol_index
+                        .update_file_text(&rel.to_string_lossy().replace('\\', "/"), &file.new);
                 }
             }
             let is_open = self
@@ -7913,10 +8738,7 @@ _Exported from OxiCode_
         };
         let open = &self.open;
         let files = crate::lsp::fallback_rename_preview(&root, word, new_name, &|path| {
-            if let Some(f) = open
-                .iter()
-                .find(|f| f.buffer.path.as_deref() == Some(path))
-            {
+            if let Some(f) = open.iter().find(|f| f.buffer.path.as_deref() == Some(path)) {
                 return Some(f.buffer.text());
             }
             std::fs::read_to_string(path).ok()
@@ -7983,6 +8805,237 @@ _Exported from OxiCode_
         let line_text = text.split('\n').nth(line.saturating_sub(1)).unwrap_or("");
         let col = crate::lsp::char_col_from_utf16(line_text, loc.range.start.character) + 1;
         (line, col)
+    }
+
+    fn active_file_path(&self) -> Option<PathBuf> {
+        self.active
+            .and_then(|idx| self.open.get(idx))
+            .and_then(|file| file.buffer.path.clone())
+    }
+
+    fn toggle_breakpoint_at_cursor(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let Some(path) = self.open[idx].buffer.path.clone() else {
+            return;
+        };
+        let line = self.open[idx].buffer.cursor.line as u32;
+        self.debug.toggle_breakpoint(&path, line);
+    }
+
+    fn debug_continue(&mut self) {
+        if let Err(message) = self.debug.continue_() {
+            self.toast(message, true);
+        }
+    }
+
+    fn debug_step_over(&mut self) {
+        if let Err(message) = self.debug.next() {
+            self.toast(message, true);
+        }
+    }
+
+    fn debug_step_into(&mut self) {
+        if let Err(message) = self.debug.step_in() {
+            self.toast(message, true);
+        }
+    }
+
+    fn debug_step_out(&mut self) {
+        if let Err(message) = self.debug.step_out() {
+            self.toast(message, true);
+        }
+    }
+
+    fn debug_pause(&mut self) {
+        if let Err(message) = self.debug.pause() {
+            self.toast(message, true);
+        }
+    }
+
+    fn debug_stop(&mut self) {
+        self.debug.stop();
+    }
+
+    fn debug_start_or_continue(&mut self) {
+        match self.debug.status() {
+            crate::dap::DebugStatus::Stopped => self.debug_continue(),
+            crate::dap::DebugStatus::Starting | crate::dap::DebugStatus::Running => {}
+            crate::dap::DebugStatus::Idle | crate::dap::DebugStatus::Terminated => {
+                self.start_debugging()
+            }
+        }
+    }
+
+    fn start_debugging(&mut self) {
+        self.debug_open = true;
+        let active = self.active_file_path();
+        let root = self
+            .workspace
+            .clone()
+            .or_else(|| active.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let lang_hint = active
+            .as_deref()
+            .and_then(crate::dap::DebugLanguage::from_path);
+        let configs = crate::dap::load_launch_configs(&root);
+        let config = configs
+            .iter()
+            .find(|config| match (config.language(active.as_deref()), lang_hint) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            })
+            .or_else(|| configs.first())
+            .cloned()
+            .or_else(|| {
+                lang_hint.and_then(|lang| {
+                    crate::dap::default_launch_config(lang, active.as_deref(), &root)
+                })
+            });
+        let Some(config) = config else {
+            let message = match lang_hint {
+                Some(lang) if crate::dap::find_adapter(lang).is_none() => {
+                    crate::dap::no_adapter_message(lang)
+                }
+                _ => crate::dap::CONFIGURE_PROMPT.to_string(),
+            };
+            self.debug.set_message(message.clone());
+            self.toast(message, true);
+            return;
+        };
+        let Some(lang) = config.language(active.as_deref()).or(lang_hint) else {
+            let message = format!(
+                "No debug adapter installed for this file type (install lldb-dap / debugpy / dlv)"
+            );
+            self.debug.set_message(message.clone());
+            self.toast(message, true);
+            return;
+        };
+        let Some(adapter) = crate::dap::find_adapter(lang) else {
+            let message = crate::dap::no_adapter_message(lang);
+            self.debug.set_message(message.clone());
+            self.toast(message, true);
+            return;
+        };
+        if let Err(message) = self.debug.start(&root, config, adapter) {
+            self.debug.set_message(message.clone());
+            self.toast(message, true);
+        }
+    }
+
+    fn create_launch_json(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let path = root.join(".oxicode").join("launch.json");
+        if path.exists() {
+            self.open_file(path, None, None);
+            return;
+        }
+        let active = self.active_file_path();
+        let lang = active
+            .as_deref()
+            .and_then(crate::dap::DebugLanguage::from_path)
+            .unwrap_or(crate::dap::DebugLanguage::Rust);
+        let program = match lang {
+            crate::dap::DebugLanguage::Python | crate::dap::DebugLanguage::Go => active
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let text = crate::dap::starter_launch_json(lang, &program);
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                self.toast("Created .oxicode/launch.json", false);
+                self.open_file(path, None, None);
+            }
+            Err(e) => self.toast(format!("Could not write launch.json: {e}"), true),
+        }
+    }
+
+    fn apply_debug_output(&mut self, out: crate::ui::debug_view::DebugOutput) {
+        use crate::ui::debug_view::DebugAction;
+        if out.close {
+            self.debug_open = false;
+        }
+        if let Some(action) = out.action {
+            match action {
+                DebugAction::Start => self.start_debugging(),
+                DebugAction::Continue => self.debug_continue(),
+                DebugAction::StepOver => self.debug_step_over(),
+                DebugAction::StepInto => self.debug_step_into(),
+                DebugAction::StepOut => self.debug_step_out(),
+                DebugAction::Pause => self.debug_pause(),
+                DebugAction::Stop => self.debug_stop(),
+            }
+        }
+        if let Some((path, line)) = out.toggle_breakpoint {
+            self.debug.toggle_breakpoint(&path, line);
+        }
+        if let Some((path, line, enabled)) = out.set_breakpoint_enabled {
+            self.debug.set_breakpoint_enabled(&path, line, enabled);
+        }
+        if let Some((path, line)) = out.remove_breakpoint {
+            self.debug.remove_breakpoint(&path, line);
+        }
+        if let Some((path, line)) = out.jump {
+            self.open_file(path, Some(line as usize), Some(1));
+        }
+        if let Some(frame) = out.select_frame {
+            self.debug.select_frame(frame);
+        }
+        if let Some(reference) = out.load_variables {
+            self.debug.request_variables(reference);
+        }
+        if let Some(expr) = out.add_watch {
+            self.debug.add_watch(&expr);
+        }
+        if let Some(idx) = out.remove_watch {
+            self.debug.remove_watch(idx);
+        }
+        if let Some(expr) = out.evaluate {
+            self.debug.evaluate(&expr);
+        }
+        if out.clear_console {
+            self.debug.clear_console();
+        }
+        if out.create_launch_json {
+            self.create_launch_json();
+        }
+    }
+
+    fn poll_debug(&mut self, ctx: &egui::Context) {
+        let events = self.debug.poll();
+        let mut jumped = false;
+        for event in events {
+            match event {
+                crate::dap::DapEvent::Stopped { location, .. } => {
+                    self.debug_open = true;
+                    self.debug_ui.reset_for_new_stop();
+                    if let Some((path, line)) = location {
+                        if !jumped {
+                            self.open_file(path, Some(line as usize + 1), Some(1));
+                            jumped = true;
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                crate::dap::DapEvent::Terminated => ctx.request_repaint(),
+                crate::dap::DapEvent::Error { message } => self.toast(message, true),
+                crate::dap::DapEvent::Initialized
+                | crate::dap::DapEvent::Launched
+                | crate::dap::DapEvent::Continued
+                | crate::dap::DapEvent::Output { .. } => ctx.request_repaint(),
+            }
+        }
+        if self.debug.is_live() {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
     }
 
     fn poll_lsp(&mut self, ctx: &egui::Context) {
@@ -8056,7 +9109,11 @@ _Exported from OxiCode_
                 crate::lsp::LspEvent::Signature { help } => {
                     let title = self.word_at_caret().unwrap_or_else(|| "Signature".into());
                     let anchor = self.lsp_anchor(ctx);
-                    self.lsp_signature = Some(crate::lsp::SignatureUi { title, help, anchor });
+                    self.lsp_signature = Some(crate::lsp::SignatureUi {
+                        title,
+                        help,
+                        anchor,
+                    });
                 }
                 crate::lsp::LspEvent::RequestFailed { what, message } => {
                     self.toast(format!("LSP {what} failed: {message}"), true);
@@ -8156,9 +9213,7 @@ _Exported from OxiCode_
     fn lsp_popups(&mut self, ctx: &egui::Context) {
         let theme = *theme::active();
         if let Some(hover) = &self.lsp_hover {
-            if crate::lsp::show_hover(ctx, hover, &theme)
-                || ctx.input(|i| i.pointer.any_click())
-            {
+            if crate::lsp::show_hover(ctx, hover, &theme) || ctx.input(|i| i.pointer.any_click()) {
                 self.lsp_hover = None;
             }
         }
@@ -8201,10 +9256,7 @@ _Exported from OxiCode_
         match rename_action {
             crate::lsp::RenamePreviewAction::Apply => {
                 if let Some(preview) = self.lsp_rename_preview.take() {
-                    let label = format!(
-                        "Renamed '{}' to '{}'",
-                        preview.word, preview.new_name
-                    );
+                    let label = format!("Renamed '{}' to '{}'", preview.word, preview.new_name);
                     self.apply_file_previews(&preview.files, &label);
                 }
             }
@@ -8766,16 +9818,7 @@ _Exported from OxiCode_
                     });
             });
         if submit && !close {
-            let mut parts = value.split(':');
-            let line = parts
-                .next()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            let col = parts
-                .next()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(1);
-            if line > 0 {
+            if let Some((line, col)) = crate::editor::parse_goto_input(&value) {
                 if let Some(idx) = self.active {
                     self.goto(idx, line, col);
                 }
@@ -9137,6 +10180,9 @@ _Exported from OxiCode_
                     .unwrap_or_else(|| crate::update::releases_page(crate::update::REPO));
                 crate::update::open_url(&url);
             }
+            if action.open_tasks_json {
+                self.open_tasks_json();
+            }
             if action.install_shell || action.uninstall_shell {
                 let (result, done) = if action.install_shell {
                     (
@@ -9278,6 +10324,85 @@ _Exported from OxiCode_
                 Some(0) => self.close_confirm = None,
                 _ => {}
             }
+        }
+    }
+
+    fn large_file_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.large_file_confirm.take() else {
+            return;
+        };
+        let name = pending
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+        let prompt = crate::fs_ops::large_file_prompt(pending.bytes);
+        let mut decided: Option<bool> = None;
+        let screen = ctx.content_rect();
+        egui::Area::new(Id::unique("large-file-scrim"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(130));
+            });
+        egui::Area::new(Id::unique("large-file-modal"))
+            .order(crate::ui::MODAL_ORDER)
+            .fixed_pos(screen.center() - vec2(230.0, 80.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::active().surface)
+                    .stroke(Stroke::new(1.0, theme::active().border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .inner_margin(Margin::same(space::XL as i8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 18],
+                        blur: 48,
+                        spread: 0,
+                        color: Color32::from_black_alpha(200),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(460.0);
+                        ui.label(
+                            RichText::new(format!("Open {name}?"))
+                                .font(theme::ui_medium(14.0))
+                                .color(theme::active().text),
+                        );
+                        ui.add_space(space::XS);
+                        ui.label(
+                            RichText::new(prompt)
+                                .size(12.5)
+                                .color(theme::active().text_dim),
+                        );
+                        ui.add_space(space::S);
+                        ui.label(
+                            RichText::new(
+                                "Opening it may be slow while it loads. Files over 500 KB open without syntax highlighting, ghost text or language-server features.",
+                            )
+                            .size(11.5)
+                            .color(theme::active().text_faint),
+                        );
+                        ui.add_space(space::XL);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = space::M;
+                            if crate::ui::primary_button(ui, "Open anyway", None, theme::active())
+                                .clicked()
+                            {
+                                decided = Some(true);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if crate::ui::ghost_button(ui, "Cancel", theme::active()).clicked() {
+                                    decided = Some(false);
+                                }
+                            });
+                        });
+                    });
+            });
+        match decided {
+            Some(true) => self.open_large_file(pending),
+            Some(false) => {}
+            None => self.large_file_confirm = Some(pending),
         }
     }
 
@@ -9523,7 +10648,12 @@ impl eframe::App for OxiApp {
             self.poll_diagnostics();
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+        if self.lint_running {
+            self.poll_lint();
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
         self.poll_lsp(&ctx);
+        self.poll_debug(&ctx);
         if self.tests_open && self.workspace.is_some() && self.test_tree_root != self.workspace {
             self.refresh_test_tree();
         }
@@ -9689,9 +10819,17 @@ impl eframe::App for OxiApp {
                         .fill(theme::active().panel)
                         .inner_margin(Margin::ZERO),
                 );
+            self.terminal.shell = self.settings.terminal_shell.clone();
             let resp = panel.show(ui, |ui| {
                 let outcome =
                     crate::ui::terminal_view::show(ui, &mut self.terminal, theme::active());
+                if outcome.split_toggle {
+                    let cwd = self
+                        .workspace
+                        .clone()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                    self.terminal.toggle_split(&cwd);
+                }
                 if outcome.clear {
                     self.terminal.clear_active();
                 }
@@ -9765,7 +10903,7 @@ impl eframe::App for OxiApp {
                 let outcome = crate::ui::problems_view::show(
                     ui,
                     &merged,
-                    self.diag_running,
+                    self.diag_running || self.lint_running,
                     workspace.as_deref(),
                     theme::active(),
                 );
@@ -9860,9 +10998,61 @@ impl eframe::App for OxiApp {
                 if let Some((path, line)) = outcome.jump {
                     self.open_file(path, Some(line + 1), Some(1));
                 }
+                if let Some(target) = outcome.open_link {
+                    let mut bases = Vec::new();
+                    if let Some(ws) = self.workspace.clone() {
+                        bases.push(ws);
+                    }
+                    bases.push(self.workspace_cwd());
+                    self.open_link_target(&target, &bases);
+                }
                 if let Some(req) = outcome.run {
                     self.start_test_request(&ctx, req);
                 }
+            }
+        }
+
+        if self.debug_open && !self.zen {
+            let height = 300.0f32.min((ui.available_height() - 180.0).max(200.0));
+            let panel = egui::Panel::bottom("debug-shell")
+                .resizable(false)
+                .default_size(height)
+                .min_size(height)
+                .max_size(height)
+                .frame(
+                    Frame::new()
+                        .fill(theme::active().panel)
+                        .inner_margin(Margin::ZERO),
+                );
+            let mut outcome: Option<crate::ui::debug_view::DebugOutput> = None;
+            panel.show(ui, |ui| {
+                ui.painter().line_segment(
+                    [ui.max_rect().left_top(), ui.max_rect().right_top()],
+                    Stroke::new(1.0, theme::active().border_soft),
+                );
+                let view = crate::ui::debug_view::DebugView {
+                    status: self.debug.status(),
+                    stopped_reason: self.debug.stopped_reason.as_deref(),
+                    engine: self.debug.engine(),
+                    breakpoints: self.debug.breakpoints.all(),
+                    threads: &self.debug.threads,
+                    frames: &self.debug.frames,
+                    scopes: &self.debug.scopes,
+                    variables: &self.debug.variables,
+                    watch: &self.debug.watch_results,
+                    console: &self.debug.console,
+                    message: self.debug.message.as_deref(),
+                    selected_frame: self.debug.selected_frame,
+                };
+                outcome = Some(crate::ui::debug_view::show(
+                    ui,
+                    &view,
+                    &mut self.debug_ui,
+                    theme::active(),
+                ));
+            });
+            if let Some(out) = outcome {
+                self.apply_debug_output(out);
             }
         }
 
@@ -10038,6 +11228,7 @@ impl eframe::App for OxiApp {
             }
         }
         self.modals(&ctx);
+        self.large_file_modal(&ctx);
         if (self.pending_discard.is_some() || self.diff_view.is_some())
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
@@ -10081,6 +11272,7 @@ impl eframe::App for OxiApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.lsp.shutdown();
+        self.debug.shutdown();
         self.terminal.close();
         crate::recovery::clear();
         self.save_session_snapshot();
@@ -10542,6 +11734,8 @@ mod tests {
             sticky: 0,
             indent: None,
             problems: Vec::new(),
+            breakpoints: Vec::new(),
+            execution_line: None,
         };
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(

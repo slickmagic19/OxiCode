@@ -190,16 +190,28 @@ fn split_number(line: &str) -> Option<(String, String)> {
     Some((digits, rest.trim_start().to_string()))
 }
 
-/// Split one line into styled inline runs.
-pub fn parse_inline(text: &str) -> Vec<(String, InlineStyle)> {
+/// One styled inline run; explicit Markdown links also carry their href.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineRun {
+    pub text: String,
+    pub style: InlineStyle,
+    pub href: Option<String>,
+}
+
+/// Split one line into styled inline runs, keeping link targets.
+pub fn parse_inline_runs(text: &str) -> Vec<InlineRun> {
     let chars: Vec<char> = text.chars().collect();
-    let mut out: Vec<(String, InlineStyle)> = Vec::new();
+    let mut out: Vec<InlineRun> = Vec::new();
     let mut plain = String::new();
     let mut i = 0usize;
 
-    fn flush(out: &mut Vec<(String, InlineStyle)>, plain: &mut String) {
+    fn flush(out: &mut Vec<InlineRun>, plain: &mut String) {
         if !plain.is_empty() {
-            out.push((std::mem::take(plain), InlineStyle::Plain));
+            out.push(InlineRun {
+                text: std::mem::take(plain),
+                style: InlineStyle::Plain,
+                href: None,
+            });
         }
     }
 
@@ -207,7 +219,11 @@ pub fn parse_inline(text: &str) -> Vec<(String, InlineStyle)> {
         if chars[i] == '`' {
             if let Some(end) = (i + 1..chars.len()).find(|k| chars[*k] == '`') {
                 flush(&mut out, &mut plain);
-                out.push((chars[i + 1..end].iter().collect(), InlineStyle::Code));
+                out.push(InlineRun {
+                    text: chars[i + 1..end].iter().collect(),
+                    style: InlineStyle::Code,
+                    href: None,
+                });
                 i = end + 1;
                 continue;
             }
@@ -217,7 +233,11 @@ pub fn parse_inline(text: &str) -> Vec<(String, InlineStyle)> {
                 .find(|k| chars[*k] == '*' && chars[*k + 1] == '*')
             {
                 flush(&mut out, &mut plain);
-                out.push((chars[i + 2..end].iter().collect(), InlineStyle::Bold));
+                out.push(InlineRun {
+                    text: chars[i + 2..end].iter().collect(),
+                    style: InlineStyle::Bold,
+                    href: None,
+                });
                 i = end + 2;
                 continue;
             }
@@ -225,9 +245,15 @@ pub fn parse_inline(text: &str) -> Vec<(String, InlineStyle)> {
         if chars[i] == '[' {
             if let Some(close) = (i + 1..chars.len()).find(|k| chars[*k] == ']') {
                 if close + 1 < chars.len() && chars[close + 1] == '(' {
-                    if let Some(paren) = (close + 2..chars.len()).find(|k| chars[*k] == ')') {
+                    if let Some(paren) = matching_paren(&chars, close + 2) {
                         flush(&mut out, &mut plain);
-                        out.push((chars[i + 1..close].iter().collect(), InlineStyle::Link));
+                        let href: String = chars[close + 2..paren].iter().collect();
+                        let href = href.trim().trim_matches(['<', '>']).to_string();
+                        out.push(InlineRun {
+                            text: chars[i + 1..close].iter().collect(),
+                            style: InlineStyle::Link,
+                            href: (!href.is_empty()).then_some(href),
+                        });
                         i = paren + 1;
                         continue;
                     }
@@ -238,7 +264,11 @@ pub fn parse_inline(text: &str) -> Vec<(String, InlineStyle)> {
             if let Some(end) = (i + 1..chars.len()).find(|k| chars[*k] == '*') {
                 if end > i + 1 {
                     flush(&mut out, &mut plain);
-                    out.push((chars[i + 1..end].iter().collect(), InlineStyle::Italic));
+                    out.push(InlineRun {
+                        text: chars[i + 1..end].iter().collect(),
+                        style: InlineStyle::Italic,
+                        href: None,
+                    });
                     i = end + 1;
                     continue;
                 }
@@ -249,6 +279,65 @@ pub fn parse_inline(text: &str) -> Vec<(String, InlineStyle)> {
     }
     flush(&mut out, &mut plain);
     out
+}
+
+fn matching_paren(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split one line into styled inline runs.
+pub fn parse_inline(text: &str) -> Vec<(String, InlineStyle)> {
+    parse_inline_runs(text)
+        .into_iter()
+        .map(|run| (run.text, run.style))
+        .collect()
+}
+
+/// Resolve an explicit Markdown link href into a clickable target.
+pub fn link_target_from_href(href: &str) -> Option<crate::links::LinkTarget> {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with('#') {
+        return None;
+    }
+    let lower = href.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(crate::links::LinkTarget::Url(href.to_string()));
+    }
+    let path = href.strip_prefix("file://").unwrap_or(href);
+    let path = path.split('#').next().unwrap_or(path);
+    if path.is_empty() {
+        return None;
+    }
+    let detected = crate::links::detect(path);
+    if let Some(span) = detected
+        .iter()
+        .find(|span| span.start == 0 && span.end == path.len())
+    {
+        return Some(span.target.clone());
+    }
+    let looks_like_path = !path.contains("://")
+        && (path.contains('/') || path.contains('\\') || path.contains('.'))
+        && !path.starts_with("mailto:");
+    looks_like_path.then(|| crate::links::LinkTarget::File {
+        path: path.to_string(),
+        line: None,
+        col: None,
+    })
 }
 
 fn is_list(block: &Block) -> bool {
@@ -446,7 +535,7 @@ pub fn render_inline(
     background: Color32,
     wrap_w: f32,
 ) -> Option<crate::links::LinkTarget> {
-    let runs = parse_inline(text);
+    let runs = parse_inline_runs(text);
     let font = theme::ui_font(base_size);
     let mono = theme::mono_font(base_size - 0.5);
     let bold = theme::ui_medium(base_size + 0.3);
@@ -458,8 +547,8 @@ pub fn render_inline(
     // row keeps the target prose height.
     let target_lh = base_row_height(base_size);
     let mut biases: Vec<(egui::FontId, f32)> = Vec::new();
-    for (_, style) in &runs {
-        let f = match style {
+    for run in &runs {
+        let f = match run.style {
             InlineStyle::Code => &mono,
             InlineStyle::Bold => &bold,
             _ => &font,
@@ -488,10 +577,12 @@ pub fn render_inline(
     let mut code_ranges: Vec<std::ops::Range<usize>> = Vec::new();
     let mut char_links: Vec<crate::links::CharLink> = Vec::new();
     let mut cursor_chars = 0usize;
-    for (text, style) in runs {
+    for run in runs {
+        let InlineRun { text, style, href } = run;
         if text.is_empty() {
             continue;
         }
+        let run_start = cursor_chars;
         let (font_id, color, bg) = match style {
             InlineStyle::Plain => (font.clone(), theme.text, background),
             InlineStyle::Code => (mono.clone(), theme.accent_text, Color32::TRANSPARENT),
@@ -550,6 +641,14 @@ pub fn render_inline(
         if byte_cursor < text.len() {
             append(&text[byte_cursor..], false, &mut job);
             cursor_chars += text[byte_cursor..].chars().count();
+        }
+        if style == InlineStyle::Link {
+            if let Some(target) = href.as_deref().and_then(link_target_from_href) {
+                char_links.push(crate::links::CharLink {
+                    chars: run_start..cursor_chars,
+                    target,
+                });
+            }
         }
     }
     let galley = ui.painter().layout_job(job);

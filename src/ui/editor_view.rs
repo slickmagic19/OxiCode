@@ -8,6 +8,8 @@ use egui::{
 };
 
 const PAD_TOP: f32 = 8.0;
+/// Width of the gutter's breakpoint dot column.
+const BP_COL: f32 = 14.0;
 
 pub struct OpenFile {
     pub buffer: Buffer,
@@ -55,18 +57,13 @@ pub struct FoldState {
     dirty: bool,
 }
 
-fn indent_of(line: &str) -> usize {
-    line.chars().take_while(|c| *c == ' ' || *c == '\t').count()
-}
+use crate::ui::folding::{self, indent_of};
 
-/// Rainbow colours for nested brackets, cycled the way VS Code's setting does.
-fn bracket_color(depth: u16) -> Color32 {
-    const HUES: [Color32; 3] = [
-        Color32::from_rgb(0xff, 0xd7, 0x00),
-        Color32::from_rgb(0xda, 0x70, 0xd6),
-        Color32::from_rgb(0x51, 0xb6, 0xff),
-    ];
-    HUES[depth as usize % HUES.len()]
+/// Rainbow colours for nested brackets, cycled by nesting depth and taken
+/// from the active theme so light and dark both stay readable.
+fn bracket_color(theme: &Theme, depth: u16) -> Color32 {
+    let hues = [theme.syn_num, theme.syn_kw, theme.blue, theme.green];
+    hues[depth as usize % hues.len()]
 }
 
 /// Bracket positions on one line with the depth each sits at, plus the depth
@@ -142,7 +139,7 @@ impl FoldState {
             return;
         }
         self.rev = buffer.rev;
-        self.ranges = fold_ranges(buffer);
+        self.ranges = folding::fold_ranges(buffer);
         let ranges = self.ranges.clone();
         self.folded
             .retain(|start| ranges.iter().any(|(s, _)| s == start));
@@ -202,6 +199,26 @@ impl FoldState {
 
     pub fn is_folded(&self, line: usize) -> bool {
         self.folded.contains(&line)
+    }
+
+    /// Lines hidden under the folded opener at `line` (zero when not folded).
+    pub fn hidden_count(&self, line: usize) -> usize {
+        if !self.folded.contains(&line) {
+            return 0;
+        }
+        self.fold_at(line).map(|(s, e)| e - s).unwrap_or(0)
+    }
+
+    /// Innermost folded opener whose region hides `line`.
+    pub fn hiding_fold(&self, line: usize) -> Option<usize> {
+        if !self.hidden(line) {
+            return None;
+        }
+        self.folded
+            .iter()
+            .copied()
+            .filter(|s| self.fold_at(*s).is_some_and(|(a, b)| a < line && line <= b))
+            .max()
     }
 
     pub fn folded_lines(&self) -> Vec<usize> {
@@ -320,47 +337,6 @@ impl FoldState {
     }
 }
 
-/// Indentation-based fold ranges: a line opens a fold when the next non-blank
-/// line is indented further, and the fold runs to the last line of that block.
-fn fold_ranges(buffer: &Buffer) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let n = buffer.line_count();
-    if n < 2 {
-        return out;
-    }
-    let mut indent = Vec::with_capacity(n);
-    for i in 0..n {
-        indent.push(indent_of(buffer.line(i)));
-    }
-    for start in 0..n - 1 {
-        if buffer.line(start).trim().is_empty() {
-            continue;
-        }
-        let mut next = start + 1;
-        while next < n && buffer.line(next).trim().is_empty() {
-            next += 1;
-        }
-        if next >= n || indent[next] <= indent[start] {
-            continue;
-        }
-        let mut end = next;
-        let mut probe = next;
-        while probe < n {
-            if !buffer.line(probe).trim().is_empty() && indent[probe] <= indent[start] {
-                break;
-            }
-            if !buffer.line(probe).trim().is_empty() {
-                end = probe;
-            }
-            probe += 1;
-        }
-        if end > start {
-            out.push((start, end));
-        }
-    }
-    out
-}
-
 pub struct ViewState {
     pub scroll_y: f32,
     pub scroll_x: f32,
@@ -371,6 +347,9 @@ pub struct ViewState {
     pub find_open: bool,
     pub find_query: String,
     pub find_case: bool,
+    pub find_whole_word: bool,
+    pub find_regex: bool,
+    pub find_error: Option<String>,
     pub find_index: usize,
     /// Restrict find/replace to the selection captured when the find bar's
     /// "in selection" toggle was switched on.
@@ -381,6 +360,8 @@ pub struct ViewState {
     find_rev: u64,
     find_query_cache: String,
     find_case_cache: bool,
+    find_whole_cache: bool,
+    find_regex_cache: bool,
     /// Corner the current Alt+drag column selection started from.
     box_anchor: Option<Pos>,
     last_click: Option<(f64, Pos)>,
@@ -421,6 +402,10 @@ pub struct ViewState {
     pub snippet_picker: Option<crate::snippets::Picker>,
     /// Inline AI suggestion painted after the caret, not yet in the buffer.
     pub ghost: crate::completion::GhostText,
+    /// Working-tree diff lines shown as green/amber inline change markers.
+    pub inline_marks: Vec<crate::git::LineMark>,
+    /// Insert matching brackets and quotes as the person types.
+    pub auto_close: bool,
 }
 
 impl Default for ViewState {
@@ -433,6 +418,9 @@ impl Default for ViewState {
             find_open: false,
             find_query: String::new(),
             find_case: false,
+            find_whole_word: false,
+            find_regex: false,
+            find_error: None,
             find_index: 0,
             find_in_selection: false,
             find_scope: None,
@@ -441,6 +429,8 @@ impl Default for ViewState {
             find_rev: 0,
             find_query_cache: String::new(),
             find_case_cache: false,
+            find_whole_cache: false,
+            find_regex_cache: false,
             box_anchor: None,
             last_click: None,
             last_input: -10.0,
@@ -464,6 +454,8 @@ impl Default for ViewState {
             snippet: None,
             snippet_picker: None,
             ghost: crate::completion::GhostText::default(),
+            inline_marks: Vec::new(),
+            auto_close: true,
         }
     }
 }
@@ -689,6 +681,10 @@ pub struct EditorStyle {
     pub indent: Option<usize>,
     /// Compiler problems for this file: `(line, col, is_error)`, 1-based.
     pub problems: Vec<(usize, usize, bool)>,
+    /// Debug breakpoints in this file: `(0-based line, enabled)`.
+    pub breakpoints: Vec<(u32, bool)>,
+    /// 0-based line where the debugger is stopped, when it is in this file.
+    pub execution_line: Option<usize>,
 }
 
 /// Soft-wrap geometry for the whole buffer: where each line starts and how
@@ -914,6 +910,8 @@ pub struct EditorOutput {
     pub selection_action: Option<crate::ui::agent_panel::SelectionAction>,
     /// 0-based line of the test whose gutter play marker was clicked.
     pub run_test: Option<usize>,
+    /// 0-based line whose gutter breakpoint dot was clicked (or its number).
+    pub toggle_breakpoint: Option<usize>,
     /// The ghost suggestion was accepted, dismissed or invalidated this frame;
     /// the app cancels any in-flight completion request.
     pub ghost_done: bool,
@@ -932,6 +930,47 @@ pub enum EditorCommand {
     GotoDefinition,
     /// Open the Insert Snippet palette for this file's language.
     InsertSnippet,
+    /// Revert the whole working-tree hunk touching this 0-based line.
+    RevertChange(usize),
+}
+
+/// Which line the context-menu pointer is over, or `None` when the menu was
+/// opened outside the text rows.
+fn hovered_gutter_line(
+    ui: &Ui,
+    rect: &Rect,
+    text_rect: &Rect,
+    view: &ViewState,
+    wrap: &Option<WrapLayout>,
+    line_h: f32,
+) -> Option<usize> {
+    let p = ui.ctx().pointer_latest_pos()?;
+    if p.x > rect.right() - 16.0 || p.y < text_rect.top() || p.y > text_rect.bottom() {
+        return None;
+    }
+    Some(match wrap.as_ref() {
+        Some(w) => w.line_at(p.y - text_rect.top() + view.scroll_y),
+        None => {
+            let row = ((p.y - text_rect.top() + view.scroll_y) / line_h)
+                .floor()
+                .max(0.0) as usize;
+            view.folds.line_at_row(row)
+        }
+    })
+}
+
+/// Faint row tint and gutter bar colour for an inline change marker.
+fn inline_colors(kind: crate::git::MarkKind, theme: &Theme) -> (Color32, Color32) {
+    match kind {
+        crate::git::MarkKind::Added => (
+            Color32::from_rgba_unmultiplied(0x30, 0xd1, 0x58, 22),
+            theme.green,
+        ),
+        crate::git::MarkKind::Modified => (
+            Color32::from_rgba_unmultiplied(0xe8, 0xa8, 0x3a, 22),
+            theme.yellow,
+        ),
+    }
 }
 
 pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle) -> EditorOutput {
@@ -943,6 +982,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         command: None,
         selection_action: None,
         run_test: None,
+        toggle_breakpoint: None,
         ghost_done: false,
     };
     let font = theme::mono_font(style.font_size);
@@ -961,10 +1001,12 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         crate::test_runner::test_functions(&lines)
     };
     let test_col = if test_fns.is_empty() { 0.0 } else { 16.0 };
+    // Breakpoint dots get their own column between the fold chevrons and the
+    // test markers so a red dot never collides with either.
     let gutter_w = if style.line_numbers {
-        digits as f32 * char_w + 24.0 + test_col
+        digits as f32 * char_w + 24.0 + BP_COL + test_col
     } else {
-        16.0 + test_col
+        16.0 + BP_COL + test_col
     };
 
     let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -1143,8 +1185,12 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                     && p.y >= text_rect.top()
                     && p.y < text_rect.bottom();
                 let on_test = test_col > 0.0
-                    && p.x >= rect.left() + 18.0
-                    && p.x < rect.left() + 18.0 + test_col
+                    && p.x >= rect.left() + 16.0 + BP_COL
+                    && p.x < rect.left() + 16.0 + BP_COL + test_col
+                    && p.y >= text_rect.top()
+                    && p.y < text_rect.bottom();
+                let on_bp = p.x >= rect.left() + 18.0
+                    && p.x < text_rect.left() - 10.0
                     && p.y >= text_rect.top()
                     && p.y < text_rect.bottom();
                 let mut folded = false;
@@ -1200,6 +1246,18 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                         out.run_test = Some(line);
                         folded = true;
                     }
+                } else if on_bp {
+                    let line = match wrap.as_ref() {
+                        Some(w) => w.line_at(p.y - text_rect.top() + view.scroll_y),
+                        None => {
+                            let row = ((p.y - text_rect.top() + view.scroll_y) / line_h)
+                                .floor()
+                                .max(0.0) as usize;
+                            view.folds.line_at_row(row)
+                        }
+                    };
+                    out.toggle_breakpoint = Some(line);
+                    folded = true;
                 } else if on_fold {
                     let line = match wrap.as_ref() {
                         Some(w) => w.line_at(p.y - text_rect.top() + view.scroll_y),
@@ -1211,6 +1269,26 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                         }
                     };
                     if view.folds.fold_at(line).is_some() {
+                        view.folds.toggle(line);
+                        view.last_input = now;
+                        folded = true;
+                    }
+                }
+                if !folded {
+                    if let Some(line) = fold_pill_at(
+                        ui,
+                        p,
+                        text_rect,
+                        view,
+                        buffer,
+                        spans,
+                        theme,
+                        &font,
+                        row_h,
+                        char_w,
+                        wrap.as_ref(),
+                        wrap_w,
+                    ) {
                         view.folds.toggle(line);
                         view.last_input = now;
                         folded = true;
@@ -1437,6 +1515,18 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             if crate::ui::menu_item(ui, theme, "Revert File", "", true) {
                 out.command = Some(EditorCommand::Revert);
                 ui.close();
+            }
+            if let Some(line) = hovered_gutter_line(ui, &rect, &text_rect, view, &wrap, line_h) {
+                if let Some(mark) = view.inline_marks.iter().find(|m| m.line == line) {
+                    let label = match mark.kind {
+                        crate::git::MarkKind::Added => "Revert Change (added)",
+                        crate::git::MarkKind::Modified => "Revert Change",
+                    };
+                    if crate::ui::menu_item(ui, theme, label, "", true) {
+                        out.command = Some(EditorCommand::RevertChange(line));
+                        ui.close();
+                    }
+                }
             }
             if crate::ui::menu_item(ui, theme, "Copy Path", "", true) {
                 out.command = Some(EditorCommand::CopyPath);
@@ -1775,6 +1865,20 @@ fn paint_editor(
         (((view.scroll_y + text_rect.height()) / line_h).ceil() as usize + 1).min(total_rows);
     let row_y = |row: usize| text_rect.top() + row as f32 * line_h - view.scroll_y;
 
+    // Debugger execution line: a soft yellow row.
+    if let Some(exec) = style.execution_line {
+        if exec < buffer.line_count() && !folds.hidden(exec) {
+            let cy = row_y(folds.row_of(exec));
+            if cy + line_h > text_rect.top() && cy < text_rect.bottom() {
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(rect.left(), cy), pos2(rect.right(), cy + line_h)),
+                    0.0,
+                    theme.yellow.gamma_multiply(0.14),
+                );
+            }
+        }
+    }
+
     // Active line tint.
     if focused {
         let cy = row_y(folds.row_of(buffer.cursor.line));
@@ -1783,6 +1887,30 @@ fn paint_editor(
                 Rect::from_min_max(pos2(text_rect.left(), cy), pos2(rect.right(), cy + line_h)),
                 0.0,
                 theme.line_hl,
+            );
+        }
+    }
+
+    // Inline working-tree change markers: green for added lines, amber for
+    // modified ones, with a matching bar at the edge of the gutter.
+    let inline: std::collections::HashMap<usize, crate::git::LineMark> = view
+        .inline_marks
+        .iter()
+        .cloned()
+        .map(|m| (m.line, m))
+        .collect();
+    if !inline.is_empty() {
+        for row in first..last {
+            let line = folds.line_at_row(row);
+            let Some(mark) = inline.get(&line) else {
+                continue;
+            };
+            let cy = row_y(row);
+            let (tint, _) = inline_colors(mark.kind, theme);
+            painter.rect_filled(
+                Rect::from_min_max(pos2(text_rect.left(), cy), pos2(rect.right(), cy + line_h)),
+                0.0,
+                tint,
             );
         }
     }
@@ -2030,7 +2158,7 @@ fn paint_editor(
             if x < text_rect.left() - char_w || x > text_rect.right() {
                 continue;
             }
-            let color = bracket_color(depth);
+            let color = bracket_color(theme, depth);
             let galley = text_painter.layout_no_wrap(chars[col].to_string(), font.clone(), color);
             text_painter.galley(
                 pos2(x, cy + (line_h - galley.size().y) * 0.5),
@@ -2067,6 +2195,68 @@ fn paint_editor(
                 cy + (line_h - galley.size().y) * 0.5,
             );
             gutter_painter.galley(pos, galley, color);
+        }
+    }
+    if !inline.is_empty() {
+        for row in first..last {
+            let line = folds.line_at_row(row);
+            let Some(mark) = inline.get(&line) else {
+                continue;
+            };
+            let cy = row_y(row);
+            let (_, bar) = inline_colors(mark.kind, theme);
+            gutter_painter.rect_filled(
+                Rect::from_min_size(
+                    pos2(text_rect.left() - 5.0, cy + 2.0),
+                    vec2(3.0, line_h - 4.0),
+                ),
+                CornerRadius::same(1),
+                bar,
+            );
+        }
+    }
+
+    // Breakpoint dots and the debugger's execution arrow, in the breakpoint
+    // column between the fold chevrons and the test markers.
+    for &(line, enabled) in &style.breakpoints {
+        let line = line as usize;
+        if line >= buffer.line_count() || folds.hidden(line) {
+            continue;
+        }
+        let row = folds.row_of(line);
+        if row < first || row >= last {
+            continue;
+        }
+        let cy = row_y(row);
+        if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
+            continue;
+        }
+        let center = pos2(rect.left() + 16.0 + BP_COL * 0.5, cy + line_h * 0.5);
+        if enabled {
+            gutter_painter.circle_filled(center, 4.5, theme.red);
+        } else {
+            gutter_painter.circle_stroke(center, 4.0, Stroke::new(1.4, theme.text_disabled));
+        }
+    }
+    if let Some(exec) = style.execution_line {
+        if exec < buffer.line_count() && !folds.hidden(exec) {
+            let row = folds.row_of(exec);
+            if row >= first && row < last {
+                let cy = row_y(row);
+                if cy + line_h >= text_rect.top() && cy <= text_rect.bottom() {
+                    let center = pos2(rect.left() + 16.0 + BP_COL * 0.5, cy + line_h * 0.5);
+                    let tri = vec![
+                        pos2(center.x - 4.0, center.y - 4.5),
+                        pos2(center.x - 4.0, center.y + 4.5),
+                        pos2(center.x + 4.5, center.y),
+                    ];
+                    gutter_painter.add(egui::Shape::convex_polygon(
+                        tri,
+                        theme.yellow,
+                        Stroke::NONE,
+                    ));
+                }
+            }
         }
     }
 
@@ -2109,24 +2299,14 @@ fn paint_editor(
                 let chars = buffer.line_chars(line);
                 let map = char_map(&chars, 4);
                 let x = text_rect.left() + map[chars.len()] as f32 * char_w - view.scroll_x;
-                let badge = Rect::from_min_size(
-                    pos2(x + 6.0, cy + (line_h - 15.0) * 0.5),
-                    vec2(24.0, 15.0),
+                paint_fold_pill(
+                    &text_painter,
+                    pos2(x, cy),
+                    line_h,
+                    folds.hidden_count(line),
+                    style.font_size,
+                    theme,
                 );
-                text_painter.rect_filled(badge, CornerRadius::same(3), theme.surface_hi);
-                text_painter.rect_stroke(
-                    badge,
-                    CornerRadius::same(3),
-                    Stroke::new(1.0, theme.border_strong),
-                    egui::StrokeKind::Inside,
-                );
-                for i in 0..3 {
-                    text_painter.circle_filled(
-                        pos2(badge.center().x - 5.0 + i as f32 * 5.0, badge.center().y),
-                        1.5,
-                        theme.text_dim,
-                    );
-                }
             }
         }
     }
@@ -2147,7 +2327,10 @@ fn paint_editor(
                 continue;
             }
             let box_rect = Rect::from_min_size(
-                pos2(rect.left() + 18.0, cy + (line_h - 14.0) * 0.5),
+                pos2(
+                    rect.left() + 16.0 + BP_COL + 2.0,
+                    cy + (line_h - 14.0) * 0.5,
+                ),
                 vec2(14.0, 14.0),
             );
             let hovered = ui.rect_contains_pointer(box_rect);
@@ -2352,6 +2535,12 @@ fn paint_wrapped(
     let selection = buffer.selection();
     let caret = buffer.cursor;
     let brackets = bracket_pair(buffer, caret.line, caret.col);
+    let inline: std::collections::HashMap<usize, crate::git::LineMark> = view
+        .inline_marks
+        .iter()
+        .cloned()
+        .map(|m| (m.line, m))
+        .collect();
     let top_of = |line: usize| {
         // A cached layout can trail a buffer for one frame (a revert, a tab
         // swap); clamp rather than index past the rows it knows about.
@@ -2393,7 +2582,6 @@ fn paint_wrapped(
             1.4,
         );
         if view.folds.is_folded(line) {
-            let chars = buffer.line_chars(line);
             let galley = line_galley(
                 ui.ctx(),
                 buffer,
@@ -2405,28 +2593,14 @@ fn paint_wrapped(
                 wrap_w,
                 char_w,
             );
-            let _ = chars;
-            let badge = Rect::from_min_size(
-                pos2(
-                    text_rect.left() + galley.size().x + 8.0,
-                    top + (row_h - 15.0) * 0.5,
-                ),
-                vec2(24.0, 15.0),
+            paint_fold_pill(
+                &painter,
+                pos2(text_rect.left() + galley.size().x, top),
+                row_h,
+                view.folds.hidden_count(line),
+                style.font_size,
+                theme,
             );
-            painter.rect_filled(badge, CornerRadius::same(3), theme.surface_hi);
-            painter.rect_stroke(
-                badge,
-                CornerRadius::same(3),
-                Stroke::new(1.0, theme.border_strong),
-                egui::StrokeKind::Inside,
-            );
-            for i in 0..3 {
-                painter.circle_filled(
-                    pos2(badge.center().x - 5.0 + i as f32 * 5.0, badge.center().y),
-                    1.5,
-                    theme.text_dim,
-                );
-            }
         }
     }
 
@@ -2447,7 +2621,10 @@ fn paint_wrapped(
                 .unwrap_or(row_h)
                 .max(row_h);
             let box_rect = Rect::from_min_size(
-                pos2(rect.left() + 18.0, top + (height - 14.0) * 0.5),
+                pos2(
+                    rect.left() + 16.0 + BP_COL + 2.0,
+                    top + (height - 14.0) * 0.5,
+                ),
                 vec2(14.0, 14.0),
             );
             let hovered = ui.rect_contains_pointer(box_rect);
@@ -2456,6 +2633,52 @@ fn paint_wrapped(
                 .as_deref()
                 .and_then(|p| crate::test_runner::mark_for(p, tf.line));
             crate::ui::tests_view::paint_marker(&gutter_painter, box_rect, state, hovered, theme);
+        }
+    }
+
+    if let Some(exec) = style.execution_line {
+        let exec = exec.min(buffer.line_count().saturating_sub(1));
+        if !view.folds.hidden(exec) {
+            let top = top_of(exec);
+            let h = wrap.heights.get(exec).copied().unwrap_or(row_h).max(row_h);
+            painter.rect_filled(
+                Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), top + h)),
+                0.0,
+                theme.yellow.gamma_multiply(0.14),
+            );
+        }
+    }
+    {
+        let gutter_painter = painter.with_clip_rect(Rect::from_min_max(
+            rect.min,
+            pos2(text_rect.left(), rect.max.y),
+        ));
+        for &(line, enabled) in &style.breakpoints {
+            let line = line as usize;
+            if line < first || line >= last || view.folds.hidden(line) {
+                continue;
+            }
+            let top = top_of(line);
+            let height = wrap.heights.get(line).copied().unwrap_or(row_h).max(row_h);
+            let center = pos2(rect.left() + 16.0 + BP_COL * 0.5, top + height * 0.5);
+            if enabled {
+                gutter_painter.circle_filled(center, 4.5, theme.red);
+            } else {
+                gutter_painter.circle_stroke(center, 4.0, Stroke::new(1.4, theme.text_disabled));
+            }
+        }
+        if let Some(exec) = style.execution_line {
+            if exec >= first && exec < last && !view.folds.hidden(exec) {
+                let top = top_of(exec);
+                let height = wrap.heights.get(exec).copied().unwrap_or(row_h).max(row_h);
+                let center = pos2(rect.left() + 16.0 + BP_COL * 0.5, top + height * 0.5);
+                let tri = vec![
+                    pos2(center.x - 4.0, center.y - 4.5),
+                    pos2(center.x - 4.0, center.y + 4.5),
+                    pos2(center.x + 4.5, center.y),
+                ];
+                gutter_painter.add(egui::Shape::convex_polygon(tri, theme.yellow, Stroke::NONE));
+            }
         }
     }
 
@@ -2486,6 +2709,26 @@ fn paint_wrapped(
         );
         let top = top_of(line);
         let chars = buffer.line_chars(line);
+        if let Some(mark) = inline.get(&line) {
+            let height = wrap.heights.get(line).copied().unwrap_or(row_h).max(row_h);
+            let (tint, bar) = inline_colors(mark.kind, theme);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(text_rect.left(), top),
+                    pos2(rect.right(), top + height),
+                ),
+                0.0,
+                tint,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(
+                    pos2(text_rect.left() - 5.0, top + 2.0),
+                    vec2(3.0, height - 4.0),
+                ),
+                CornerRadius::same(1),
+                bar,
+            );
+        }
 
         if let Some((start, end)) = selection {
             if line >= start.line && line <= end.line {
@@ -2763,7 +3006,7 @@ fn paint_wrapped(
         for (col, depth) in marks {
             let idx = map.get(col).copied().unwrap_or(0);
             let r = galley.pos_from_cursor(egui::text::CCursor::new(idx));
-            let color = bracket_color(depth);
+            let color = bracket_color(theme, depth);
             let glyph = text_painter.layout_no_wrap(chars[col].to_string(), font.clone(), color);
             text_painter.galley(
                 pos2(text_rect.left() + r.min.x, top + r.min.y),
@@ -2838,6 +3081,67 @@ fn paint_wrapped(
     }
 }
 
+/// The folded line whose `⋯ N lines` pill sits under the pointer, if any.
+#[allow(clippy::too_many_arguments)]
+fn fold_pill_at(
+    ui: &Ui,
+    p: egui::Pos2,
+    text_rect: Rect,
+    view: &ViewState,
+    buffer: &Buffer,
+    spans: &[Vec<Span>],
+    theme: &Theme,
+    font: &FontId,
+    row_h: f32,
+    char_w: f32,
+    wrap: Option<&WrapLayout>,
+    wrap_w: f32,
+) -> Option<usize> {
+    let line = match wrap {
+        Some(w) => {
+            let line = w.line_at(p.y - text_rect.top() + view.scroll_y);
+            view.folds.hiding_fold(line).unwrap_or(line)
+        }
+        None => {
+            let row = ((p.y - text_rect.top() + view.scroll_y) / row_h)
+                .floor()
+                .max(0.0) as usize;
+            view.folds.line_at_row(row)
+        }
+    };
+    if !view.folds.is_folded(line) {
+        return None;
+    }
+    let end = match wrap {
+        Some(w) => {
+            let top = text_rect.top() + w.tops.get(line).copied().unwrap_or(0.0) - view.scroll_y;
+            let galley = line_galley(
+                ui.ctx(),
+                buffer,
+                spans,
+                line,
+                theme,
+                font,
+                row_h,
+                wrap_w,
+                char_w,
+            );
+            pos2(text_rect.left() + galley.size().x, top)
+        }
+        None => {
+            let chars = buffer.line_chars(line);
+            let map = char_map(&chars, 4);
+            let top = text_rect.top() + view.folds.row_of(line) as f32 * row_h - view.scroll_y;
+            pos2(
+                text_rect.left() + map[chars.len()] as f32 * char_w - view.scroll_x,
+                top,
+            )
+        }
+    };
+    let size = fold_pill_size(ui.painter(), view.folds.hidden_count(line), font.size);
+    fold_pill_rect(end, row_h, size).contains(p).then_some(line)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn hit_test(
     ui: &Ui,
@@ -2857,14 +3161,7 @@ fn hit_test(
     let line = match wrap {
         Some(w) => {
             let line = w.line_at(local_y);
-            if view.folds.hidden(line) {
-                (0..line)
-                    .rev()
-                    .find(|l| view.folds.fold_at(*l).is_some())
-                    .unwrap_or(line)
-            } else {
-                line
-            }
+            view.folds.hiding_fold(line).unwrap_or(line)
         }
         None => {
             let row = (local_y / row_h).floor().max(0.0) as usize;
@@ -3254,7 +3551,7 @@ fn handle_keys(
                         buffer.insert_all(&text);
                     } else {
                         let mut handled = false;
-                        if text.chars().count() == 1 {
+                        if view.auto_close && text.chars().count() == 1 {
                             handled = buffer.auto_pair(text.chars().next().unwrap_or(' '));
                         }
                         if !handled {
@@ -3714,9 +4011,8 @@ fn tab_has_snippet_work(buffer: &Buffer, view: &ViewState) -> bool {
         return false;
     }
     let all = crate::snippets::active_for(buffer.lang);
-    all.iter().any(|s| {
-        s.prefix == word || (word.chars().count() >= 2 && s.prefix.starts_with(&word))
-    })
+    all.iter()
+        .any(|s| s.prefix == word || (word.chars().count() >= 2 && s.prefix.starts_with(&word)))
 }
 
 /// Tab with no plain indentation to do: expand the snippet whose prefix was
@@ -3956,41 +4252,144 @@ fn snippet_picker_popup(
     }
 }
 
+fn find_word_boundary(line: &str, start: usize, end: usize) -> bool {
+    let before_ok = start == 0
+        || !line[..start]
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let after_ok = end >= line.len()
+        || !line[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+    before_ok && after_ok
+}
+
+fn find_regex_line(
+    line: &str,
+    re: &regex_lite::Regex,
+    whole_word: bool,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for m in re.find_iter(line) {
+        if m.start() == m.end() || (whole_word && !find_word_boundary(line, m.start(), m.end())) {
+            continue;
+        }
+        let start = line[..m.start()].chars().count();
+        let end = line[..m.end()].chars().count();
+        out.push((start, end));
+    }
+    out
+}
+
 fn find_matches(buffer: &Buffer, view: &mut ViewState) -> Vec<(Pos, Pos)> {
     if view.find_query.is_empty() {
         view.find_matches.clear();
         view.find_rev = buffer.rev;
         view.find_query_cache.clear();
+        view.find_error = None;
         return Vec::new();
     }
     if view.find_rev != buffer.rev
         || view.find_query_cache != view.find_query
         || view.find_case_cache != view.find_case
+        || view.find_whole_cache != view.find_whole_word
+        || view.find_regex_cache != view.find_regex
         || view.find_scope_cache != view.find_scope
     {
         let mut matches = Vec::new();
-        for (line, text) in buffer.lines.iter().enumerate() {
-            for (start, end) in crate::fs_ops::find_in_line(text, &view.find_query, view.find_case)
+        view.find_error = None;
+        let regex = if view.find_regex {
+            match regex_lite::RegexBuilder::new(&view.find_query)
+                .case_insensitive(!view.find_case)
+                .build()
             {
-                let found = (Pos::new(line, start), Pos::new(line, end));
-                if let Some((lo, hi)) = view.find_scope {
-                    if found.0 < lo || found.1 > hi {
-                        continue;
-                    }
+                Ok(re) => Some(re),
+                Err(err) => {
+                    view.find_error = Some(format!("Invalid pattern: {err}"));
+                    None
                 }
-                matches.push(found);
+            }
+        } else {
+            None
+        };
+        if !view.find_regex || regex.is_some() {
+            for (line, text) in buffer.lines.iter().enumerate() {
+                let hits = if let Some(re) = &regex {
+                    find_regex_line(text, re, view.find_whole_word)
+                } else {
+                    crate::fs_ops::find_in_line_opt(
+                        text,
+                        &view.find_query,
+                        view.find_case,
+                        view.find_whole_word,
+                    )
+                };
+                for (start, end) in hits {
+                    let found = (Pos::new(line, start), Pos::new(line, end));
+                    if let Some((lo, hi)) = view.find_scope {
+                        if found.0 < lo || found.1 > hi {
+                            continue;
+                        }
+                    }
+                    matches.push(found);
+                }
             }
         }
         view.find_matches = matches;
         view.find_rev = buffer.rev;
         view.find_query_cache = view.find_query.clone();
         view.find_case_cache = view.find_case;
+        view.find_whole_cache = view.find_whole_word;
+        view.find_regex_cache = view.find_regex;
         view.find_scope_cache = view.find_scope;
         view.find_index = view
             .find_index
             .min(view.find_matches.len().saturating_sub(1));
     }
     view.find_matches.clone()
+}
+
+fn regex_expanded_replacement(view: &ViewState, matched: &str, replacement: &str) -> String {
+    if !view.find_regex {
+        return replacement.to_string();
+    }
+    let Ok(re) = regex_lite::RegexBuilder::new(&view.find_query)
+        .case_insensitive(!view.find_case)
+        .build()
+    else {
+        return replacement.to_string();
+    };
+    let Some(caps) = re.captures(matched) else {
+        return replacement.to_string();
+    };
+    let mut out = String::new();
+    caps.expand(replacement, &mut out);
+    out
+}
+
+fn replace_find_matches(
+    buffer: &mut Buffer,
+    view: &ViewState,
+    ranges: &[(Pos, Pos)],
+    replacement: &str,
+) {
+    if !view.find_regex {
+        buffer.replace_ranges(ranges, replacement);
+        return;
+    }
+    for &(start, end) in ranges.iter().rev() {
+        let line_text = buffer.line(start.line).to_string();
+        let bstart = crate::util::byte_of_char(&line_text, start.col);
+        let bend = crate::util::byte_of_char(&line_text, end.col);
+        if bstart > bend || bend > line_text.len() {
+            continue;
+        }
+        let matched = &line_text[bstart..bend];
+        let expanded = regex_expanded_replacement(view, matched, replacement);
+        buffer.replace_ranges(&[(start, end)], &expanded);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4006,7 +4405,7 @@ fn find_bar(
 ) {
     let OpenFile { buffer, view, .. } = file;
     let id = ui.scope_id().with("findbar");
-    let width = 436.0;
+    let width = 480.0;
     let pos = pos2(text_rect.right() - width - 12.0, rect.top() + 8.0);
     let mut navigate = 0i32;
     let mut close = false;
@@ -4082,6 +4481,37 @@ fn find_bar(
                         if case.clicked() {
                             view.find_case = !view.find_case;
                         }
+                        let whole = ui
+                            .add(
+                                egui::Button::new(RichText::new("ab").size(11.0).color(
+                                    if view.find_whole_word {
+                                        theme.accent
+                                    } else {
+                                        theme.text_faint
+                                    },
+                                ))
+                                .frame(false),
+                            )
+                            .on_hover_text("Match whole word");
+                        if whole.clicked() {
+                            view.find_whole_word = !view.find_whole_word;
+                        }
+                        let regex = ui
+                            .add(
+                                egui::Button::new(RichText::new(".*").size(11.0).color(
+                                    if view.find_regex {
+                                        theme.accent
+                                    } else {
+                                        theme.text_faint
+                                    },
+                                ))
+                                .frame(false),
+                            )
+                            .on_hover_text("Use regular expression");
+                        if regex.clicked() {
+                            view.find_regex = !view.find_regex;
+                            view.find_error = None;
+                        }
                         if has_selection || view.find_in_selection {
                             let scope = ui
                                 .add(
@@ -4135,6 +4565,10 @@ fn find_bar(
                             close = true;
                         }
                     });
+                    if let Some(err) = &view.find_error {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(err).size(10.5).color(theme.red));
+                    }
                     if view.replace_open {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
@@ -4187,12 +4621,12 @@ fn find_bar(
     }
     if replace_one {
         if let Some(&m) = view.find_matches.get(view.find_index) {
-            buffer.replace_ranges(&[m], &view.replace_text);
+            replace_find_matches(buffer, view, &[m], &view.replace_text);
         }
     }
     if replace_all && !view.find_matches.is_empty() {
         let all = view.find_matches.clone();
-        buffer.replace_ranges(&all, &view.replace_text);
+        replace_find_matches(buffer, view, &all, &view.replace_text);
     }
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         view.find_open = false;
@@ -4290,6 +4724,58 @@ fn bracket_pair(buffer: &Buffer, line: usize, col: usize) -> Option<(Pos, Pos)> 
         }
     }
     None
+}
+
+const PILL_H: f32 = 15.0;
+
+/// Label on a collapsed line: how many lines the fold hides.
+fn fold_pill_label(hidden: usize) -> String {
+    format!("⋯ {hidden} {}", if hidden == 1 { "line" } else { "lines" })
+}
+
+fn fold_pill_size(painter: &egui::Painter, hidden: usize, font_size: f32) -> egui::Vec2 {
+    let font = theme::mono_font((font_size - 1.5).max(8.0));
+    let galley = painter.layout_no_wrap(fold_pill_label(hidden), font, Color32::PLACEHOLDER);
+    vec2(galley.size().x + 12.0, PILL_H)
+}
+
+/// Rect of the `⋯ N lines` pill that sits after the line's text. `end` is the
+/// top-right corner of the code text on the folded row.
+fn fold_pill_rect(end: egui::Pos2, row_h: f32, size: egui::Vec2) -> Rect {
+    Rect::from_min_size(
+        pos2(end.x + 6.0, end.y + (row_h - size.y) * 0.5),
+        vec2(size.x, size.y.min(row_h)),
+    )
+}
+
+fn paint_fold_pill(
+    painter: &egui::Painter,
+    end: egui::Pos2,
+    row_h: f32,
+    hidden: usize,
+    font_size: f32,
+    theme: &Theme,
+) -> Rect {
+    let font = theme::mono_font((font_size - 1.5).max(8.0));
+    let galley = painter.layout_no_wrap(fold_pill_label(hidden), font, theme.text_dim);
+    let size = vec2(galley.size().x + 12.0, PILL_H);
+    let rect = fold_pill_rect(end, row_h, size);
+    painter.rect_filled(rect, CornerRadius::same(3), theme.surface_hi);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, theme.border_strong),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        theme.text_dim,
+    );
+    rect
 }
 
 fn char_map(chars: &[char], tab: usize) -> Vec<usize> {
@@ -4654,6 +5140,7 @@ target column",
             command: None,
             selection_action: None,
             run_test: None,
+            toggle_breakpoint: None,
             ghost_done: false,
         };
         let mut frame = ctx.run_ui(raw(events), |ui| {
@@ -4682,6 +5169,8 @@ target column",
             sticky: 0,
             indent: None,
             problems: Vec::new(),
+            breakpoints: Vec::new(),
+            execution_line: None,
         }
     }
 
@@ -5334,6 +5823,39 @@ target column",
     }
 
     #[test]
+    fn find_respects_case_whole_word_and_regex_toggles() {
+        let b = Buffer::from_text(None, "Cat cat cats\ncat_cat");
+        let mut view = ViewState::default();
+        view.find_query = "cat".into();
+        assert_eq!(find_matches(&b, &mut view).len(), 5);
+        view.find_case = true;
+        assert_eq!(find_matches(&b, &mut view).len(), 4);
+        view.find_case = false;
+        view.find_whole_word = true;
+        assert_eq!(find_matches(&b, &mut view).len(), 2);
+        view.find_whole_word = false;
+        view.find_regex = true;
+        view.find_query = "c.t".into();
+        assert_eq!(find_matches(&b, &mut view).len(), 5);
+        view.find_query = "(".into();
+        assert!(find_matches(&b, &mut view).is_empty());
+        assert!(view.find_error.is_some(), "invalid regex reports an error");
+        assert!(view.find_error.as_deref().unwrap().contains("Invalid pattern"));
+    }
+
+    #[test]
+    fn regex_replace_expands_captures_in_the_active_file() {
+        let mut b = Buffer::from_text(None, "x=1\ny=2");
+        let mut view = ViewState::default();
+        view.find_query = r"(\w)=(\d)".into();
+        view.find_regex = true;
+        let ranges = find_matches(&b, &mut view);
+        assert_eq!(ranges.len(), 2);
+        replace_find_matches(&mut b, &view, &ranges, "$2=$1");
+        assert_eq!(b.text(), "1=x\n2=y");
+    }
+
+    #[test]
     fn find_in_selection_restricts_matches_and_replace_to_the_selected_range() {
         let mut b = Buffer::from_text(None, "id id id\nid\nid id");
         let mut view = ViewState::default();
@@ -5452,8 +5974,98 @@ target column",
         again.restore(&saved);
         assert!(again.is_folded(0));
         assert!(again.hidden(2));
-        assert!(!again.hidden(4));
-        assert_eq!(again.total_rows(), 3);
+        assert!(
+            again.hidden(4),
+            "the closing brace folds with the rest of the brace block"
+        );
+        assert_eq!(again.hidden_count(0), 4);
+        assert_eq!(again.hiding_fold(3), Some(0));
+        assert_eq!(again.total_rows(), 2);
+    }
+
+    #[test]
+    fn fold_keys_collapse_and_expand_the_block_at_the_caret() {
+        let mut buffer = Buffer::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn outer() {\n    if a {\n        b();\n    }\n}\n",
+        );
+        let mut view = ViewState::default();
+        view.folds.ensure(&buffer);
+        buffer.set_cursor(Pos::new(2, 4), false);
+        let mods = egui::Modifiers {
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+        run_keys(
+            &mut buffer,
+            &mut view,
+            vec![egui::Event::Key {
+                key: Key::OpenBracket,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }],
+        );
+        assert!(
+            view.folds.is_folded(1),
+            "Ctrl+Shift+[ folds the innermost block around the caret"
+        );
+        assert!(view.folds.hidden(2));
+        run_keys(
+            &mut buffer,
+            &mut view,
+            vec![egui::Event::Key {
+                key: Key::CloseBracket,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }],
+        );
+        assert!(
+            !view.folds.is_folded(1),
+            "Ctrl+Shift+] unfolds the block around the caret"
+        );
+        assert!(!view.folds.hidden(2));
+    }
+
+    #[test]
+    fn brace_folds_follow_matching_braces_not_indentation() {
+        let buffer = Buffer::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn odd() {\n  let a = 1;\n        let b = 2;\n}\nafter();\n",
+        );
+        let mut folds = FoldState::default();
+        folds.ensure(&buffer);
+        assert_eq!(folds.fold_at(0), Some((0, 3)));
+        folds.toggle(0);
+        assert!(folds.hidden(1));
+        assert!(folds.hidden(3));
+        assert!(!folds.hidden(4));
+    }
+
+    #[test]
+    fn bracket_colors_come_from_the_theme() {
+        let theme = crate::theme::DARK;
+        let colors: Vec<Color32> = (0..4).map(|d| bracket_color(&theme, d)).collect();
+        for i in 0..colors.len() {
+            for j in i + 1..colors.len() {
+                assert_ne!(colors[i], colors[j], "depth {i} and {j} share a colour");
+            }
+        }
+        assert_eq!(bracket_color(&theme, 4), colors[0], "colours cycle");
+        assert_eq!(
+            bracket_color(&crate::theme::LIGHT, 0),
+            crate::theme::LIGHT.syn_num
+        );
+    }
+
+    #[test]
+    fn fold_pill_label_names_the_hidden_count() {
+        assert_eq!(fold_pill_label(1), "⋯ 1 line");
+        assert_eq!(fold_pill_label(4), "⋯ 4 lines");
     }
 
     fn rows_of(galley: &egui::Galley) -> Vec<String> {

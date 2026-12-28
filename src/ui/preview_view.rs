@@ -71,6 +71,7 @@ pub fn split(area: Rect) -> Split {
 
 pub struct PreviewOutput {
     pub close: bool,
+    pub open_link: Option<crate::links::LinkTarget>,
 }
 
 /// Draw the preview into `ui` (which should own the preview half of the
@@ -84,7 +85,10 @@ pub fn show(
 ) -> PreviewOutput {
     let rect = ui.max_rect();
     ui.painter().rect_filled(rect, 0.0, theme.panel);
-    let mut out = PreviewOutput { close: false };
+    let mut out = PreviewOutput {
+        close: false,
+        open_link: None,
+    };
 
     let header = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + HEADER_H));
     ui.painter().line_segment(
@@ -159,6 +163,7 @@ pub fn show(
         return out;
     }
     let wrap_w = (body.width() - 2.0 * BODY_PAD as f32).max(120.0);
+    let mut clicked = None;
     crate::ui::vscroll(body_ui, "preview-scroll")
         .auto_shrink([false, false])
         .show(body_ui, |ui| {
@@ -172,9 +177,12 @@ pub fn show(
                 })
                 .show(ui, |ui| {
                     ui.set_width(wrap_w);
-                    markdown::render(ui, text, theme, 13.0, wrap_w);
+                    if let Some(target) = markdown::render(ui, text, theme, 13.0, wrap_w) {
+                        clicked = Some(target);
+                    }
                 });
         });
+    out.open_link = clicked;
     out
 }
 

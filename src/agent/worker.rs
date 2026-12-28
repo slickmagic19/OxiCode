@@ -440,11 +440,13 @@ impl Worker {
                 }
             }
             Ev::Error(text) => {
+                crate::logging::error(format!("Agent error: {text}"));
                 let _ = self
                     .notices
                     .send(crate::notify::Notice::Failure(text.clone()));
             }
             Ev::RunFailed { message, .. } => {
+                crate::logging::error(format!("Agent run failed: {message}"));
                 let _ = self
                     .notices
                     .send(crate::notify::Notice::Failure(message.clone()));

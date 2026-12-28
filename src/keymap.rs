@@ -13,6 +13,11 @@ pub struct Chord {
     pub shift: bool,
     pub alt: bool,
     pub key: Key,
+    /// For a two-chord sequence like `Ctrl+K V`, the chord that opens it.
+    pub prefix_ctrl: bool,
+    pub prefix_shift: bool,
+    pub prefix_alt: bool,
+    pub prefix_key: Option<Key>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +62,13 @@ pub const ACTIONS: &[Action] = &[
         desc: "Find text across every file in the folder.",
         category: "Navigation",
         default: "Ctrl+Shift+F",
+    },
+    Action {
+        id: "open_recent",
+        title: "Open Recent Workspace",
+        desc: "Switch to or remove a recently opened workspace.",
+        category: "Navigation",
+        default: "Ctrl+Alt+O",
     },
     Action {
         id: "go_to_symbol",
@@ -130,6 +142,13 @@ pub const ACTIONS: &[Action] = &[
         default: "Ctrl+W",
     },
     Action {
+        id: "close_all_tabs",
+        title: "Close All Editors",
+        desc: "Close every open editor tab.",
+        category: "Files",
+        default: "Ctrl+K W",
+    },
+    Action {
         id: "reopen_closed",
         title: "Reopen Closed Tab",
         desc: "Bring back the last closed editor tab.",
@@ -149,6 +168,20 @@ pub const ACTIONS: &[Action] = &[
         desc: "Pick another workspace folder.",
         category: "Files",
         default: "Ctrl+O",
+    },
+    Action {
+        id: "open_trash",
+        title: "Open Trash",
+        desc: "Browse deleted files and restore them.",
+        category: "Files",
+        default: "Ctrl+Alt+T",
+    },
+    Action {
+        id: "file_history",
+        title: "File History",
+        desc: "Browse and restore earlier saves of the active file.",
+        category: "Files",
+        default: "Ctrl+Alt+H",
     },
     Action {
         id: "split_editor",
@@ -172,6 +205,90 @@ pub const ACTIONS: &[Action] = &[
         category: "Editing",
         default: "Alt+Shift+F",
     },
+    Action {
+        id: "find_in_file",
+        title: "Find in File",
+        desc: "Open the find bar for the active editor.",
+        category: "Editing",
+        default: "Ctrl+F",
+    },
+    Action {
+        id: "replace_in_file",
+        title: "Replace in File",
+        desc: "Open find and replace for the active editor.",
+        category: "Editing",
+        default: "Ctrl+H",
+    },
+    Action {
+        id: "toggle_comment",
+        title: "Toggle Comment",
+        desc: "Comment or uncomment the selected lines.",
+        category: "Editing",
+        default: "Ctrl+/",
+    },
+    Action {
+        id: "comment_lines",
+        title: "Comment Lines",
+        desc: "Add line comments to the selected lines.",
+        category: "Editing",
+        default: "Ctrl+K Ctrl+C",
+    },
+    Action {
+        id: "uncomment_lines",
+        title: "Uncomment Lines",
+        desc: "Remove line comments from the selected lines.",
+        category: "Editing",
+        default: "Ctrl+K Ctrl+U",
+    },
+    Action {
+        id: "trim_whitespace",
+        title: "Trim Trailing Whitespace",
+        desc: "Remove trailing spaces from every line.",
+        category: "Editing",
+        default: "Ctrl+K Ctrl+X",
+    },
+    Action {
+        id: "fold_region",
+        title: "Fold Region",
+        desc: "Collapse the region at the caret.",
+        category: "Editing",
+        default: "Ctrl+Shift+[",
+    },
+    Action {
+        id: "unfold_region",
+        title: "Unfold Region",
+        desc: "Expand the collapsed region at the caret.",
+        category: "Editing",
+        default: "Ctrl+Shift+]",
+    },
+    Action {
+        id: "fold_all",
+        title: "Fold All",
+        desc: "Collapse every foldable region in the file.",
+        category: "Editing",
+        default: "Ctrl+K Ctrl+0",
+    },
+    Action {
+        id: "unfold_all",
+        title: "Unfold All",
+        desc: "Expand every collapsed region in the file.",
+        category: "Editing",
+        default: "Ctrl+K Ctrl+J",
+    },
+    Action {
+        id: "toggle_ghost_text",
+        title: "Toggle Ghost-Text Completion",
+        desc: "Show or hide inline AI completions.",
+        category: "Editing",
+        default: "Ctrl+Alt+G",
+    },
+    Action {
+        id: "suggest_completion",
+        title: "Suggest Completion",
+        desc: "Request an inline completion at the caret.",
+        category: "Editing",
+        default: "Alt+\\",
+    },
     // View
     Action {
         id: "toggle_terminal",
@@ -179,6 +296,13 @@ pub const ACTIONS: &[Action] = &[
         desc: "Show or hide the integrated terminal.",
         category: "View",
         default: "Ctrl+`",
+    },
+    Action {
+        id: "split_terminal",
+        title: "Split Terminal",
+        desc: "Show the terminal in two panes, each with its own shell tabs.",
+        category: "View",
+        default: "Ctrl+Shift+5",
     },
     Action {
         id: "toggle_sidebar",
@@ -229,6 +353,13 @@ pub const ACTIONS: &[Action] = &[
         category: "View",
         default: "Ctrl+0",
     },
+    Action {
+        id: "markdown_preview",
+        title: "Markdown Preview",
+        desc: "Toggle the side-by-side Markdown preview.",
+        category: "View",
+        default: "Ctrl+K V",
+    },
     // Panels
     Action {
         id: "explorer",
@@ -273,10 +404,252 @@ pub const ACTIONS: &[Action] = &[
         category: "Tabs",
         default: "Ctrl+Shift+Tab",
     },
+    // Code intelligence
+    Action {
+        id: "show_hover",
+        title: "Show Hover",
+        desc: "Show the hover docs for the symbol at the caret.",
+        category: "Code Intelligence",
+        default: "Ctrl+I",
+    },
+    Action {
+        id: "rename_symbol",
+        title: "Rename Symbol",
+        desc: "Rename the symbol at the caret with a preview.",
+        category: "Code Intelligence",
+        default: "F2",
+    },
+    Action {
+        id: "quick_fix",
+        title: "Quick Fix",
+        desc: "Apply a code action for the diagnostic at the caret.",
+        category: "Code Intelligence",
+        default: "Ctrl+.",
+    },
+    Action {
+        id: "signature_help",
+        title: "Signature Help",
+        desc: "Show the call signature for the call at the caret.",
+        category: "Code Intelligence",
+        default: "Ctrl+Shift+Space",
+    },
+    // Agent
+    Action {
+        id: "toggle_full_auto",
+        title: "Toggle Full Auto Approvals",
+        desc: "Approve agent tool calls automatically.",
+        category: "Agent",
+        default: "Ctrl+Alt+A",
+    },
+    Action {
+        id: "new_session",
+        title: "New Agent Session",
+        desc: "Start a fresh agent chat.",
+        category: "Agent",
+        default: "Ctrl+Alt+N",
+    },
+    Action {
+        id: "refresh_agent",
+        title: "Refresh Agent",
+        desc: "Reload models and agent state.",
+        category: "Agent",
+        default: "Ctrl+Alt+R",
+    },
+    Action {
+        id: "restart_agent",
+        title: "Restart Kilo Kernel",
+        desc: "Restart the agent backend process.",
+        category: "Agent",
+        default: "Ctrl+Alt+Shift+K",
+    },
+    // Extras wired to palette commands
+    Action {
+        id: "format_selection",
+        title: "Format Selection",
+        desc: "Format the selected code with the language formatter.",
+        category: "Editor",
+        default: "Ctrl+K Ctrl+F",
+    },
+    Action {
+        id: "run_lint",
+        title: "Lint Workspace",
+        desc: "Lint the workspace and show problems.",
+        category: "Testing",
+        default: "Ctrl+Shift+L",
+    },
+    Action {
+        id: "find_in_terminal",
+        title: "Find in Terminal",
+        desc: "Search the focused terminal scrollback.",
+        category: "Terminal",
+        default: "Ctrl+Shift+K",
+    },
+    Action {
+        id: "toggle_inline_changes",
+        title: "Toggle Inline Changes",
+        desc: "Show or hide working-tree diff markers in the editor.",
+        category: "Git",
+        default: "Ctrl+Alt+I",
+    },
+    Action {
+        id: "stash_changes",
+        title: "Stash Changes",
+        desc: "Stash the working tree changes.",
+        category: "Git",
+        default: "Ctrl+Shift+Alt+S",
+    },
+    Action {
+        id: "pop_stash",
+        title: "Pop Latest Stash",
+        desc: "Restore the latest stash.",
+        category: "Git",
+        default: "Ctrl+Shift+Alt+P",
+    },
+    Action {
+        id: "debug_step_into",
+        title: "Step Into",
+        desc: "Step into the call on the current line.",
+        category: "Debug",
+        default: "Ctrl+F11",
+    },
+    Action {
+        id: "debug_pause",
+        title: "Pause Debugger",
+        desc: "Pause the running debuggee.",
+        category: "Debug",
+        default: "Ctrl+Shift+F5",
+    },
+    Action {
+        id: "manage_prompt_templates",
+        title: "Manage Prompt Templates",
+        desc: "Create and edit agent prompt templates.",
+        category: "Agent",
+        default: "Ctrl+Alt+P",
+    },
+    // Testing
+    Action {
+        id: "run_test_at_cursor",
+        title: "Run Test at Cursor",
+        desc: "Run the test under the caret.",
+        category: "Testing",
+        default: "Ctrl+Shift+R",
+    },
+    Action {
+        id: "run_all_tests",
+        title: "Run All Tests",
+        desc: "Run the workspace test suite.",
+        category: "Testing",
+        default: "Ctrl+Shift+Alt+R",
+    },
+    // Debug
+    Action {
+        id: "toggle_breakpoint",
+        title: "Toggle Breakpoint",
+        desc: "Add or remove a breakpoint on the caret line.",
+        category: "Debug",
+        default: "F9",
+    },
+    Action {
+        id: "debug_start",
+        title: "Start / Continue Debugging",
+        desc: "Start debugging, or continue to the next breakpoint.",
+        category: "Debug",
+        default: "F5",
+    },
+    Action {
+        id: "debug_step_over",
+        title: "Step Over",
+        desc: "Run the current line and stop on the next one.",
+        category: "Debug",
+        default: "F10",
+    },
+    Action {
+        id: "debug_step_out",
+        title: "Step Out",
+        desc: "Run until the current function returns.",
+        category: "Debug",
+        default: "Shift+F11",
+    },
+    Action {
+        id: "debug_stop",
+        title: "Stop Debugging",
+        desc: "Disconnect from the debugger and end the session.",
+        category: "Debug",
+        default: "Shift+F5",
+    },
 ];
 
 pub fn action(id: &str) -> Option<&'static Action> {
     ACTIONS.iter().find(|action| action.id == id)
+}
+
+/// The keymap action backing each command palette command.
+pub fn action_id_for_command(cmd: crate::ui::palette::Command) -> &'static str {
+    use crate::ui::palette::Command as C;
+    match cmd {
+        C::OpenFolder => "open_folder",
+        C::OpenRecentWorkspace => "open_recent",
+        C::Save => "save",
+        C::SaveAll => "save_all",
+        C::ReopenTab => "reopen_closed",
+        C::CloseTab => "close_tab",
+        C::CloseAllTabs => "close_all_tabs",
+        C::GotoLine => "go_to_line",
+        C::GotoSymbol => "go_to_symbol",
+        C::GotoDefinition => "goto_definition",
+        C::FindReferences => "find_references",
+        C::ShowHover => "show_hover",
+        C::RenameSymbol => "rename_symbol",
+        C::QuickFix => "quick_fix",
+        C::SignatureHelp => "signature_help",
+        C::FormatDocument => "format_document",
+        C::FindInFile => "find_in_file",
+        C::ReplaceInFile => "replace_in_file",
+        C::ToggleComment => "toggle_comment",
+        C::CommentLines => "comment_lines",
+        C::UncommentLines => "uncomment_lines",
+        C::TrimWhitespace => "trim_whitespace",
+        C::FoldRegion => "fold_region",
+        C::UnfoldRegion => "unfold_region",
+        C::FoldAll => "fold_all",
+        C::UnfoldAll => "unfold_all",
+        C::SplitEditor => "split_editor",
+        C::GoToNextEditor => "next_tab",
+        C::GoToPreviousEditor => "prev_tab",
+        C::ShowGit => "git_view",
+        C::ToggleTerminal => "toggle_terminal",
+        C::ToggleWrap => "word_wrap",
+        C::MarkdownPreview => "markdown_preview",
+        C::ToggleSidebar => "toggle_sidebar",
+        C::ToggleAgent => "toggle_agent",
+        C::ToggleFullAuto => "toggle_full_auto",
+        C::NewSession => "new_session",
+        C::RefreshAgent => "refresh_agent",
+        C::RestartAgent => "restart_agent",
+        C::Settings => "settings",
+        C::OpenTrash => "open_trash",
+        C::FileHistory => "file_history",
+        C::RunTestAtCursor => "run_test_at_cursor",
+        C::RunAllTests => "run_all_tests",
+        C::ToggleGhostText => "toggle_ghost_text",
+        C::SuggestCompletion => "suggest_completion",
+        C::FormatSelection => "format_selection",
+        C::RunLint => "run_lint",
+        C::SplitTerminal => "split_terminal",
+        C::FindInTerminal => "find_in_terminal",
+        C::ToggleInlineChanges => "toggle_inline_changes",
+        C::StashChanges => "stash_changes",
+        C::PopStash => "pop_stash",
+        C::DebugStart => "debug_start",
+        C::DebugContinue => "debug_start",
+        C::DebugStepOver => "debug_step_over",
+        C::DebugStepInto => "debug_step_into",
+        C::DebugStepOut => "debug_step_out",
+        C::DebugPause => "debug_pause",
+        C::DebugStop => "debug_stop",
+        C::ToggleBreakpoint => "toggle_breakpoint",
+        C::ManagePromptTemplates => "manage_prompt_templates",
+    }
 }
 
 fn default_chord(action: &Action) -> Chord {
@@ -315,7 +688,8 @@ pub fn conflicts(settings: &Settings, id: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// Parse `Ctrl+Shift+K` into a chord. Modifier names are case-insensitive;
+/// Parse `Ctrl+Shift+K` into a chord, or a two-step sequence like
+/// `Ctrl+K V` into a prefixed chord. Modifier names are case-insensitive;
 /// the final token is the key (`A`-`Z`, `0`-`9`, `F1`-`F12`, `Backtick`,
 /// `Backslash`, `Comma`, `=` and the like).
 pub fn parse_chord(text: &str) -> Option<Chord> {
@@ -323,9 +697,36 @@ pub fn parse_chord(text: &str) -> Option<Chord> {
     if trimmed.is_empty() {
         return None;
     }
+    let segments: Vec<&str> = trimmed.split_whitespace().collect();
+    if segments.len() == 2 {
+        let first = parse_single_chord(segments[0])?;
+        if first.prefix_key.is_some() {
+            return None;
+        }
+        let mut second = parse_single_chord(segments[1])?;
+        if second.prefix_key.is_some() {
+            return None;
+        }
+        second.prefix_ctrl = first.ctrl;
+        second.prefix_shift = first.shift;
+        second.prefix_alt = first.alt;
+        second.prefix_key = Some(first.key);
+        return Some(second);
+    }
+    if segments.len() > 2 {
+        return None;
+    }
+    parse_single_chord(trimmed)
+}
+
+fn parse_single_chord(text: &str) -> Option<Chord> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
     // `Ctrl++` cannot be split on `+` as-is: the key is a literal plus.
     if let Some(head) = trimmed.strip_suffix("++") {
-        let mut chord = parse_chord(head)?;
+        let mut chord = parse_single_chord(head)?;
         chord.key = Key::Equals;
         return Some(chord);
     }
@@ -352,22 +753,41 @@ pub fn parse_chord(text: &str) -> Option<Chord> {
         shift,
         alt,
         key,
+        prefix_ctrl: false,
+        prefix_shift: false,
+        prefix_alt: false,
+        prefix_key: None,
     })
 }
 
-pub fn format_chord(chord: &Chord) -> String {
+fn format_single(ctrl: bool, shift: bool, alt: bool, key: Key) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if chord.ctrl {
+    if ctrl {
         parts.push("Ctrl".into());
     }
-    if chord.shift {
+    if shift {
         parts.push("Shift".into());
     }
-    if chord.alt {
+    if alt {
         parts.push("Alt".into());
     }
-    parts.push(key_name(chord.key).to_string());
+    parts.push(key_name(key).to_string());
     parts.join("+")
+}
+
+pub fn format_chord(chord: &Chord) -> String {
+    let tail = format_single(chord.ctrl, chord.shift, chord.alt, chord.key);
+    if let Some(prefix_key) = chord.prefix_key {
+        let head = format_single(
+            chord.prefix_ctrl,
+            chord.prefix_shift,
+            chord.prefix_alt,
+            prefix_key,
+        );
+        format!("{head} {tail}")
+    } else {
+        tail
+    }
 }
 
 /// Build a chord from an egui key event's modifiers and key.
@@ -377,6 +797,10 @@ pub fn chord_from_event(modifiers: &Modifiers, key: Key) -> Chord {
         shift: modifiers.shift,
         alt: modifiers.alt,
         key,
+        prefix_ctrl: false,
+        prefix_shift: false,
+        prefix_alt: false,
+        prefix_key: None,
     }
 }
 
@@ -576,7 +1000,11 @@ pub fn key_name(key: Key) -> &'static str {
 
 impl Chord {
     pub fn matches(&self, ctrl: bool, shift: bool, alt: bool, key: Key) -> bool {
-        self.ctrl == ctrl && self.shift == shift && self.alt == alt && key_matches(self.key, key)
+        self.prefix_key.is_none()
+            && self.ctrl == ctrl
+            && self.shift == shift
+            && self.alt == alt
+            && key_matches(self.key, key)
     }
 
     fn matches_pressed(&self, pressed: impl Fn(Key) -> bool) -> bool {
@@ -623,7 +1051,8 @@ impl Keymap {
     ) -> bool {
         match self.chords.get(id) {
             Some(chord) => {
-                chord.ctrl == ctrl
+                chord.prefix_key.is_none()
+                    && chord.ctrl == ctrl
                     && chord.shift == shift
                     && chord.alt == alt
                     && chord.matches_pressed(pressed)
@@ -728,6 +1157,34 @@ mod tests {
         let save = action("save").unwrap();
         assert_eq!(chord_text(&settings, save), "Ctrl+S");
         assert!(!is_overridden(&settings, save));
+    }
+
+    #[test]
+    fn sequences_parse_and_format() {
+        let chord = parse_chord("Ctrl+K V").unwrap();
+        assert!(chord.prefix_key.is_some());
+        assert_eq!(chord.key, Key::V);
+        assert_eq!(format_chord(&chord), "Ctrl+K V");
+        assert_eq!(parse_chord(&format_chord(&chord)), Some(chord));
+        assert!(!chord.matches(false, false, false, Key::V));
+
+        let comment = parse_chord("Ctrl+K Ctrl+C").unwrap();
+        assert_eq!(comment.key, Key::C);
+        assert!(comment.ctrl);
+        assert_eq!(format_chord(&comment), "Ctrl+K Ctrl+C");
+    }
+
+    #[test]
+    fn every_palette_command_has_a_keymap_entry() {
+        for (label, cmd, _) in crate::ui::palette::commands() {
+            let id = action_id_for_command(cmd);
+            assert!(
+                action(id).is_some(),
+                "palette command `{label}` maps to missing keymap action `{id}`"
+            );
+        }
+        let preview = action("markdown_preview").expect("Markdown Preview action");
+        assert_eq!(preview.default, "Ctrl+K V");
     }
 
     #[test]

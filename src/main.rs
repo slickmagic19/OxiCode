@@ -24,6 +24,7 @@ fn main() -> eframe::Result<()> {
         }
         Launch::Editor(_) => {}
     }
+    oxicode::logging::init();
     let settings = oxicode::config::Settings::load();
     let (w, h) = settings
         .window

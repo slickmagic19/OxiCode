@@ -7,6 +7,9 @@ use crate::icons::{self, Icon};
 use crate::theme::Theme;
 use egui::{Color32, CornerRadius, Margin, Sense, Stroke, Ui, Vec2};
 
+/// Token offered in the `@` mention picker that attaches workspace context.
+pub const WORKSPACE_MENTION: &str = "workspace";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Picker {
     Agent,
@@ -68,13 +71,18 @@ pub fn apply_mention(text: &str, start: usize, end: usize, path: &str) -> String
     out
 }
 
-/// Fuzzy match workspace files for the mention picker.
+/// Fuzzy match workspace files for the mention picker, with the `@workspace`
+/// context suggestion alongside them.
 pub fn mention_matches(files: &[String], query: &str, limit: usize) -> Vec<String> {
     let q = query.trim();
     if q.is_empty() {
-        return files.iter().take(limit).cloned().collect();
+        let mut out: Vec<String> = files.iter().take(limit).cloned().collect();
+        if out.len() < limit {
+            out.push(WORKSPACE_MENTION.to_string());
+        }
+        return out;
     }
-    let mut scored: Vec<(i32, &String)> = files
+    let mut scored: Vec<(i32, String)> = files
         .iter()
         .filter_map(|f| {
             let name = f.rsplit('/').next().unwrap_or(f);
@@ -86,15 +94,14 @@ pub fn mention_matches(files: &[String], query: &str, limit: usize) -> Vec<Strin
                 (None, Some(b)) => b,
                 (None, None) => return None,
             };
-            Some((score, f))
+            Some((score, f.clone()))
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, f)| f.clone())
-        .collect()
+    if let Some(score) = crate::util::fuzzy_score(q, WORKSPACE_MENTION) {
+        scored.push((score + 10, WORKSPACE_MENTION.to_string()));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(limit).map(|(_, f)| f).collect()
 }
 
 /// One wrapped row of the prompt, matching the text field's own layout.
@@ -165,7 +172,8 @@ pub fn text_area(
 
 /// Total height the composer needs inside the panel, attachments included.
 pub fn height(ctx: &egui::Context, state: &AgentUi, panel_w: f32) -> f32 {
-    let strip = if state.attachments.is_empty() {
+    let has_ctx = crate::agent::workspace_context::has_workspace_mention(&state.composer);
+    let strip = if state.attachments.is_empty() && !has_ctx {
         0.0
     } else {
         38.0
@@ -192,7 +200,9 @@ pub fn composer(
     let mut top = rect.top() + 6.0;
 
     // Attachment strip, above the card, on the same 14 px grid.
-    if !state.attachments.is_empty() {
+    let workspace_attached =
+        crate::agent::workspace_context::has_workspace_mention(&state.composer);
+    if !state.attachments.is_empty() || workspace_attached {
         let mut remove = None;
         let strip = egui::Rect::from_min_size(
             egui::pos2(rect.left() + 14.0, top),
@@ -204,6 +214,38 @@ pub fn composer(
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         strip_ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        if workspace_attached {
+            let chip = egui::Frame::new()
+                .fill(super::style::tint(theme.surface_hi, theme.accent, 0.18))
+                .stroke(Stroke::new(
+                    1.0,
+                    super::style::tint(theme.border, theme.accent, 0.5),
+                ))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(6, 3))
+                .show(&mut strip_ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        icons::show(ui, Icon::Folder, 13.0, theme.accent);
+                        ui.label(
+                            egui::RichText::new("Workspace context")
+                                .size(11.5)
+                                .color(theme.text),
+                        );
+                        icons::show(ui, Icon::Close, 11.0, theme.text_faint);
+                    });
+                })
+                .response
+                .interact(Sense::click());
+            if chip.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if chip.on_hover_text("Remove @workspace context").clicked() {
+                state.composer =
+                    crate::agent::workspace_context::strip_workspace_mention(&state.composer);
+                state.focus_composer = true;
+            }
+        }
         for (i, a) in state.attachments.iter().enumerate() {
             if attach_chip(&mut strip_ui, a, theme).clicked() {
                 remove = Some(i);
@@ -875,6 +917,11 @@ fn picker(
                                     state.focus_composer = true;
                                     close = true;
                                 }
+                            }
+                            ui.separator();
+                            if row(ui, "Manage templates…", theme).clicked() {
+                                state.templates_open = true;
+                                close = true;
                             }
                         }
                         None => {}
