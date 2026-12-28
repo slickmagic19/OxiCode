@@ -53,6 +53,8 @@ pub enum Command {
     UnfoldAll,
     RunTestAtCursor,
     RunAllTests,
+    OpenTrash,
+    FileHistory,
 }
 
 pub struct PaletteState {
@@ -129,6 +131,8 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Refresh Agent", Command::RefreshAgent, ""),
         ("Restart Kilo Kernel", Command::RestartAgent, ""),
         ("Open Settings", Command::Settings, "Ctrl+,"),
+        ("Open Trash…", Command::OpenTrash, ""),
+        ("File History…", Command::FileHistory, ""),
         (
             "Run Test at Cursor",
             Command::RunTestAtCursor,

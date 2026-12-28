@@ -16,7 +16,7 @@ use egui::{
     pos2, vec2, Align, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Order, RichText,
     Sense, Stroke, Ui, Vec2, ViewportCommand,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,10 @@ pub struct OxiApp {
     palette: PaletteState,
     /// Run Task picker: Cargo, npm and Make tasks from the workspace root.
     task_palette: crate::ui::task_palette::TaskPaletteState,
+    /// Local trash of deleted workspace files, with restore.
+    trash: crate::ui::trash_view::TrashState,
+    /// Per-file local save history of the active file.
+    file_history: crate::ui::history_view::HistoryState,
     /// Side-by-side Markdown preview beside the focused editor (Ctrl+K V).
     preview: crate::ui::preview_view::PreviewState,
     settings_open: bool,
@@ -533,6 +537,8 @@ impl OxiApp {
             checkpoints: crate::checkpoints::Checkpoints::new(),
             palette: PaletteState::default(),
             task_palette: crate::ui::task_palette::TaskPaletteState::default(),
+            trash: crate::ui::trash_view::TrashState::default(),
+            file_history: crate::ui::history_view::HistoryState::default(),
             preview: crate::ui::preview_view::PreviewState::default(),
             settings_open: false,
             api_open: false,
@@ -1666,7 +1672,9 @@ _Exported from OxiCode_
                 file.buffer.replace_all_text(&text);
             }
         }
-        match fs_ops::write_text(&path, &file.buffer.text()) {
+        let text = file.buffer.text();
+        crate::history::snapshot_before_save(&path, &text);
+        match fs_ops::write_text(&path, &text) {
             Ok(()) => {
                 file.buffer.mark_saved();
                 file.disk_mtime = std::fs::metadata(&path)
@@ -1722,6 +1730,91 @@ _Exported from OxiCode_
             }
             Err(e) => self.toast(format!("Revert failed: {e}"), true),
         }
+    }
+
+    fn open_file_history(&mut self) {
+        let Some(path) = self
+            .active
+            .and_then(|idx| self.open.get(idx))
+            .and_then(|file| file.buffer.path.clone())
+        else {
+            self.toast("Open a file to see its local history", true);
+            return;
+        };
+        self.file_history.open(path);
+    }
+
+    /// Reload every open buffer pointing at `path` from `content` and mark it
+    /// saved, so a restored version matches disk without a dirty flag.
+    fn reload_tabs_from_content(&mut self, path: &Path, content: &str) {
+        let mut reloaded = false;
+        let pane_files = self
+            .second
+            .as_mut()
+            .map(|pane| pane.open.iter_mut())
+            .into_iter()
+            .flatten();
+        for file in self.open.iter_mut().chain(pane_files) {
+            if file.buffer.path.as_deref() == Some(path) {
+                file.buffer.reload(content);
+                file.buffer.mark_saved();
+                file.disk_mtime = std::fs::metadata(path)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                file.preview = false;
+                reloaded = true;
+            }
+        }
+        if reloaded {
+            self.refresh_recovery();
+            self.diag_pending = true;
+        }
+    }
+
+    fn trash_modal(&mut self, ctx: &egui::Context) {
+        use crate::ui::trash_view::TrashOutcome;
+        let Some(outcome) =
+            crate::ui::trash_view::show(ctx, &mut self.trash, theme::active())
+        else {
+            return;
+        };
+        if let TrashOutcome::Restored { path, .. } = outcome {
+            let open_paths: Vec<PathBuf> = self
+                .open
+                .iter()
+                .chain(
+                    self.second
+                        .iter()
+                        .flat_map(|pane| pane.open.iter()),
+                )
+                .filter_map(|file| file.buffer.path.clone())
+                .filter(|p| p == &path || p.starts_with(&path))
+                .collect();
+            for open_path in open_paths {
+                if let Ok(text) = std::fs::read_to_string(&open_path) {
+                    self.reload_tabs_from_content(&open_path, &text);
+                }
+            }
+            self.tree.invalidate();
+            self.reindex_workspace();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            self.toast(format!("Restored {name}"), false);
+        }
+    }
+
+    fn history_modal(&mut self, ctx: &egui::Context) {
+        use crate::ui::history_view::HistoryOutcome;
+        let Some(HistoryOutcome::Restored { path, content, .. }) =
+            crate::ui::history_view::show(ctx, &mut self.file_history, theme::active())
+        else {
+            return;
+        };
+        self.reload_tabs_from_content(&path, &content);
+        self.tree.invalidate();
+        self.toast("Restored file version", false);
     }
 
     /// Run the command a live Ctrl+K chord resolved to.
@@ -3198,6 +3291,14 @@ _Exported from OxiCode_
                     }
                     ui.close();
                 }
+                if crate::ui::menu_item(ui, theme, "File History…", "", self.active.is_some()) {
+                    self.open_file_history();
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Open Trash…", "", true) {
+                    self.trash.open();
+                    ui.close();
+                }
                 crate::ui::menu_gap(ui);
                 if crate::ui::menu_item(ui, theme, "Close Editor", "Ctrl+W", self.active.is_some())
                 {
@@ -4144,6 +4245,8 @@ _Exported from OxiCode_
                 );
             }
             C::Settings => self.settings_open = !self.settings_open,
+            C::OpenTrash => self.trash.open(),
+            C::FileHistory => self.open_file_history(),
             C::NewSession => {
                 self.agent_open = true;
                 self.agent_cmd.send(Cmd::NewSession);
@@ -5764,6 +5867,8 @@ _Exported from OxiCode_
                     value: String::new(),
                 });
             }
+            FsAction::FileHistory(path) => self.file_history.open(path),
+            FsAction::OpenTrash => self.trash.open(),
             FsAction::Reveal(path) => {
                 #[cfg(target_os = "windows")]
                 {
@@ -7126,7 +7231,7 @@ _Exported from OxiCode_
                         ui.set_width(width - 32.0);
                         let title = match prompt.kind {
                             PromptKind::Rename => "Rename",
-                            PromptKind::Delete => "Delete",
+                            PromptKind::Delete => "Move to Trash",
                         };
                         ui.label(
                             RichText::new(title)
@@ -7157,9 +7262,9 @@ _Exported from OxiCode_
                             ui.add_space(space::XS);
                             ui.label(
                                 RichText::new(if is_dir {
-                                    "The folder and everything inside it will be removed. This cannot be undone."
+                                    "The folder and everything inside it will be moved to the local Trash, where you can restore it."
                                 } else {
-                                    "This file will be removed. This cannot be undone."
+                                    "This file will be moved to the local Trash, where you can restore it."
                                 })
                                 .size(10.5)
                                 .color(theme::active().text_faint),
@@ -7173,7 +7278,7 @@ _Exported from OxiCode_
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let label = match prompt.kind {
                                     PromptKind::Rename => "Rename",
-                                    PromptKind::Delete => "Delete",
+                                    PromptKind::Delete => "Move to Trash",
                                 };
                                 let fill = if prompt.kind == PromptKind::Delete {
                                     theme::active().red
@@ -7233,8 +7338,8 @@ _Exported from OxiCode_
                             }
                         }
                     }
-                    PromptKind::Delete => match fs_ops::delete_entry(&root, &prompt.target) {
-                        Ok(()) => {
+                    PromptKind::Delete => match fs_ops::trash_entry(&root, &prompt.target) {
+                        Ok(_) => {
                             self.open.retain(|file| {
                                 file.buffer
                                     .path
@@ -7251,7 +7356,7 @@ _Exported from OxiCode_
                             }
                             self.tree.invalidate();
                             self.reindex_workspace();
-                            self.toast(format!("Deleted {name}"), false);
+                            self.toast(format!("Moved {name} to Trash"), false);
                             closed = true;
                         }
                         Err(e) => {
@@ -8224,6 +8329,8 @@ impl eframe::App for OxiApp {
         self.discard_modal(&ctx);
         self.diff_modal(&ctx);
         self.fs_prompt(&ctx);
+        self.trash_modal(&ctx);
+        self.history_modal(&ctx);
         self.toasts(&ctx);
         if self.zen {
             self.zen_chrome(&ctx);

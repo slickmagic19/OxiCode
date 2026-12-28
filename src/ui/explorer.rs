@@ -82,6 +82,8 @@ pub enum FsAction {
     },
     Rename(PathBuf),
     Delete(PathBuf),
+    FileHistory(PathBuf),
+    OpenTrash,
     Duplicate(PathBuf),
     CompareWith(PathBuf),
     Move {
@@ -662,7 +664,11 @@ fn show_entry(
             out = Some(FsAction::CompareWith(entry.path.clone()));
             ui.close();
         }
-        if ui.button("Delete").clicked() {
+        if !entry.is_dir && ui.button("File History…").clicked() {
+            out = Some(FsAction::FileHistory(entry.path.clone()));
+            ui.close();
+        }
+        if ui.button("Move to Trash").clicked() {
             out = Some(FsAction::Delete(entry.path.clone()));
             ui.close();
         }
@@ -682,6 +688,10 @@ fn show_entry(
         }
         if ui.button("Refresh").clicked() {
             out = Some(FsAction::Refresh);
+            ui.close();
+        }
+        if ui.button("Open Trash…").clicked() {
+            out = Some(FsAction::OpenTrash);
             ui.close();
         }
     });
