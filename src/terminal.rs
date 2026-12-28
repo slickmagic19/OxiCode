@@ -158,6 +158,15 @@ impl Terminal {
         }
     }
 
+    /// Append cleaned output straight into the scrollback, as if the shell
+    /// had printed it.
+    pub fn inject_output(&self, text: &str) {
+        if let Ok(mut guard) = self.buffer.lock() {
+            guard.0.push_str(text);
+            guard.1 += 1;
+        }
+    }
+
     pub fn stop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();

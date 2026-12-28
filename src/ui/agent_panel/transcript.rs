@@ -620,7 +620,9 @@ fn user_turn(
                 }
             }
             if !text.trim().is_empty() {
-                crate::ui::markdown::render(ui, &text, theme, 13.0, text_w);
+                if let Some(target) = crate::ui::markdown::render(ui, &text, theme, 13.0, text_w) {
+                    actions.push(AgentAction::OpenLink(target));
+                }
             }
         })
         .response
@@ -706,7 +708,10 @@ fn assistant_turn(
                     if text.trim().is_empty() {
                         continue;
                     }
-                    crate::ui::markdown::render(ui, text, theme, 13.0, width);
+                    if let Some(target) = crate::ui::markdown::render(ui, text, theme, 13.0, width)
+                    {
+                        actions.push(AgentAction::OpenLink(target));
+                    }
                     ui.add_space(6.0);
                 }
             }
@@ -716,7 +721,7 @@ fn assistant_turn(
                     if is_first && !rendered_fold {
                         rendered_fold = true;
                         if let Some(plan) = plan {
-                            worked_row(ui, plan.steps.as_slice(), state, theme, width);
+                            worked_row(ui, plan.steps.as_slice(), state, theme, width, actions);
                         }
                     }
                 } else if let Group::Steps(parts) = group {
@@ -724,7 +729,7 @@ fn assistant_turn(
                         if is_reasoning(part) {
                             reasoning_row(ui, part, idx, state, theme, width);
                         } else {
-                            step_row(ui, part, idx, state, theme, width);
+                            step_row(ui, part, idx, state, theme, width, actions);
                         }
                     }
                 }
@@ -984,24 +989,22 @@ fn ellipsize_measured(ui: &Ui, text: &str, font: egui::FontId, max_w: f32) -> St
 
 /// Wrapped monospaced block that breaks long unbroken tokens (paths, URLs,
 /// base64 arguments) at the available width instead of bleeding sideways.
-fn wrapped_mono(ui: &mut Ui, text: &str, theme: &Theme, max_w: f32) {
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = max_w.max(40.0);
+fn wrapped_mono(
+    ui: &mut Ui,
+    text: &str,
+    theme: &Theme,
+    max_w: f32,
+) -> Option<crate::links::LinkTarget> {
+    let base = egui::TextFormat {
+        font_id: crate::theme::mono_font(10.5),
+        color: theme.text_faint,
+        ..Default::default()
+    };
+    let (mut job, links) = crate::links::linkified_job(text, base, theme.accent, max_w);
     job.wrap.break_anywhere = true;
-    job.append(
-        text,
-        0.0,
-        egui::TextFormat {
-            font_id: crate::theme::mono_font(10.5),
-            color: theme.text_faint,
-            ..Default::default()
-        },
-    );
-    ui.add(
-        egui::Label::new(job)
-            .wrap_mode(egui::TextWrapMode::Wrap)
-            .selectable(true),
-    );
+    let galley = ui.painter().layout_job(job);
+    let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
+    crate::links::overlay_links(ui, resp.rect.min, &galley, &links, theme, "step-link")
 }
 
 fn message_key(msg: &Message, idx: usize) -> String {
@@ -1178,7 +1181,14 @@ fn fold_header(
     resp
 }
 
-fn worked_row(ui: &mut Ui, steps: &[&Part], state: &mut AgentUi, theme: &Theme, width: f32) {
+fn worked_row(
+    ui: &mut Ui,
+    steps: &[&Part],
+    state: &mut AgentUi,
+    theme: &Theme,
+    width: f32,
+    actions: &mut Vec<AgentAction>,
+) {
     let key = "worked".to_string();
     let open = state.open_folds.contains(&key);
     let label = format!(
@@ -1206,7 +1216,7 @@ fn worked_row(ui: &mut Ui, steps: &[&Part], state: &mut AgentUi, theme: &Theme, 
             if is_reasoning(part) {
                 reasoning_row(ui, part, i, state, theme, width - 22.0);
             } else {
-                step_row(ui, part, i, state, theme, width - 22.0);
+                step_row(ui, part, i, state, theme, width - 22.0, actions);
             }
         }
     }
@@ -1383,7 +1393,15 @@ fn reasoning_row(
         });
 }
 
-fn step_row(ui: &mut Ui, part: &Part, idx: usize, state: &mut AgentUi, theme: &Theme, width: f32) {
+fn step_row(
+    ui: &mut Ui,
+    part: &Part,
+    idx: usize,
+    state: &mut AgentUi,
+    theme: &Theme,
+    width: f32,
+    actions: &mut Vec<AgentAction>,
+) {
     let tool = tool_name(part);
     let label = tool_label(&tool);
     let detail = step_detail(part);
@@ -1437,11 +1455,15 @@ fn step_row(ui: &mut Ui, part: &Part, idx: usize, state: &mut AgentUi, theme: &T
                         serde_json::to_string_pretty(&st.input).unwrap_or_default()
                     };
                     if !input.is_empty() {
-                        wrapped_mono(ui, &input, theme, inner_w);
+                        if let Some(target) = wrapped_mono(ui, &input, theme, inner_w) {
+                            actions.push(AgentAction::OpenLink(target));
+                        }
                     }
                     if let Some(out) = st.output.as_ref() {
                         ui.add_space(4.0);
-                        wrapped_mono(ui, out, theme, inner_w);
+                        if let Some(target) = wrapped_mono(ui, out, theme, inner_w) {
+                            actions.push(AgentAction::OpenLink(target));
+                        }
                     }
                 });
         }
@@ -2124,5 +2146,143 @@ Kilo reported: APIError: Invalid API key";
         assert!(!text_rects(&shapes)
             .iter()
             .any(|(t, _)| t.contains("finished without producing any output")));
+    }
+
+    fn link_point_in(
+        shapes: &[egui::epaint::ClippedShape],
+        wanted: &crate::links::LinkTarget,
+    ) -> Option<egui::Pos2> {
+        fn walk(
+            shape: &egui::epaint::Shape,
+            wanted: &crate::links::LinkTarget,
+            found: &mut Option<egui::Pos2>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    let links = crate::links::detect_chars(t.galley.text());
+                    if links.is_empty() {
+                        return;
+                    }
+                    let rects = crate::links::link_rects(&t.galley, t.pos, &links);
+                    for (i, link) in links.iter().enumerate() {
+                        if &link.target == wanted {
+                            if let Some(r) = rects[i].first() {
+                                *found = Some(r.center());
+                            }
+                        }
+                    }
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, wanted, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in shapes {
+            walk(&clipped.shape, wanted, &mut found);
+        }
+        found
+    }
+
+    fn click(at: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn clicking_assistant_prose_link_emits_open_link_action() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        let data = data_with(vec![
+            user("fix it"),
+            assistant(vec![text_part(
+                "Updated src/app.rs:120 and pushed https://example.com/x",
+            )]),
+        ]);
+        let mut state = AgentUi::default();
+        let mut actions = Vec::new();
+        let shapes = run_frame(&ctx, &data, &mut state, 640.0, Vec::new(), &mut actions);
+        let wanted = crate::links::LinkTarget::File {
+            path: "src/app.rs".into(),
+            line: Some(120),
+            col: None,
+        };
+        let at = link_point_in(&shapes, &wanted).expect("prose file ref is laid out");
+        let shapes = run_frame(&ctx, &data, &mut state, 640.0, click(at), &mut actions);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, AgentAction::OpenLink(t) if t == &wanted)),
+            "clicking a file ref in prose emits OpenLink"
+        );
+
+        let url = crate::links::LinkTarget::Url("https://example.com/x".into());
+        let at = link_point_in(&shapes, &url).expect("prose url is laid out");
+        run_frame(&ctx, &data, &mut state, 640.0, click(at), &mut actions);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, AgentAction::OpenLink(t) if t == &url)),
+            "clicking a URL in prose emits OpenLink"
+        );
+    }
+
+    #[test]
+    fn clicking_expanded_step_output_link_emits_open_link_action() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        let data = data_with(vec![
+            user("run it"),
+            assistant(vec![step_part(
+                "call-1",
+                "read",
+                serde_json::json!({"filePath": "src/main.rs"}),
+                Some("note src/main.rs:42 here and https://example.com/y"),
+            )]),
+        ]);
+        let mut state = AgentUi::default();
+        state.open_folds.insert("step:1:call-1".into());
+        let mut actions = Vec::new();
+        let shapes = run_frame(&ctx, &data, &mut state, 640.0, Vec::new(), &mut actions);
+        let wanted = crate::links::LinkTarget::File {
+            path: "src/main.rs".into(),
+            line: Some(42),
+            col: None,
+        };
+        let at = link_point_in(&shapes, &wanted).expect("step output link is laid out");
+        let shapes = run_frame(&ctx, &data, &mut state, 640.0, click(at), &mut actions);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, AgentAction::OpenLink(t) if t == &wanted)),
+            "clicking a file ref in step details emits OpenLink"
+        );
+        let url = crate::links::LinkTarget::Url("https://example.com/y".into());
+        let at = link_point_in(&shapes, &url).expect("step output url is laid out");
+        run_frame(&ctx, &data, &mut state, 640.0, click(at), &mut actions);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, AgentAction::OpenLink(t) if t == &url)),
+            "clicking a URL in step details emits OpenLink"
+        );
     }
 }

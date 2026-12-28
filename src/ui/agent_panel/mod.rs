@@ -396,6 +396,8 @@ pub enum AgentAction {
     KeepAllChanges,
     RejectAllChanges,
     OpenFile(String),
+    /// Open a URL or a file:line link clicked in the transcript.
+    OpenLink(crate::links::LinkTarget),
     /// Restore the files a turn changed to their pre-turn content.
     RevertTurn(u64),
 }

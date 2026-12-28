@@ -255,10 +255,17 @@ fn is_list(block: &Block) -> bool {
     matches!(block, Block::Bullet { .. } | Block::Number { .. })
 }
 
-pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f32) {
+pub fn render(
+    ui: &mut Ui,
+    text: &str,
+    theme: &Theme,
+    base_size: f32,
+    wrap_w: f32,
+) -> Option<crate::links::LinkTarget> {
     let content_w = wrap_w.max(120.0);
     ui.set_max_width(content_w);
     let blocks = parse_blocks(text);
+    let mut clicked: Option<crate::links::LinkTarget> = None;
     for (idx, block) in blocks.iter().enumerate() {
         // Separators hang *between* blocks, never after the last one: a trailing
         // gap would show up as a heavy bottom margin on cards and bubbles.
@@ -278,7 +285,10 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
         }
         match block {
             Block::Paragraph(p) => {
-                render_inline(ui, p, theme, base_size, Color32::TRANSPARENT, wrap_w);
+                let hit = render_inline(ui, p, theme, base_size, Color32::TRANSPARENT, wrap_w);
+                if clicked.is_none() {
+                    clicked = hit;
+                }
             }
             Block::Heading(level, text) => {
                 let size = match level {
@@ -304,6 +314,7 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
                 code_block(ui, lang_name, code, theme, content_w);
             }
             Block::Bullet { indent, text } => {
+                let mut hit = None;
                 ui.horizontal_top(|ui| {
                     ui.add_space(*indent as f32 * 16.0 + 2.0);
                     ui.label(
@@ -317,11 +328,17 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
                     ui.allocate_ui_with_layout(
                         egui::vec2(w, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
-                        |ui| render_inline(ui, text, theme, base_size, Color32::TRANSPARENT, w),
+                        |ui| {
+                            hit = render_inline(ui, text, theme, base_size, Color32::TRANSPARENT, w)
+                        },
                     );
                 });
+                if clicked.is_none() {
+                    clicked = hit;
+                }
             }
             Block::Number { indent, num, text } => {
+                let mut hit = None;
                 ui.horizontal_top(|ui| {
                     ui.add_space(*indent as f32 * 16.0 + 2.0);
                     ui.label(
@@ -335,11 +352,17 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
                     ui.allocate_ui_with_layout(
                         egui::vec2(w, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
-                        |ui| render_inline(ui, text, theme, base_size, Color32::TRANSPARENT, w),
+                        |ui| {
+                            hit = render_inline(ui, text, theme, base_size, Color32::TRANSPARENT, w)
+                        },
                     );
                 });
+                if clicked.is_none() {
+                    clicked = hit;
+                }
             }
             Block::Quote(text) => {
+                let mut hit = None;
                 egui::Frame::new()
                     .fill(Color32::TRANSPARENT)
                     .inner_margin(Margin {
@@ -358,7 +381,7 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
                             CornerRadius::same(1),
                             theme.accent_line,
                         );
-                        render_inline(
+                        hit = render_inline(
                             ui,
                             text,
                             theme,
@@ -367,6 +390,9 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
                             wrap_w - 20.0,
                         );
                     });
+                if clicked.is_none() {
+                    clicked = hit;
+                }
             }
             Block::Table { headers, rows } => {
                 table(ui, headers, rows, theme, wrap_w);
@@ -382,6 +408,7 @@ pub fn render(ui: &mut Ui, text: &str, theme: &Theme, base_size: f32, wrap_w: f3
             }
         }
     }
+    clicked
 }
 
 /// Body prose line height as a multiple of the font size: roomy enough that
@@ -418,7 +445,7 @@ pub fn render_inline(
     base_size: f32,
     background: Color32,
     wrap_w: f32,
-) {
+) -> Option<crate::links::LinkTarget> {
     let runs = parse_inline(text);
     let font = theme::ui_font(base_size);
     let mono = theme::mono_font(base_size - 0.5);
@@ -459,6 +486,7 @@ pub fn render_inline(
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_w.max(80.0);
     let mut code_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut char_links: Vec<crate::links::CharLink> = Vec::new();
     let mut cursor_chars = 0usize;
     for (text, style) in runs {
         if text.is_empty() {
@@ -475,32 +503,62 @@ pub fn render_inline(
         if style == InlineStyle::Code {
             code_ranges.push(cursor_chars..cursor_chars + chars);
         }
-        cursor_chars += chars;
         let line_height = line_height_for(&font_id);
-        job.append(
-            &text,
-            0.0,
-            egui::TextFormat {
-                font_id,
-                color,
-                background: bg,
-                line_height: Some(line_height),
-                italics: style == InlineStyle::Italic,
-                underline: if style == InlineStyle::Link {
-                    Stroke::new(1.0, theme.syn_link)
-                } else {
-                    Stroke::NONE
+        let append = |piece: &str, is_link: bool, job: &mut egui::text::LayoutJob| {
+            let (color, underline) = if is_link {
+                (theme.syn_link, Stroke::new(1.0, theme.syn_link))
+            } else if style == InlineStyle::Link {
+                (color, Stroke::new(1.0, theme.syn_link))
+            } else {
+                (color, Stroke::NONE)
+            };
+            job.append(
+                piece,
+                0.0,
+                egui::TextFormat {
+                    font_id: font_id.clone(),
+                    color,
+                    background: bg,
+                    line_height: Some(line_height),
+                    italics: style == InlineStyle::Italic,
+                    underline,
+                    ..Default::default()
                 },
-                ..Default::default()
-            },
-        );
+            );
+        };
+        let spans = if style == InlineStyle::Link {
+            Vec::new()
+        } else {
+            crate::links::detect(&text)
+        };
+        let mut byte_cursor = 0usize;
+        for span in spans {
+            if span.start > byte_cursor {
+                append(&text[byte_cursor..span.start], false, &mut job);
+                cursor_chars += text[byte_cursor..span.start].chars().count();
+            }
+            let piece = &text[span.start..span.end];
+            let count = piece.chars().count();
+            append(piece, true, &mut job);
+            char_links.push(crate::links::CharLink {
+                chars: cursor_chars..cursor_chars + count,
+                target: span.target,
+            });
+            cursor_chars += count;
+            byte_cursor = span.end;
+        }
+        if byte_cursor < text.len() {
+            append(&text[byte_cursor..], false, &mut job);
+            cursor_chars += text[byte_cursor..].chars().count();
+        }
     }
     let galley = ui.painter().layout_job(job);
     if !code_ranges.is_empty() {
         let origin = ui.cursor().min;
         paint_code_chips(ui.painter(), origin, &galley, &code_ranges, theme);
     }
-    ui.add(egui::Label::new(galley).selectable(true));
+    let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
+    crate::links::overlay_links(ui, resp.rect.min, &galley, &char_links, theme, "md-link")
 }
 
 /// Paints one balanced rounded chip behind every inline-code run in `galley`.
