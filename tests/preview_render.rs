@@ -94,6 +94,8 @@ fn editor_style() -> EditorStyle {
         sticky: 0,
         indent: None,
         problems: Vec::new(),
+        breakpoints: Vec::new(),
+        execution_line: None,
     }
 }
 

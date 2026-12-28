@@ -139,6 +139,10 @@ pub struct OxiApp {
     lsp_def_fallback: bool,
     lsp_ref_fallback: bool,
     lsp_toasted: Vec<String>,
+    /// Debugger: breakpoints, the live DAP session and the debug panel.
+    debug: crate::dap::DebugManager,
+    debug_open: bool,
+    debug_ui: crate::ui::debug_view::DebugUi,
     /// Tests panel: visible, the running or most recent run, and whether its
     /// gutter marks have been settled.
     tests_open: bool,
@@ -845,6 +849,9 @@ impl OxiApp {
             lsp_def_fallback: false,
             lsp_ref_fallback: false,
             lsp_toasted: Vec::new(),
+            debug: crate::dap::DebugManager::new(),
+            debug_open: false,
+            debug_ui: crate::ui::debug_view::DebugUi::default(),
             tests_open: false,
             test_run: None,
             test_settled: true,
@@ -1774,6 +1781,7 @@ _Exported from OxiCode_
         self.blame = None;
         self.lsp.shutdown();
         self.lsp.set_root(&root);
+        self.debug.shutdown();
         self.lsp_problems.clear();
         self.lsp_hover = None;
         self.lsp_signature = None;
@@ -4211,6 +4219,21 @@ _Exported from OxiCode_
         if hit("problems") {
             self.toggle_problems();
         }
+        if hit("toggle_breakpoint") {
+            self.toggle_breakpoint_at_cursor();
+        }
+        if hit("debug_start") {
+            self.debug_start_or_continue();
+        }
+        if hit("debug_step_over") {
+            self.debug_step_over();
+        }
+        if hit("debug_step_out") {
+            self.debug_step_out();
+        }
+        if hit("debug_stop") {
+            self.debug_stop();
+        }
         if Self::consume_shortcut(ctx, egui::Key::R, true, true, false) {
             self.run_test_at_cursor(ctx);
         }
@@ -4250,7 +4273,11 @@ _Exported from OxiCode_
         if hit("new_file") {
             self.new_untitled();
         }
-        if hit("toggle_fullscreen") {
+        // F11 steps into a call while the debugger is paused; otherwise it is
+        // the full-screen toggle (the two share the chord like VS Code does).
+        if !cmd && !shift && !alt && pressed(egui::Key::F11) && self.debug.is_stopped() {
+            self.debug_step_into();
+        } else if hit("toggle_fullscreen") {
             self.toggle_fullscreen();
         }
         if hit("toggle_sidebar") {
@@ -5574,6 +5601,14 @@ _Exported from OxiCode_
                 self.agent.status = crate::agent::AgentStatus::Starting;
                 self.agent_cmd.send(Cmd::Restart);
             }
+            C::DebugStart => self.debug_start_or_continue(),
+            C::DebugContinue => self.debug_continue(),
+            C::DebugStepOver => self.debug_step_over(),
+            C::DebugStepInto => self.debug_step_into(),
+            C::DebugStepOut => self.debug_step_out(),
+            C::DebugPause => self.debug_pause(),
+            C::DebugStop => self.debug_stop(),
+            C::ToggleBreakpoint => self.toggle_breakpoint_at_cursor(),
         }
     }
 
@@ -6895,6 +6930,21 @@ _Exported from OxiCode_
             ui.spacing_mut().item_spacing.y = gap;
             self.refresh_inline_marks();
             let editor_path = self.open[idx].buffer.path.clone();
+            let debug_breakpoints: Vec<(u32, bool)> = editor_path
+                .as_deref()
+                .map(|p| {
+                    self.debug
+                        .breakpoints
+                        .all()
+                        .iter()
+                        .filter(|b| b.path == p)
+                        .map(|b| (b.line, b.enabled))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let debug_execution = self.debug.execution.as_ref().and_then(|(p, line)| {
+                (editor_path.as_deref() == Some(p.as_path())).then_some(*line as usize)
+            });
             let style = EditorStyle {
                 font_size: self.settings.mono_size,
                 line_numbers: self.settings.show_line_numbers,
@@ -6913,6 +6963,8 @@ _Exported from OxiCode_
                     .filter(|p| editor_path.as_deref() == Some(p.path.as_path()))
                     .map(|p| (p.line, p.col, p.is_error()))
                     .collect(),
+                breakpoints: debug_breakpoints,
+                execution_line: debug_execution,
             };
             if let Some(image) = self.open[idx].image.as_mut() {
                 if focused && self.preview.open {
@@ -6974,6 +7026,11 @@ _Exported from OxiCode_
             if let Some(line) = out.run_test {
                 let ctx = ui.ctx().clone();
                 self.start_test_at_line(&ctx, idx, Some(line));
+            }
+            if let Some(line) = out.toggle_breakpoint {
+                if let Some(path) = self.open[idx].buffer.path.clone() {
+                    self.debug.toggle_breakpoint(&path, line as u32);
+                }
             }
             if let Some(cmd) = out.command {
                 // Menu picks that need more than the buffer: they run here so
@@ -8563,6 +8620,237 @@ _Exported from OxiCode_
         let line_text = text.split('\n').nth(line.saturating_sub(1)).unwrap_or("");
         let col = crate::lsp::char_col_from_utf16(line_text, loc.range.start.character) + 1;
         (line, col)
+    }
+
+    fn active_file_path(&self) -> Option<PathBuf> {
+        self.active
+            .and_then(|idx| self.open.get(idx))
+            .and_then(|file| file.buffer.path.clone())
+    }
+
+    fn toggle_breakpoint_at_cursor(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let Some(path) = self.open[idx].buffer.path.clone() else {
+            return;
+        };
+        let line = self.open[idx].buffer.cursor.line as u32;
+        self.debug.toggle_breakpoint(&path, line);
+    }
+
+    fn debug_continue(&mut self) {
+        if let Err(message) = self.debug.continue_() {
+            self.toast(message, true);
+        }
+    }
+
+    fn debug_step_over(&mut self) {
+        if let Err(message) = self.debug.next() {
+            self.toast(message, true);
+        }
+    }
+
+    fn debug_step_into(&mut self) {
+        if let Err(message) = self.debug.step_in() {
+            self.toast(message, true);
+        }
+    }
+
+    fn debug_step_out(&mut self) {
+        if let Err(message) = self.debug.step_out() {
+            self.toast(message, true);
+        }
+    }
+
+    fn debug_pause(&mut self) {
+        if let Err(message) = self.debug.pause() {
+            self.toast(message, true);
+        }
+    }
+
+    fn debug_stop(&mut self) {
+        self.debug.stop();
+    }
+
+    fn debug_start_or_continue(&mut self) {
+        match self.debug.status() {
+            crate::dap::DebugStatus::Stopped => self.debug_continue(),
+            crate::dap::DebugStatus::Starting | crate::dap::DebugStatus::Running => {}
+            crate::dap::DebugStatus::Idle | crate::dap::DebugStatus::Terminated => {
+                self.start_debugging()
+            }
+        }
+    }
+
+    fn start_debugging(&mut self) {
+        self.debug_open = true;
+        let active = self.active_file_path();
+        let root = self
+            .workspace
+            .clone()
+            .or_else(|| active.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let lang_hint = active
+            .as_deref()
+            .and_then(crate::dap::DebugLanguage::from_path);
+        let configs = crate::dap::load_launch_configs(&root);
+        let config = configs
+            .iter()
+            .find(|config| match (config.language(active.as_deref()), lang_hint) {
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            })
+            .or_else(|| configs.first())
+            .cloned()
+            .or_else(|| {
+                lang_hint.and_then(|lang| {
+                    crate::dap::default_launch_config(lang, active.as_deref(), &root)
+                })
+            });
+        let Some(config) = config else {
+            let message = match lang_hint {
+                Some(lang) if crate::dap::find_adapter(lang).is_none() => {
+                    crate::dap::no_adapter_message(lang)
+                }
+                _ => crate::dap::CONFIGURE_PROMPT.to_string(),
+            };
+            self.debug.set_message(message.clone());
+            self.toast(message, true);
+            return;
+        };
+        let Some(lang) = config.language(active.as_deref()).or(lang_hint) else {
+            let message = format!(
+                "No debug adapter installed for this file type (install lldb-dap / debugpy / dlv)"
+            );
+            self.debug.set_message(message.clone());
+            self.toast(message, true);
+            return;
+        };
+        let Some(adapter) = crate::dap::find_adapter(lang) else {
+            let message = crate::dap::no_adapter_message(lang);
+            self.debug.set_message(message.clone());
+            self.toast(message, true);
+            return;
+        };
+        if let Err(message) = self.debug.start(&root, config, adapter) {
+            self.debug.set_message(message.clone());
+            self.toast(message, true);
+        }
+    }
+
+    fn create_launch_json(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let path = root.join(".oxicode").join("launch.json");
+        if path.exists() {
+            self.open_file(path, None, None);
+            return;
+        }
+        let active = self.active_file_path();
+        let lang = active
+            .as_deref()
+            .and_then(crate::dap::DebugLanguage::from_path)
+            .unwrap_or(crate::dap::DebugLanguage::Rust);
+        let program = match lang {
+            crate::dap::DebugLanguage::Python | crate::dap::DebugLanguage::Go => active
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let text = crate::dap::starter_launch_json(lang, &program);
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                self.toast("Created .oxicode/launch.json", false);
+                self.open_file(path, None, None);
+            }
+            Err(e) => self.toast(format!("Could not write launch.json: {e}"), true),
+        }
+    }
+
+    fn apply_debug_output(&mut self, out: crate::ui::debug_view::DebugOutput) {
+        use crate::ui::debug_view::DebugAction;
+        if out.close {
+            self.debug_open = false;
+        }
+        if let Some(action) = out.action {
+            match action {
+                DebugAction::Start => self.start_debugging(),
+                DebugAction::Continue => self.debug_continue(),
+                DebugAction::StepOver => self.debug_step_over(),
+                DebugAction::StepInto => self.debug_step_into(),
+                DebugAction::StepOut => self.debug_step_out(),
+                DebugAction::Pause => self.debug_pause(),
+                DebugAction::Stop => self.debug_stop(),
+            }
+        }
+        if let Some((path, line)) = out.toggle_breakpoint {
+            self.debug.toggle_breakpoint(&path, line);
+        }
+        if let Some((path, line, enabled)) = out.set_breakpoint_enabled {
+            self.debug.set_breakpoint_enabled(&path, line, enabled);
+        }
+        if let Some((path, line)) = out.remove_breakpoint {
+            self.debug.remove_breakpoint(&path, line);
+        }
+        if let Some((path, line)) = out.jump {
+            self.open_file(path, Some(line as usize), Some(1));
+        }
+        if let Some(frame) = out.select_frame {
+            self.debug.select_frame(frame);
+        }
+        if let Some(reference) = out.load_variables {
+            self.debug.request_variables(reference);
+        }
+        if let Some(expr) = out.add_watch {
+            self.debug.add_watch(&expr);
+        }
+        if let Some(idx) = out.remove_watch {
+            self.debug.remove_watch(idx);
+        }
+        if let Some(expr) = out.evaluate {
+            self.debug.evaluate(&expr);
+        }
+        if out.clear_console {
+            self.debug.clear_console();
+        }
+        if out.create_launch_json {
+            self.create_launch_json();
+        }
+    }
+
+    fn poll_debug(&mut self, ctx: &egui::Context) {
+        let events = self.debug.poll();
+        let mut jumped = false;
+        for event in events {
+            match event {
+                crate::dap::DapEvent::Stopped { location, .. } => {
+                    self.debug_open = true;
+                    self.debug_ui.reset_for_new_stop();
+                    if let Some((path, line)) = location {
+                        if !jumped {
+                            self.open_file(path, Some(line as usize + 1), Some(1));
+                            jumped = true;
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                crate::dap::DapEvent::Terminated => ctx.request_repaint(),
+                crate::dap::DapEvent::Error { message } => self.toast(message, true),
+                crate::dap::DapEvent::Initialized
+                | crate::dap::DapEvent::Launched
+                | crate::dap::DapEvent::Continued
+                | crate::dap::DapEvent::Output { .. } => ctx.request_repaint(),
+            }
+        }
+        if self.debug.is_live() {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
     }
 
     fn poll_lsp(&mut self, ctx: &egui::Context) {
@@ -10177,6 +10465,7 @@ impl eframe::App for OxiApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
         self.poll_lsp(&ctx);
+        self.poll_debug(&ctx);
         if self.tests_open && self.workspace.is_some() && self.test_tree_root != self.workspace {
             self.refresh_test_tree();
         }
@@ -10527,6 +10816,50 @@ impl eframe::App for OxiApp {
             }
         }
 
+        if self.debug_open && !self.zen {
+            let height = 300.0f32.min((ui.available_height() - 180.0).max(200.0));
+            let panel = egui::Panel::bottom("debug-shell")
+                .resizable(false)
+                .default_size(height)
+                .min_size(height)
+                .max_size(height)
+                .frame(
+                    Frame::new()
+                        .fill(theme::active().panel)
+                        .inner_margin(Margin::ZERO),
+                );
+            let mut outcome: Option<crate::ui::debug_view::DebugOutput> = None;
+            panel.show(ui, |ui| {
+                ui.painter().line_segment(
+                    [ui.max_rect().left_top(), ui.max_rect().right_top()],
+                    Stroke::new(1.0, theme::active().border_soft),
+                );
+                let view = crate::ui::debug_view::DebugView {
+                    status: self.debug.status(),
+                    stopped_reason: self.debug.stopped_reason.as_deref(),
+                    engine: self.debug.engine(),
+                    breakpoints: self.debug.breakpoints.all(),
+                    threads: &self.debug.threads,
+                    frames: &self.debug.frames,
+                    scopes: &self.debug.scopes,
+                    variables: &self.debug.variables,
+                    watch: &self.debug.watch_results,
+                    console: &self.debug.console,
+                    message: self.debug.message.as_deref(),
+                    selected_frame: self.debug.selected_frame,
+                };
+                outcome = Some(crate::ui::debug_view::show(
+                    ui,
+                    &view,
+                    &mut self.debug_ui,
+                    theme::active(),
+                ));
+            });
+            if let Some(out) = outcome {
+                self.apply_debug_output(out);
+            }
+        }
+
         if self.sidebar_open {
             let panel = egui::Panel::left("sidebar")
                 .resizable(false)
@@ -10743,6 +11076,7 @@ impl eframe::App for OxiApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.lsp.shutdown();
+        self.debug.shutdown();
         self.terminal.close();
         crate::recovery::clear();
         self.save_session_snapshot();
@@ -11204,6 +11538,8 @@ mod tests {
             sticky: 0,
             indent: None,
             problems: Vec::new(),
+            breakpoints: Vec::new(),
+            execution_line: None,
         };
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(

@@ -70,6 +70,14 @@ pub enum Command {
     ToggleInlineChanges,
     StashChanges,
     PopStash,
+    DebugStart,
+    DebugContinue,
+    DebugStepOver,
+    DebugStepInto,
+    DebugStepOut,
+    DebugPause,
+    DebugStop,
+    ToggleBreakpoint,
 }
 
 pub struct PaletteState {
@@ -167,6 +175,14 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Toggle Inline Changes", Command::ToggleInlineChanges, ""),
         ("Stash Changes…", Command::StashChanges, ""),
         ("Pop Latest Stash", Command::PopStash, ""),
+        ("Start Debugging", Command::DebugStart, "F5"),
+        ("Continue", Command::DebugContinue, "F5"),
+        ("Step Over", Command::DebugStepOver, "F10"),
+        ("Step Into", Command::DebugStepInto, "F11"),
+        ("Step Out", Command::DebugStepOut, "Shift+F11"),
+        ("Pause Debugger", Command::DebugPause, ""),
+        ("Stop Debugging", Command::DebugStop, "Shift+F5"),
+        ("Toggle Breakpoint", Command::ToggleBreakpoint, "F9"),
     ]
 }
 

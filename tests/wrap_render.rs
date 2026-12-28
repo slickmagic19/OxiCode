@@ -30,6 +30,8 @@ fn style(wrap: bool) -> EditorStyle {
         sticky: 3,
         indent: None,
         problems: Vec::new(),
+        breakpoints: Vec::new(),
+        execution_line: None,
     }
 }
 
