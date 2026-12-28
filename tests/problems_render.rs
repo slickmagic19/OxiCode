@@ -21,6 +21,7 @@ fn sample() -> Vec<Diagnostic> {
             col: 5,
             severity: Severity::Error,
             message: "cannot find value `x` in this scope".into(),
+            source: None,
         },
         Diagnostic {
             path: PathBuf::from("/ws/src/main.rs"),
@@ -28,6 +29,7 @@ fn sample() -> Vec<Diagnostic> {
             col: 1,
             severity: Severity::Warning,
             message: "unused import".into(),
+            source: None,
         },
         Diagnostic {
             path: PathBuf::from("/ws/src/lib.rs"),
@@ -35,6 +37,7 @@ fn sample() -> Vec<Diagnostic> {
             col: 2,
             severity: Severity::Error,
             message: "mismatched types".into(),
+            source: None,
         },
     ]
 }

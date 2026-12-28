@@ -20,6 +20,16 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+struct LspRenamePrompt {
+    word: String,
+    value: String,
+    focus: bool,
+    path: PathBuf,
+    line: usize,
+    col: usize,
+    line_text: String,
+}
+
 pub struct OxiApp {
     /// The settings the app runs with: the user's file, overridden by the
     /// open folder's `.oxicode/settings.json`.
@@ -97,6 +107,18 @@ pub struct OxiApp {
     diag_running: bool,
     diag_rx: Option<std::sync::mpsc::Receiver<Vec<crate::diagnostics::Diagnostic>>>,
     diag_pending: bool,
+    /// Language server client, its merged problems and popup state.
+    lsp: crate::lsp::LspManager,
+    lsp_problems: Vec<crate::diagnostics::Diagnostic>,
+    lsp_hover: Option<crate::lsp::HoverUi>,
+    lsp_signature: Option<crate::lsp::SignatureUi>,
+    lsp_quick_fix: Option<crate::lsp::QuickFixUi>,
+    lsp_rename_prompt: Option<LspRenamePrompt>,
+    lsp_rename_pending: Option<(String, String)>,
+    lsp_rename_preview: Option<crate::lsp::RenamePreviewUi>,
+    lsp_def_fallback: bool,
+    lsp_ref_fallback: bool,
+    lsp_toasted: Vec<String>,
     /// Tests panel: visible, the running or most recent run, and whether its
     /// gutter marks have been settled.
     tests_open: bool,
@@ -551,6 +573,17 @@ impl OxiApp {
             diag_running: false,
             diag_rx: None,
             diag_pending: false,
+            lsp: crate::lsp::LspManager::new(),
+            lsp_problems: Vec::new(),
+            lsp_hover: None,
+            lsp_signature: None,
+            lsp_quick_fix: None,
+            lsp_rename_prompt: None,
+            lsp_rename_pending: None,
+            lsp_rename_preview: None,
+            lsp_def_fallback: false,
+            lsp_ref_fallback: false,
+            lsp_toasted: Vec::new(),
             tests_open: false,
             test_run: None,
             test_settled: true,
@@ -1219,6 +1252,16 @@ _Exported from OxiCode_
         self.blame_key = None;
         self.blame_lines.clear();
         self.blame = None;
+        self.lsp.shutdown();
+        self.lsp.set_root(&root);
+        self.lsp_problems.clear();
+        self.lsp_hover = None;
+        self.lsp_signature = None;
+        self.lsp_quick_fix = None;
+        self.lsp_rename_prompt = None;
+        self.lsp_rename_pending = None;
+        self.lsp_rename_preview = None;
+        self.lsp_toasted.clear();
         if self.terminal.visible {
             self.terminal.restart(&root);
         }
@@ -1713,6 +1756,8 @@ _Exported from OxiCode_
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
+                let saved_text = file.buffer.text();
+                self.lsp.did_save(&path, &saved_text);
                 if let Some(rel) = self
                     .workspace
                     .as_ref()
@@ -3079,6 +3124,21 @@ _Exported from OxiCode_
         if hit("goto_definition") {
             self.goto_definition();
         }
+        if !cmd && !shift && !alt && pressed(egui::Key::F2) {
+            self.rename_symbol();
+        }
+        if cmd && !shift && !alt && pressed(egui::Key::I) {
+            Self::consume_key_press(ctx, egui::Key::I);
+            self.show_hover();
+        }
+        if cmd && !shift && !alt && pressed(egui::Key::Period) {
+            Self::consume_key_press(ctx, egui::Key::Period);
+            self.quick_fix();
+        }
+        if cmd && shift && !alt && pressed(egui::Key::Space) {
+            Self::consume_key_press(ctx, egui::Key::Space);
+            self.signature_help();
+        }
         if self.api_open
             && !ctx.egui_wants_keyboard_input()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
@@ -3928,10 +3988,19 @@ _Exported from OxiCode_
         Some(word)
     }
 
-    /// F12: jump to the definition of the word under the caret. The open
-    /// buffer's own outline wins, then the workspace symbol index ranked by
-    /// same language and nearest path.
+    /// F12: ask the language server first, falling back to the built-in
+    /// symbol index when no server answers.
     fn goto_definition(&mut self) {
+        if self.try_lsp_definition() {
+            return;
+        }
+        self.goto_definition_builtin();
+    }
+
+    /// Jump to the definition of the word under the caret. The open buffer's
+    /// own outline wins, then the workspace symbol index ranked by same
+    /// language and nearest path.
+    fn goto_definition_builtin(&mut self) {
         let Some(word) = self.word_at_caret() else {
             return;
         };
@@ -3976,9 +4045,18 @@ _Exported from OxiCode_
         self.toast(format!("No definition found for {word}"), true);
     }
 
-    /// Shift+F12: collect word-boundary usages across the workspace and show
-    /// them in a palette-style list.
+    /// Shift+F12: ask the language server first, then fall back to the
+    /// project-wide word scan.
     fn find_references(&mut self) {
+        if self.try_lsp_references() {
+            return;
+        }
+        self.find_references_builtin();
+    }
+
+    /// Collect word-boundary usages across the workspace and show them in a
+    /// palette-style list.
+    fn find_references_builtin(&mut self) {
         let Some(word) = self.word_at_caret() else {
             return;
         };
@@ -4223,6 +4301,10 @@ _Exported from OxiCode_
             C::GotoSymbol => self.open_palette(PaletteMode::Symbols),
             C::GotoDefinition => self.goto_definition(),
             C::FindReferences => self.find_references(),
+            C::ShowHover => self.show_hover(),
+            C::RenameSymbol => self.rename_symbol(),
+            C::QuickFix => self.quick_fix(),
+            C::SignatureHelp => self.signature_help(),
             C::FormatDocument => self.format_active(),
             C::FindInFile => {
                 if let Some(idx) = self.active {
@@ -5528,8 +5610,8 @@ _Exported from OxiCode_
                 },
                 indent: self.settings.indent_width,
                 problems: self
-                    .problems
-                    .iter()
+                    .merged_problems()
+                    .into_iter()
                     .filter(|p| editor_path.as_deref() == Some(p.path.as_path()))
                     .map(|p| (p.line, p.col, p.is_error()))
                     .collect(),
@@ -6268,7 +6350,7 @@ _Exported from OxiCode_
             ui.add_space(space::M);
             if crate::ui::problems_view::badge(
                 ui,
-                &self.problems,
+                &self.merged_problems(),
                 self.diag_running,
                 theme::active(),
             ) {
@@ -6663,6 +6745,595 @@ _Exported from OxiCode_
             }
         }
         self.add_model = Some(form);
+    }
+
+    // ---------------------------------------------------------------------
+    // Language server client
+    // ---------------------------------------------------------------------
+
+    fn lsp_root_for(&self, path: &std::path::Path) -> PathBuf {
+        self.workspace.clone().unwrap_or_else(|| {
+            path.parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."))
+        })
+    }
+
+    fn lsp_active_context(&self) -> Option<(PathBuf, usize, usize, String)> {
+        let idx = self.active?;
+        let file = self.open.get(idx)?;
+        let path = file.buffer.path.clone()?;
+        let line = file.buffer.cursor.line;
+        let col = file.buffer.cursor.col;
+        let line_text = file.buffer.line(line).to_string();
+        Some((path, line, col, line_text))
+    }
+
+    fn lsp_prepare(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let root = self.lsp_root_for(path);
+        let result = self.lsp.ensure(&root, path);
+        self.sync_lsp_documents();
+        result.map(|_| ())
+    }
+
+    fn lsp_ensure_active(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let Some(path) = self
+            .open
+            .get(idx)
+            .and_then(|f| f.buffer.path.clone())
+        else {
+            return;
+        };
+        let root = self.lsp_root_for(&path);
+        if let Err(message) = self.lsp.ensure(&root, &path) {
+            if crate::lsp::language_for_path(&path).is_some()
+                && !self.lsp_toasted.contains(&message)
+            {
+                self.lsp_toasted.push(message.clone());
+                self.toast(message, true);
+            }
+        }
+    }
+
+    fn sync_lsp_documents(&mut self) {
+        let files: Vec<(PathBuf, String)> = self
+            .open
+            .iter()
+            .filter_map(|f| {
+                f.buffer
+                    .path
+                    .as_ref()
+                    .map(|p| (p.clone(), f.buffer.text()))
+            })
+            .collect();
+        for (path, text) in files {
+            if crate::lsp::language_for_path(&path)
+                .is_some_and(|(_, kind)| self.lsp.is_running(kind))
+            {
+                self.lsp.sync(&path, &text);
+            }
+        }
+    }
+
+    fn merged_problems(&self) -> Vec<crate::diagnostics::Diagnostic> {
+        let mut out = self.problems.clone();
+        out.extend(self.lsp_problems.iter().cloned());
+        out
+    }
+
+    fn lsp_anchor(&self, ctx: &egui::Context) -> egui::Pos2 {
+        let screen = ctx.content_rect();
+        match ctx.input(|i| i.pointer.hover_pos()) {
+            Some(p) if screen.contains(p) => pos2(p.x + 16.0, p.y + 18.0),
+            _ => pos2(screen.center().x - 200.0, screen.top() + 110.0),
+        }
+    }
+
+    fn lsp_preview(&self, edit: &crate::lsp::WorkspaceEdit) -> Vec<crate::lsp::FilePreview> {
+        let root = self.workspace.clone();
+        let open = &self.open;
+        crate::lsp::preview_workspace_edit(edit, root.as_deref(), &|path| {
+            if let Some(f) = open
+                .iter()
+                .find(|f| f.buffer.path.as_deref() == Some(path))
+            {
+                return Some(f.buffer.text());
+            }
+            std::fs::read_to_string(path).ok()
+        })
+    }
+
+    fn apply_file_previews(&mut self, files: &[crate::lsp::FilePreview], label: &str) {
+        let root = self.workspace.clone();
+        let mut updated = 0usize;
+        for file in files {
+            let mut handled = false;
+            for tab in self.open.iter_mut() {
+                if tab.buffer.path.as_deref() == Some(file.path.as_path()) {
+                    tab.buffer.replace_all_text(&file.new);
+                    tab.preview = false;
+                    handled = true;
+                    updated += 1;
+                    break;
+                }
+            }
+            if !handled {
+                if let Some(second) = self.second.as_mut() {
+                    for tab in second.open.iter_mut() {
+                        if tab.buffer.path.as_deref() == Some(file.path.as_path()) {
+                            tab.buffer.replace_all_text(&file.new);
+                            tab.preview = false;
+                            handled = true;
+                            updated += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !handled {
+                match std::fs::write(&file.path, &file.new) {
+                    Ok(()) => updated += 1,
+                    Err(e) => self.toast(format!("Could not write {}: {e}", file.rel), true),
+                }
+            }
+            if let Some(root) = root.as_ref() {
+                if let Ok(rel) = file.path.strip_prefix(root) {
+                    self.symbol_index.update_file_text(
+                        &rel.to_string_lossy().replace('\\', "/"),
+                        &file.new,
+                    );
+                }
+            }
+            let is_open = self
+                .open
+                .iter()
+                .any(|f| f.buffer.path.as_deref() == Some(file.path.as_path()));
+            if is_open {
+                self.lsp.sync(&file.path, &file.new);
+            }
+        }
+        self.ws_symbols = self.symbol_index.workspace_symbols();
+        self.toast(format!("{label}: {updated} files updated"), false);
+    }
+
+    fn try_lsp_definition(&mut self) -> bool {
+        let Some((path, line, col, line_text)) = self.lsp_active_context() else {
+            return false;
+        };
+        if self.lsp_prepare(&path).is_err() {
+            return false;
+        }
+        match self.lsp.definition(&path, line, col, &line_text) {
+            Ok(()) => {
+                self.lsp_def_fallback = true;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn try_lsp_references(&mut self) -> bool {
+        let Some((path, line, col, line_text)) = self.lsp_active_context() else {
+            return false;
+        };
+        if self.lsp_prepare(&path).is_err() {
+            return false;
+        }
+        match self.lsp.references(&path, line, col, &line_text) {
+            Ok(()) => {
+                self.lsp_ref_fallback = true;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn show_hover(&mut self) {
+        let Some((path, line, col, line_text)) = self.lsp_active_context() else {
+            return;
+        };
+        if let Err(message) = self.lsp_prepare(&path) {
+            self.toast(message, true);
+            return;
+        }
+        if let Err(message) = self.lsp.hover(&path, line, col, &line_text) {
+            self.toast(message, true);
+        }
+    }
+
+    fn signature_help(&mut self) {
+        let Some((path, line, col, line_text)) = self.lsp_active_context() else {
+            return;
+        };
+        if let Err(message) = self.lsp_prepare(&path) {
+            self.toast(message, true);
+            return;
+        }
+        if let Err(message) = self.lsp.signature_help(&path, line, col, &line_text) {
+            self.toast(message, true);
+        }
+    }
+
+    fn quick_fix(&mut self) {
+        let Some((path, line, _, line_text)) = self.lsp_active_context() else {
+            return;
+        };
+        let len = line_text.chars().count();
+        if let Err(message) = self.lsp_prepare(&path) {
+            self.toast(message, true);
+            return;
+        }
+        if let Err(message) = self.lsp.code_actions(&path, line, len, &line_text) {
+            self.toast(message, true);
+        }
+    }
+
+    fn rename_symbol(&mut self) {
+        let Some((path, line, col, line_text)) = self.lsp_active_context() else {
+            return;
+        };
+        let Some(word) = self.word_at_caret() else {
+            self.toast("Place the caret on a symbol to rename", true);
+            return;
+        };
+        self.lsp_rename_prompt = Some(LspRenamePrompt {
+            word: word.clone(),
+            value: word,
+            focus: true,
+            path,
+            line,
+            col,
+            line_text,
+        });
+    }
+
+    fn submit_rename_symbol(&mut self, prompt: LspRenamePrompt) {
+        let new_name = prompt.value.trim().to_string();
+        if new_name.is_empty() || new_name == prompt.word {
+            return;
+        }
+        if let Some((_, kind)) = crate::lsp::language_for_path(&prompt.path) {
+            if crate::lsp::find_on_path(kind.command()).is_some() {
+                if let Err(message) = self.lsp_prepare(&prompt.path) {
+                    self.toast(message, true);
+                    return;
+                }
+                match self.lsp.rename(
+                    &prompt.path,
+                    prompt.line,
+                    prompt.col,
+                    &prompt.line_text,
+                    &new_name,
+                ) {
+                    Ok(()) => {
+                        self.lsp_rename_pending = Some((prompt.word, new_name));
+                        return;
+                    }
+                    Err(message) => {
+                        self.toast(message, true);
+                        return;
+                    }
+                }
+            }
+        }
+        self.preview_fallback_rename(&prompt.word, &new_name);
+    }
+
+    fn preview_fallback_rename(&mut self, word: &str, new_name: &str) {
+        let root = self.workspace.clone().or_else(|| {
+            self.active
+                .and_then(|i| self.open.get(i))
+                .and_then(|f| f.buffer.path.as_ref())
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf())
+        });
+        let Some(root) = root else {
+            self.toast("Open a folder to rename across the project", true);
+            return;
+        };
+        let open = &self.open;
+        let files = crate::lsp::fallback_rename_preview(&root, word, new_name, &|path| {
+            if let Some(f) = open
+                .iter()
+                .find(|f| f.buffer.path.as_deref() == Some(path))
+            {
+                return Some(f.buffer.text());
+            }
+            std::fs::read_to_string(path).ok()
+        });
+        if files.is_empty() {
+            self.toast(format!("No occurrences of {word} found"), true);
+            return;
+        }
+        self.lsp_rename_preview = Some(crate::lsp::RenamePreviewUi {
+            word: word.to_string(),
+            new_name: new_name.to_string(),
+            files,
+            from_lsp: false,
+        });
+    }
+
+    fn show_lsp_references(&mut self, locations: &[crate::lsp::Location]) {
+        let root = self.workspace.clone();
+        let mut items = Vec::new();
+        for loc in locations {
+            let rel = match root.as_deref().and_then(|r| loc.path.strip_prefix(r).ok()) {
+                Some(p) => p.to_string_lossy().replace('\\', "/"),
+                None => loc.path.to_string_lossy().replace('\\', "/"),
+            };
+            let text = self
+                .open
+                .iter()
+                .find(|f| f.buffer.path.as_deref() == Some(loc.path.as_path()))
+                .map(|f| f.buffer.text())
+                .or_else(|| std::fs::read_to_string(&loc.path).ok())
+                .unwrap_or_default();
+            let line_no = loc.range.start.line as usize + 1;
+            let line_text = text.split('\n').nth(line_no - 1).unwrap_or("").to_string();
+            let col = crate::lsp::char_col_from_utf16(&line_text, loc.range.start.character) + 1;
+            let snippet: String = line_text.trim().chars().take(140).collect();
+            items.push(palette::ReferenceItem {
+                rel,
+                line: line_no,
+                col,
+                snippet,
+            });
+        }
+        if items.is_empty() {
+            self.toast("No references found", true);
+            return;
+        }
+        let title = self.word_at_caret().unwrap_or_default();
+        self.reference_items = items;
+        self.references.open = true;
+        self.references.title = title;
+        self.references.selected = 0;
+        self.references.focus = true;
+    }
+
+    fn lsp_location_target(&self, loc: &crate::lsp::Location) -> (usize, usize) {
+        let line = loc.range.start.line as usize + 1;
+        let text = self
+            .open
+            .iter()
+            .find(|f| f.buffer.path.as_deref() == Some(loc.path.as_path()))
+            .map(|f| f.buffer.text())
+            .or_else(|| std::fs::read_to_string(&loc.path).ok())
+            .unwrap_or_default();
+        let line_text = text.split('\n').nth(line.saturating_sub(1)).unwrap_or("");
+        let col = crate::lsp::char_col_from_utf16(line_text, loc.range.start.character) + 1;
+        (line, col)
+    }
+
+    fn poll_lsp(&mut self, ctx: &egui::Context) {
+        self.lsp_ensure_active();
+        self.sync_lsp_documents();
+        let events = self.lsp.poll();
+        for event in events {
+            match event {
+                crate::lsp::LspEvent::Initialized { .. } => {
+                    self.sync_lsp_documents();
+                }
+                crate::lsp::LspEvent::Diagnostics { .. } => {}
+                crate::lsp::LspEvent::Hover { text, .. } => {
+                    let title = self.word_at_caret().unwrap_or_else(|| "Hover".into());
+                    let anchor = self.lsp_anchor(ctx);
+                    self.lsp_hover = Some(crate::lsp::HoverUi {
+                        title: format!("Hover · {title}"),
+                        text,
+                        anchor,
+                    });
+                }
+                crate::lsp::LspEvent::Definition { locations } => {
+                    if let Some(loc) = locations.first() {
+                        self.lsp_def_fallback = false;
+                        let (line, col) = self.lsp_location_target(loc);
+                        let path = loc.path.clone();
+                        self.open_file(path, Some(line), Some(col));
+                    } else if self.lsp_def_fallback {
+                        self.lsp_def_fallback = false;
+                        self.goto_definition_builtin();
+                    } else {
+                        self.toast("No definition found", true);
+                    }
+                }
+                crate::lsp::LspEvent::References { locations } => {
+                    if locations.is_empty() {
+                        if self.lsp_ref_fallback {
+                            self.lsp_ref_fallback = false;
+                            self.find_references_builtin();
+                        } else {
+                            self.toast("No references found", true);
+                        }
+                    } else {
+                        self.lsp_ref_fallback = false;
+                        self.show_lsp_references(&locations);
+                    }
+                }
+                crate::lsp::LspEvent::Rename { edit } => {
+                    if let Some((word, new_name)) = self.lsp_rename_pending.take() {
+                        let files = self.lsp_preview(&edit);
+                        if files.is_empty() {
+                            self.toast(format!("Rename '{word}' made no changes"), true);
+                        } else {
+                            self.lsp_rename_preview = Some(crate::lsp::RenamePreviewUi {
+                                word,
+                                new_name,
+                                files,
+                                from_lsp: true,
+                            });
+                        }
+                    }
+                }
+                crate::lsp::LspEvent::CodeActions { actions } => {
+                    let anchor = self.lsp_anchor(ctx);
+                    self.lsp_quick_fix = Some(crate::lsp::QuickFixUi {
+                        actions,
+                        selected: 0,
+                        anchor,
+                    });
+                }
+                crate::lsp::LspEvent::Signature { help } => {
+                    let title = self.word_at_caret().unwrap_or_else(|| "Signature".into());
+                    let anchor = self.lsp_anchor(ctx);
+                    self.lsp_signature = Some(crate::lsp::SignatureUi { title, help, anchor });
+                }
+                crate::lsp::LspEvent::RequestFailed { what, message } => {
+                    self.toast(format!("LSP {what} failed: {message}"), true);
+                }
+                crate::lsp::LspEvent::Error { message } => self.toast(message, true),
+            }
+        }
+        self.lsp_problems = self.lsp.diagnostics();
+        for kind in [
+            crate::lsp::ServerKind::RustAnalyzer,
+            crate::lsp::ServerKind::TypeScript,
+            crate::lsp::ServerKind::Pyright,
+            crate::lsp::ServerKind::Gopls,
+        ] {
+            if self.lsp.is_running(kind) {
+                ctx.request_repaint_after(Duration::from_millis(120));
+                break;
+            }
+        }
+    }
+
+    fn lsp_rename_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.lsp_rename_prompt.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut submit = false;
+        let screen = ctx.content_rect();
+        let width = 360.0f32.min(screen.width() - 40.0);
+        egui::Area::new(Id::unique("lsp-rename-scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.left_top())
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        egui::Area::new(Id::unique("lsp-rename-prompt"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(
+                screen.center().x - width / 2.0,
+                (screen.top() + screen.height() * 0.25).max(screen.top() + 40.0),
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::active().surface)
+                    .stroke(Stroke::new(1.0, theme::active().border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
+                    .inner_margin(Margin::same(space::M as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(width - space::M * 2.0);
+                        ui.label(
+                            RichText::new(format!("Rename Symbol · {}", prompt.word))
+                                .font(crate::theme::ui_medium(12.5))
+                                .color(theme::active().text),
+                        );
+                        ui.add_space(space::S);
+                        let edit = crate::ui::field(
+                            ui,
+                            ui.available_width(),
+                            &mut prompt.value,
+                            crate::ui::Field::new("lsp-rename-input", 13.0, theme::active())
+                                .hint("New name"),
+                            theme::active(),
+                        );
+                        if prompt.focus {
+                            edit.request_focus();
+                            prompt.focus = false;
+                        }
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter && (edit.has_focus() || edit.lost_focus()) {
+                            submit = true;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close = true;
+                        }
+                    });
+            });
+        if submit && !close {
+            self.submit_rename_symbol(prompt);
+            return;
+        }
+        if !close {
+            self.lsp_rename_prompt = Some(prompt);
+        }
+    }
+
+    fn lsp_popups(&mut self, ctx: &egui::Context) {
+        let theme = *theme::active();
+        if let Some(hover) = &self.lsp_hover {
+            if crate::lsp::show_hover(ctx, hover, &theme)
+                || ctx.input(|i| i.pointer.any_click())
+            {
+                self.lsp_hover = None;
+            }
+        }
+        if let Some(sig) = &self.lsp_signature {
+            if crate::lsp::show_signature(ctx, sig, &theme) {
+                self.lsp_signature = None;
+            }
+        }
+        let quick_action = match self.lsp_quick_fix.as_mut() {
+            Some(state) => crate::lsp::show_quick_fix(ctx, state, &theme),
+            None => crate::lsp::QuickFixAction::None,
+        };
+        match quick_action {
+            crate::lsp::QuickFixAction::Pick(idx) => {
+                let action = self
+                    .lsp_quick_fix
+                    .take()
+                    .and_then(|ui_state| ui_state.actions.into_iter().nth(idx));
+                if let Some(action) = action {
+                    if let Some(edit) = action.edit.clone() {
+                        let files = self.lsp_preview(&edit);
+                        if files.is_empty() {
+                            self.toast("Quick fix made no changes", true);
+                        } else {
+                            let title = action.title.clone();
+                            self.apply_file_previews(&files, &title);
+                        }
+                    } else {
+                        self.toast(format!("{} needs no edit", action.title), false);
+                    }
+                }
+            }
+            crate::lsp::QuickFixAction::Cancel => self.lsp_quick_fix = None,
+            crate::lsp::QuickFixAction::None => {}
+        }
+        let rename_action = match self.lsp_rename_preview.as_ref() {
+            Some(preview) => crate::lsp::show_rename_preview(ctx, preview, &theme),
+            None => crate::lsp::RenamePreviewAction::None,
+        };
+        match rename_action {
+            crate::lsp::RenamePreviewAction::Apply => {
+                if let Some(preview) = self.lsp_rename_preview.take() {
+                    let label = format!(
+                        "Renamed '{}' to '{}'",
+                        preview.word, preview.new_name
+                    );
+                    self.apply_file_previews(&preview.files, &label);
+                }
+            }
+            crate::lsp::RenamePreviewAction::Cancel => self.lsp_rename_preview = None,
+            crate::lsp::RenamePreviewAction::None => {}
+        }
     }
 
     fn rename_modal(&mut self, ctx: &egui::Context) {
@@ -7936,6 +8607,7 @@ impl eframe::App for OxiApp {
             self.poll_diagnostics();
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+        self.poll_lsp(&ctx);
         if self.test_run.is_some() {
             self.poll_tests();
             if self.test_run.as_ref().is_some_and(|run| !run.is_done()) {
@@ -8151,10 +8823,11 @@ impl eframe::App for OxiApp {
                         .inner_margin(Margin::ZERO),
                 );
             let workspace = self.workspace.clone();
+            let merged = self.merged_problems();
             panel.show(ui, |ui| {
                 let outcome = crate::ui::problems_view::show(
                     ui,
-                    &self.problems,
+                    &merged,
                     self.diag_running,
                     workspace.as_deref(),
                     theme::active(),
@@ -8397,6 +9070,8 @@ impl eframe::App for OxiApp {
         self.add_model_modal(&ctx);
         self.goto_modal(&ctx);
         self.rename_modal(&ctx);
+        self.lsp_rename_modal(&ctx);
+        self.lsp_popups(&ctx);
         self.discard_modal(&ctx);
         self.diff_modal(&ctx);
         self.fs_prompt(&ctx);
@@ -8428,6 +9103,7 @@ impl eframe::App for OxiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.lsp.shutdown();
         self.terminal.close();
         crate::recovery::clear();
         self.save_session_snapshot();

@@ -18,6 +18,7 @@ pub mod image_util;
 pub mod keymap;
 pub mod lang;
 pub mod links;
+pub mod lsp;
 pub mod mcp;
 pub mod model_config;
 pub mod notify;

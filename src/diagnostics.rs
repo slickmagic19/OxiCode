@@ -29,6 +29,9 @@ pub struct Diagnostic {
     pub col: usize,
     pub severity: Severity,
     pub message: String,
+    /// Which tool reported the problem, when it is not the built-in checker
+    /// (for example the `LSP` language server tag).
+    pub source: Option<String>,
 }
 
 impl Diagnostic {
@@ -118,6 +121,7 @@ pub fn parse_rust(text: &str, workspace: &Path) -> Vec<Diagnostic> {
                     .map(|m| m.as_str())
                     .unwrap_or_default()
                     .to_string(),
+                source: None,
             });
         }
     }
@@ -152,6 +156,7 @@ pub fn parse_tsc(text: &str, workspace: &Path) -> Vec<Diagnostic> {
                     .map(|m| m.as_str())
                     .unwrap_or_default()
                     .to_string(),
+                source: None,
             });
         }
     }
