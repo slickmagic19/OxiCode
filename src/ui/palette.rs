@@ -1,7 +1,9 @@
 use crate::icons::{self, Icon};
 use crate::theme::{self, Theme};
 use crate::util::{fuzzy_indices, fuzzy_score, middle_ellipsis};
-use egui::{pos2, vec2, Color32, CornerRadius, Key, Margin, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{
+    pos2, vec2, Color32, CornerRadius, Key, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PaletteMode {
@@ -49,6 +51,8 @@ pub enum Command {
     UnfoldRegion,
     FoldAll,
     UnfoldAll,
+    RunTestAtCursor,
+    RunAllTests,
 }
 
 pub struct PaletteState {
@@ -92,7 +96,7 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Go to Line…", Command::GotoLine, "Ctrl+G"),
         ("Go to Symbol in File…", Command::GotoSymbol, "Ctrl+Shift+O"),
         ("Go to Definition", Command::GotoDefinition, "F12"),
-        ("Go to References", Command::FindReferences, "Shift+F12"),
+        ("Find References", Command::FindReferences, "Shift+F12"),
         ("Format Document", Command::FormatDocument, "Shift+Alt+F"),
         ("Find in File…", Command::FindInFile, "Ctrl+F"),
         ("Replace in File…", Command::ReplaceInFile, "Ctrl+H"),
@@ -125,6 +129,12 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Refresh Agent", Command::RefreshAgent, ""),
         ("Restart Kilo Kernel", Command::RestartAgent, ""),
         ("Open Settings", Command::Settings, "Ctrl+,"),
+        (
+            "Run Test at Cursor",
+            Command::RunTestAtCursor,
+            "Ctrl+Shift+R",
+        ),
+        ("Run All Tests", Command::RunAllTests, "Ctrl+Shift+Alt+R"),
     ]
 }
 
@@ -136,10 +146,210 @@ fn command_label(cmd: Command) -> &'static str {
         .unwrap_or("Command")
 }
 
-struct FileHit {
-    path: String,
-    score: i32,
-    recent: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileHit {
+    pub path: String,
+    pub score: i32,
+    pub recent: bool,
+}
+
+/// Quick-open ordering for the file mode. With an empty query the recently
+/// opened files come first in recency order, followed by the rest of the
+/// workspace; a query scores by fuzzy match with a boost for recents.
+pub fn file_hits(files: &[String], recent: &[String], query: &str) -> Vec<FileHit> {
+    let q = query.trim();
+    let mut hits: Vec<FileHit> = Vec::new();
+    if q.is_empty() {
+        for path in recent.iter().filter(|p| files.iter().any(|f| f == *p)) {
+            if hits.len() >= 80 {
+                break;
+            }
+            if hits.iter().any(|h| h.path == *path) {
+                continue;
+            }
+            hits.push(FileHit {
+                path: path.clone(),
+                score: 0,
+                recent: true,
+            });
+        }
+        for p in files {
+            if hits.len() >= 80 {
+                break;
+            }
+            if !recent.iter().any(|r| r == p) {
+                hits.push(FileHit {
+                    path: p.clone(),
+                    score: 0,
+                    recent: false,
+                });
+            }
+        }
+    } else {
+        for f in files {
+            if let Some(score) = fuzzy_score(q, f) {
+                let recent = recent.iter().any(|r| r == f);
+                hits.push(FileHit {
+                    path: f.clone(),
+                    score: if recent { score + RECENT_BOOST } else { score },
+                    recent,
+                });
+            }
+        }
+        hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+        hits.truncate(80);
+    }
+    hits
+}
+
+/// Combine the open tabs with their most-recently-used order: tabs that are
+/// still open come back newest-first, and anything not yet visited follows in
+/// tab order.
+pub fn mru_order(open: &[String], mru: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in mru {
+        if open.iter().any(|o| o == path) && !out.iter().any(|p| p == path) {
+            out.push(path.clone());
+        }
+    }
+    for path in open {
+        if !out.iter().any(|p| p == path) {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
+/// The docked edge of the editor area a dragged tab is hovering over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitSide {
+    Left,
+    Right,
+}
+
+/// Which edge of the editor pane `pos` is over, if any. The outer fifth on
+/// each side (below the tab strip) is the drop zone for a split.
+pub fn split_zone(pane: egui::Rect, tab_strip_h: f32, pos: egui::Pos2) -> Option<SplitSide> {
+    if pane.width() <= 0.0 || pos.y < pane.top() + tab_strip_h {
+        return None;
+    }
+    if !pane.contains(pos) {
+        return None;
+    }
+    let zone = (pane.width() * 0.20).clamp(36.0, 200.0);
+    if pos.x <= pane.left() + zone {
+        Some(SplitSide::Left)
+    } else if pos.x >= pane.right() - zone {
+        Some(SplitSide::Right)
+    } else {
+        None
+    }
+}
+
+/// State of the Ctrl+Tab most-recently-used tab switcher popup.
+#[derive(Default)]
+pub struct SwitcherState {
+    pub open: bool,
+    /// Display paths in MRU order, newest first.
+    pub order: Vec<String>,
+    pub selected: usize,
+}
+
+/// Draw the Ctrl+Tab switcher: open tabs in most-recently-used order with the
+/// selection highlighted.
+pub fn show_switcher(ctx: &egui::Context, state: &SwitcherState, theme: &Theme) {
+    if !state.open || state.order.is_empty() {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let width = 440.0f32.min(screen.width() - 40.0);
+    let anchor = pos2(
+        screen.center().x - width / 2.0,
+        (screen.top() + screen.height() * 0.22).max(screen.top() + 40.0),
+    );
+    egui::Area::new(egui::Id::unique("tab-switcher"))
+        .order(crate::ui::MODAL_ORDER)
+        .fixed_pos(anchor)
+        .interactable(true)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme.surface)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(theme::space::RADIUS_L))
+                .inner_margin(Margin::same(theme::space::S as i8))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 14],
+                    blur: 36,
+                    spread: 0,
+                    color: Color32::from_black_alpha(170),
+                })
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let shown = state.order.len().min(10);
+                    let start = if state.selected >= shown {
+                        state.selected + 1 - shown
+                    } else {
+                        0
+                    };
+                    for (idx, path) in state.order.iter().enumerate().skip(start).take(shown)
+                    {
+                        let selected = idx == state.selected;
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+                        if selected {
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(4),
+                                theme.accent_soft,
+                            );
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, theme.accent_line),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let (dir, name) = split_path(path);
+                        let color = if selected { theme.text } else { theme.text_dim };
+                        let name_w = ui
+                            .painter()
+                            .layout_no_wrap(name.clone(), theme::ui_font(12.5), color)
+                            .size()
+                            .x;
+                        ui.painter().text(
+                            pos2(rect.left() + 10.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            name,
+                            if selected {
+                                theme::ui_medium(12.5)
+                            } else {
+                                theme::ui_font(12.5)
+                            },
+                            color,
+                        );
+                        if !dir.is_empty() {
+                            let dir_x = rect.left() + 10.0 + name_w + 8.0;
+                            let available = (rect.right() - dir_x - 10.0).max(20.0);
+                            ui.painter().text(
+                                pos2(dir_x, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                crate::design::ellipsize(&dir, available, 5.6),
+                                theme::ui_font(10.5),
+                                theme.text_faint,
+                            );
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Ctrl+Tab cycle · release Ctrl or Enter to switch · Esc cancels")
+                                .size(9.5)
+                                .color(theme.text_disabled),
+                        );
+                    });
+                });
+        });
 }
 
 /// The name a header line declares, for breadcrumbs: `fn draw(` gives `draw`.
@@ -917,41 +1127,7 @@ pub fn show(
         }
         syms = scored.into_iter().map(|(_, sym)| sym).take(120).collect();
     } else if state.mode == PaletteMode::Files {
-        let q = state.query.trim();
-        if q.is_empty() {
-            for path in recent.iter().filter(|p| files.iter().any(|f| f == *p)) {
-                hits.push(FileHit {
-                    path: path.clone(),
-                    score: 0,
-                    recent: true,
-                });
-            }
-            for p in files {
-                if hits.len() >= 80 {
-                    break;
-                }
-                if !recent.iter().any(|r| r == p) {
-                    hits.push(FileHit {
-                        path: p.clone(),
-                        score: 0,
-                        recent: false,
-                    });
-                }
-            }
-        } else {
-            for f in files {
-                if let Some(score) = fuzzy_score(q, f) {
-                    let recent = recent.iter().any(|r| r == f);
-                    hits.push(FileHit {
-                        path: f.clone(),
-                        score: if recent { score + RECENT_BOOST } else { score },
-                        recent,
-                    });
-                }
-            }
-            hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
-            hits.truncate(80);
-        }
+        hits = file_hits(files, recent, &state.query);
     } else {
         let q = state.query.trim().to_lowercase();
         cmds = commands()
@@ -1086,7 +1262,26 @@ pub fn show(
                                 if hits.is_empty() {
                                     empty_hint(ui, "No matching files", theme);
                                 }
+                                let mut last_kind: Option<bool> = None;
                                 for (idx, hit) in hits.iter().enumerate() {
+                                    if state.query.trim().is_empty()
+                                        && last_kind != Some(hit.recent)
+                                    {
+                                        let label = if hit.recent {
+                                            "RECENT"
+                                        } else {
+                                            "WORKSPACE FILES"
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(theme::space::L);
+                                            ui.label(
+                                                RichText::new(label)
+                                                    .size(9.5)
+                                                    .color(theme.text_disabled),
+                                            );
+                                        });
+                                        last_kind = Some(hit.recent);
+                                    }
                                     let selected = idx == state.selected;
                                     let resp = row(ui, panel_w, selected, theme, |ui| {
                                         let (dir, name) = split_path(&hit.path);
@@ -1447,6 +1642,277 @@ fn empty_hint(ui: &mut Ui, text: &str, theme: &Theme) {
 /// Public for the status bar/command descriptions.
 pub fn describe(cmd: Command) -> &'static str {
     command_label(cmd)
+}
+
+/// One find-references row shown in the reference list overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferenceItem {
+    pub rel: String,
+    /// 1-based line.
+    pub line: usize,
+    /// 0-based char column.
+    pub col: usize,
+    pub snippet: String,
+}
+
+/// Open/selection state for the references overlay (Shift+F12).
+#[derive(Default)]
+pub struct ReferencesUi {
+    pub open: bool,
+    pub title: String,
+    pub selected: usize,
+    pub focus: bool,
+}
+
+/// Palette-style list of reference hits: file:line plus the matching source
+/// line. Enter or a click returns the row's index; Escape closes.
+pub fn show_references(
+    ctx: &egui::Context,
+    state: &mut ReferencesUi,
+    items: &[ReferenceItem],
+    theme: &Theme,
+) -> Option<usize> {
+    if !state.open {
+        return None;
+    }
+    let screen = ctx.content_rect();
+    let panel_w = 640.0f32.min(screen.width() - 40.0);
+    let mut chosen: Option<usize> = None;
+    let mut close = false;
+    let count = items.len();
+    state.selected = state.selected.min(count.saturating_sub(1));
+
+    egui::Area::new(egui::Id::unique("references-scrim"))
+        .order(crate::ui::SCRIM_ORDER)
+        .fixed_pos(pos2(0.0, 0.0))
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+            if resp.clicked() {
+                close = true;
+            }
+        });
+
+    let anchor = pos2(
+        screen.center().x - panel_w / 2.0,
+        (screen.top() + (screen.height() * 0.16).max(56.0))
+            .min((screen.bottom() - 300.0).max(screen.top() + 24.0)),
+    );
+    egui::Area::new(egui::Id::unique("references-panel"))
+        .order(crate::ui::MODAL_ORDER)
+        .fixed_pos(anchor)
+        .interactable(true)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme.surface)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(theme::space::RADIUS_L))
+                .inner_margin(Margin::ZERO)
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 18],
+                    blur: 48,
+                    spread: 0,
+                    color: Color32::from_black_alpha(200),
+                })
+                .show(ui, |ui| {
+                    ui.set_width(panel_w);
+                    ui.allocate_ui_with_layout(
+                        vec2(panel_w, 48.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add_space(theme::space::L);
+                            let (irect, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            icons::paint(ui.painter(), irect, Icon::Search, theme.text_faint, 1.3);
+                            ui.add_space(theme::space::XS);
+                            ui.label(
+                                RichText::new(format!(
+                                    "References to {}  ·  {} result{}",
+                                    state.title,
+                                    count,
+                                    if count == 1 { "" } else { "s" }
+                                ))
+                                .size(13.0)
+                                .color(theme.text),
+                            );
+                            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                            let up = ui.input(|i| i.key_pressed(Key::ArrowUp));
+                            let down = ui.input(|i| i.key_pressed(Key::ArrowDown));
+                            let esc = ui.input(|i| i.key_pressed(Key::Escape));
+                            if esc {
+                                close = true;
+                            }
+                            if up && count > 0 {
+                                state.selected = (state.selected + count - 1) % count;
+                            }
+                            if down && count > 0 {
+                                state.selected = (state.selected + 1) % count;
+                            }
+                            if enter && count > 0 {
+                                chosen = Some(state.selected);
+                            }
+                        },
+                    );
+                    crate::ui::hline(ui, theme);
+                    ui.add_space(theme::space::XS);
+                    crate::ui::vscroll(ui, "references-results")
+                        .max_height(360.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if items.is_empty() {
+                                empty_hint(ui, "No references found", theme);
+                            }
+                            for (idx, item) in items.iter().enumerate() {
+                                let selected = idx == state.selected;
+                                let resp = row(ui, panel_w, selected, theme, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}:{}", item.rel, item.line))
+                                            .size(11.0)
+                                            .color(theme.text_faint),
+                                    );
+                                    ui.add_space(theme::space::S);
+                                    ui.label(
+                                        RichText::new(item.snippet.as_str())
+                                            .size(12.0)
+                                            .color(theme.text),
+                                    );
+                                });
+                                if resp.clicked() {
+                                    chosen = Some(idx);
+                                }
+                            }
+                        });
+                    crate::ui::hline(ui, theme);
+                    ui.horizontal(|ui| {
+                        ui.add_space(theme::space::L);
+                        ui.label(
+                            RichText::new("↑↓ select  ·  Enter open  ·  esc close")
+                                .size(10.0)
+                                .color(theme.text_faint),
+                        );
+                    });
+                    ui.add_space(theme::space::S);
+                });
+        });
+
+    if chosen.is_some() || close {
+        state.open = false;
+        state.selected = 0;
+    }
+    chosen
+}
+
+/// Height of the breadcrumb strip above the editor.
+pub const BREADCRUMB_H: f32 = 22.0;
+
+/// Compact breadcrumb bar: path segments first, then the enclosing symbols
+/// (outermost to innermost). Segments with a line target are clickable and
+/// return that 1-based line. Returns `None` when nothing was clicked.
+pub fn breadcrumb_bar(
+    ui: &mut Ui,
+    crumbs: &[(String, Option<usize>)],
+    theme: &Theme,
+) -> Option<usize> {
+    if crumbs.is_empty() {
+        return None;
+    }
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), BREADCRUMB_H), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, theme.panel);
+    let live = ui.rect_contains_pointer(rect);
+    let font = theme::ui_font(11.0);
+    let sep_font = font.clone();
+    let sep = ui
+        .painter()
+        .layout_no_wrap("›".to_owned(), sep_font, theme.text_disabled);
+    let sep_w = sep.size().x;
+    let gap = sep_w + 8.0;
+    let pad = theme::space::M;
+    let avail = (rect.width() - 2.0 * pad).max(1.0);
+
+    let widths: Vec<f32> = crumbs
+        .iter()
+        .map(|(label, _)| {
+            ui.painter()
+                .layout_no_wrap(label.clone(), font.clone(), theme.text_dim)
+                .size()
+                .x
+        })
+        .collect();
+    let mut total: f32 = widths.iter().sum::<f32>() + gap * (crumbs.len().saturating_sub(1)) as f32;
+    // Drop leading path crumbs until the trail fits, always keeping at least
+    // the file name and the innermost symbol so the end stays readable.
+    let mut start = 0usize;
+    while total > avail && crumbs.len().saturating_sub(start) > 2 {
+        total -= widths[start] + gap;
+        start += 1;
+    }
+
+    let painter = ui.painter().with_clip_rect(rect);
+    let mut x = rect.left() + pad;
+    let mut jump: Option<usize> = None;
+    if start > 0 {
+        let dots = painter.layout_no_wrap("…".to_owned(), font.clone(), theme.text_disabled);
+        let w = dots.size().x;
+        if x + w <= rect.right() - pad {
+            painter.galley(
+                pos2(x, rect.top() + (BREADCRUMB_H - dots.size().y) * 0.5),
+                dots,
+                theme.text_disabled,
+            );
+            x += w + gap;
+        }
+    }
+    for (offset, (label, target)) in crumbs[start..].iter().enumerate() {
+        let i = start + offset;
+        let w = widths[i];
+        if x > rect.right() - pad {
+            break;
+        }
+        let item = Rect::from_min_size(
+            pos2(x, rect.top() + (BREADCRUMB_H - 16.0) * 0.5),
+            vec2(w.max(1.0), 16.0),
+        );
+        let sense = if live && target.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let resp = ui.interact(item, ui.make_persistent_id(("crumb-bar", i)), sense);
+        let color = match target {
+            Some(_) if resp.hovered() => theme.text,
+            Some(_) => theme.text_dim,
+            None => theme.text_faint,
+        };
+        let galley = painter.layout_no_wrap(label.clone(), font.clone(), color);
+        painter.galley(
+            pos2(
+                item.left(),
+                rect.top() + (BREADCRUMB_H - galley.size().y) * 0.5,
+            ),
+            galley,
+            color,
+        );
+        if resp.clicked() {
+            jump = *target;
+        }
+        x += w;
+        if i + 1 < crumbs.len() {
+            painter.galley(
+                pos2(x + 4.0, rect.top() + (BREADCRUMB_H - sep.size().y) * 0.5),
+                sep.clone(),
+                theme.text_disabled,
+            );
+            x += gap;
+        }
+    }
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, theme.border_soft),
+    );
+    jump
 }
 
 #[cfg(test)]

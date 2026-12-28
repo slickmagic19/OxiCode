@@ -12,6 +12,8 @@ pub struct Terminal {
     child: Child,
     stdin: ChildStdin,
     buffer: Arc<Mutex<(String, u64)>>,
+    /// Tab caption: the shell name or the task that owns this session.
+    pub title: String,
     pub cwd: PathBuf,
     pub input: String,
     pub history: Vec<String>,
@@ -19,18 +21,49 @@ pub struct Terminal {
     pub focus: bool,
 }
 
+/// Name of the default shell on this platform, used to title fresh tabs.
+pub fn default_title() -> String {
+    if cfg!(windows) {
+        "powershell".to_string()
+    } else {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        Path::new(&shell)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "shell".to_string())
+    }
+}
+
 impl Terminal {
     pub fn spawn(cwd: &Path) -> Result<Self, String> {
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("powershell");
-            c.args(["-NoLogo", "-NoProfile", "-Command", "-"]);
-            c
+        Self::spawn_titled(cwd, &default_title())
+    }
+
+    /// Spawn a shell session with a custom tab title.
+    pub fn spawn_titled(cwd: &Path, title: &str) -> Result<Self, String> {
+        if cfg!(windows) {
+            Self::spawn_program(
+                cwd,
+                title,
+                "powershell",
+                &["-NoLogo", "-NoProfile", "-Command", "-"],
+            )
         } else {
             let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-            let mut c = Command::new(shell);
-            c.arg("-i");
-            c
-        };
+            Self::spawn_program(cwd, title, &shell, &["-i"])
+        }
+    }
+
+    /// Spawn an arbitrary program with piped stdio; the tab logic runs on top.
+    pub fn spawn_program(
+        cwd: &Path,
+        title: &str,
+        program: &str,
+        args: &[&str],
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
         cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -78,6 +111,7 @@ impl Terminal {
             child,
             stdin,
             buffer,
+            title: title.to_string(),
             cwd: cwd.to_path_buf(),
             input: String::new(),
             history: Vec::new(),

@@ -51,6 +51,9 @@ impl Scope {
 /// The categories in the left rail, in VS Code's order and wording.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
+    /// One page for the things people reach for first: font, size, indentation,
+    /// theme and accent.
+    EditorFonts,
     #[default]
     TextEditor,
     Workbench,
@@ -61,7 +64,8 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 6] = [
+    const ALL: [Page; 7] = [
+        Page::EditorFonts,
         Page::TextEditor,
         Page::Workbench,
         Page::Window,
@@ -72,6 +76,7 @@ impl Page {
 
     fn label(self) -> &'static str {
         match self {
+            Page::EditorFonts => "Editor & Fonts",
             Page::TextEditor => "Text Editor",
             Page::Workbench => "Workbench",
             Page::Window => "Window",
@@ -121,7 +126,7 @@ struct State {
     offset: f32,
     sections: Vec<(Page, f32)>,
     jump: Option<Page>,
-    counts: [usize; 6],
+    counts: [usize; 7],
     total: usize,
     /// Action id whose shortcut is waiting for the next key chord.
     capture: Option<String>,
@@ -236,22 +241,25 @@ pub fn show(
 
     // Pass one while searching: count matches per category without painting
     // anything, so empty sections stay out of the rail and the list.
-    let mut counts = [0usize; 6];
+    let mut counts = [0usize; 7];
     if searching {
         let mut dry = Rows::counting(&st.query);
         let mut sink = SettingsAction::default();
         let mut mark = 0usize;
-        text_editor(ui, settings, defaults, theme, &mut dry, &mut sink);
+        editor_fonts(ui, settings, defaults, theme, &mut dry, &mut sink);
         counts[0] = dry.total - mark;
         mark = dry.total;
-        workbench(ui, settings, defaults, theme, &mut dry, &mut sink);
+        text_editor(ui, settings, defaults, theme, &mut dry, &mut sink);
         counts[1] = dry.total - mark;
         mark = dry.total;
-        window(ui, settings, defaults, theme, &mut dry, &mut sink);
+        workbench(ui, settings, defaults, theme, &mut dry, &mut sink);
         counts[2] = dry.total - mark;
         mark = dry.total;
-        features(ui, settings, defaults, theme, &mut dry, &mut sink);
+        window(ui, settings, defaults, theme, &mut dry, &mut sink);
         counts[3] = dry.total - mark;
+        mark = dry.total;
+        features(ui, settings, defaults, theme, &mut dry, &mut sink);
+        counts[4] = dry.total - mark;
         mark = dry.total;
         application(
             ui,
@@ -266,7 +274,7 @@ pub fn show(
             &mut dry,
             &mut sink,
         );
-        counts[4] = dry.total - mark;
+        counts[5] = dry.total - mark;
         mark = dry.total;
         keybindings(
             ui,
@@ -277,7 +285,7 @@ pub fn show(
             &mut sink,
             &mut st.capture,
         );
-        counts[5] = dry.total - mark;
+        counts[6] = dry.total - mark;
         st.counts = counts;
         st.total = dry.total;
     }
@@ -388,22 +396,26 @@ pub fn show(
         let shown = |index: usize| !searching || counts[index] > 0;
 
         if shown(0) {
+            heading(ui, Page::EditorFonts);
+            editor_fonts(ui, settings, defaults, theme, &mut rows, &mut action);
+        }
+        if shown(1) {
             heading(ui, Page::TextEditor);
             text_editor(ui, settings, defaults, theme, &mut rows, &mut action);
         }
-        if shown(1) {
+        if shown(2) {
             heading(ui, Page::Workbench);
             workbench(ui, settings, defaults, theme, &mut rows, &mut action);
         }
-        if shown(2) {
+        if shown(3) {
             heading(ui, Page::Window);
             window(ui, settings, defaults, theme, &mut rows, &mut action);
         }
-        if shown(3) {
+        if shown(4) {
             heading(ui, Page::Features);
             features(ui, settings, defaults, theme, &mut rows, &mut action);
         }
-        if shown(4) {
+        if shown(5) {
             heading(ui, Page::Application);
             application(
                 ui,
@@ -419,7 +431,7 @@ pub fn show(
                 &mut action,
             );
         }
-        if shown(5) {
+        if shown(6) {
             heading(ui, Page::Keybindings);
             keybindings(
                 ui,
@@ -749,7 +761,7 @@ fn section_header(ui: &mut Ui, theme: &Theme, title: &str) {
     );
 }
 
-fn text_editor(
+fn editor_fonts(
     ui: &mut Ui,
     s: &mut Settings,
     d: &Settings,
@@ -757,6 +769,47 @@ fn text_editor(
     rows: &mut Rows<'_>,
     action: &mut SettingsAction,
 ) {
+    if rows.hit(
+        "Editor: Font Family",
+        "Monospace typeface for the editor, terminal and other code surfaces.",
+    ) {
+        let mut options: Vec<(String, String)> = theme::mono_font_options()
+            .into_iter()
+            .map(|(k, l)| (k.to_string(), l.to_string()))
+            .collect();
+        let current = s.font_family_key().to_string();
+        if !options.iter().any(|(k, _)| *k == current) {
+            let label = theme::MONO_FONTS
+                .iter()
+                .find(|f| f.key == current)
+                .map(|f| f.label.to_string())
+                .unwrap_or_else(|| current.clone());
+            options.push((current.clone(), label));
+        }
+        let labels: Vec<&str> = options.iter().map(|(_, l)| l.as_str()).collect();
+        let index = options.iter().position(|(k, _)| *k == current).unwrap_or(0);
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Font Family",
+            "Monospace typeface for the editor, terminal and other code surfaces.",
+            s.font_family_key() != d.font_family_key(),
+            196.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "font-family", &labels, index) {
+                Some(picked) if picked != index => {
+                    s.set_font_family(&options[picked].0);
+                    true
+                }
+                _ => false,
+            },
+        );
+        if out.reset {
+            s.font_family = d.font_family.clone();
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
     if rows.hit("Editor: Font Size", "Controls the font size in pixels.") {
         let out = setting(
             ui,
@@ -774,6 +827,117 @@ fn text_editor(
         }
         action.edited |= out.changed;
     }
+    if rows.hit(
+        "Editor: Tab Size",
+        "The number of spaces an indentation level uses, or detect it from the file.",
+    ) {
+        let choices = ["Detect from file", "2", "3", "4", "8"];
+        let index = match s.indent_width {
+            None => 0,
+            Some(2) => 1,
+            Some(3) => 2,
+            Some(4) => 3,
+            _ => 4,
+        };
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Tab Size",
+            "The number of spaces an indentation level uses, or detect it from the file.",
+            s.indent_width != d.indent_width,
+            186.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "tab-size", &choices, index) {
+                Some(0) => {
+                    s.indent_width = None;
+                    true
+                }
+                Some(n) => {
+                    s.indent_width = Some(match n {
+                        1 => 2,
+                        2 => 3,
+                        3 => 4,
+                        _ => 8,
+                    });
+                    true
+                }
+                None => false,
+            },
+        );
+        if out.reset {
+            s.indent_width = d.indent_width;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Color Theme",
+        "Specifies the colour theme OxiCode starts in.",
+    ) {
+        let mut mode = s.mode();
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Color Theme",
+            "Specifies the colour theme OxiCode starts in.",
+            s.mode() != d.mode(),
+            200.0,
+            26.0,
+            |ui| {
+                let picked = mode_switch(ui, theme, mode);
+                if picked != mode {
+                    mode = picked;
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        if out.changed {
+            s.set_mode(mode);
+        }
+        if out.reset {
+            s.set_mode(d.mode());
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Accent Color",
+        "Tints buttons, focus rings, links and the selection.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Accent Color",
+            "Tints buttons, focus rings, links and the selection.",
+            s.accent() != d.accent(),
+            186.0,
+            26.0,
+            |ui| match accent_picker(ui, theme, s.accent()) {
+                Some(picked) => {
+                    s.set_accent(picked);
+                    true
+                }
+                None => false,
+            },
+        );
+        if out.reset {
+            s.set_accent(d.accent());
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+}
+
+fn text_editor(
+    ui: &mut Ui,
+    s: &mut Settings,
+    d: &Settings,
+    theme: &Theme,
+    rows: &mut Rows<'_>,
+    action: &mut SettingsAction,
+) {
     if rows.hit(
         "Editor: Line Numbers",
         "Controls the display of line numbers in the editor gutter.",
@@ -903,47 +1067,6 @@ fn text_editor(
         action.edited |= out.changed;
     }
     if rows.hit(
-        "Editor: Tab Size",
-        "The number of spaces an indentation level uses, or detect it from the file.",
-    ) {
-        let choices = ["Detect from file", "2", "4", "8"];
-        let index = match s.indent_width {
-            None => 0,
-            Some(2) => 1,
-            Some(4) => 2,
-            _ => 3,
-        };
-        let out = setting(
-            ui,
-            theme,
-            "Editor: Tab Size",
-            "The number of spaces an indentation level uses, or detect it from the file.",
-            s.indent_width != d.indent_width,
-            186.0,
-            26.0,
-            |ui| match dropdown(ui, theme, "tab-size", &choices, index) {
-                Some(0) => {
-                    s.indent_width = None;
-                    true
-                }
-                Some(n) => {
-                    s.indent_width = Some(match n {
-                        1 => 2,
-                        2 => 4,
-                        _ => 8,
-                    });
-                    true
-                }
-                None => false,
-            },
-        );
-        if out.reset {
-            s.indent_width = d.indent_width;
-            action.edited = true;
-        }
-        action.edited |= out.changed;
-    }
-    if rows.hit(
         "Editor: Sticky Scroll",
         "Pins the enclosing scopes to the top of the editor while scrolling.",
     ) {
@@ -998,66 +1121,6 @@ fn workbench(
     rows: &mut Rows<'_>,
     action: &mut SettingsAction,
 ) {
-    if rows.hit(
-        "Workbench: Color Theme",
-        "Specifies the colour theme OxiCode starts in.",
-    ) {
-        let labels: Vec<&str> = theme::Mode::ALL.iter().map(|m| m.label()).collect();
-        let index = theme::Mode::ALL
-            .iter()
-            .position(|m| *m == s.mode())
-            .unwrap_or(0);
-        let out = setting(
-            ui,
-            theme,
-            "Workbench: Color Theme",
-            "Specifies the colour theme OxiCode starts in.",
-            s.mode() != d.mode(),
-            186.0,
-            26.0,
-            |ui| match dropdown(ui, theme, "color-theme", &labels, index) {
-                Some(picked) if picked != index => {
-                    s.set_mode(theme::Mode::ALL[picked]);
-                    true
-                }
-                _ => false,
-            },
-        );
-        if out.reset {
-            s.set_mode(d.mode());
-            action.edited = true;
-        }
-        action.edited |= out.changed;
-    }
-    if rows.hit(
-        "Workbench: Accent Color",
-        "Tints buttons, focus rings, links and the selection.",
-    ) {
-        let accents = theme::Accent::ALL;
-        let labels: Vec<&str> = accents.iter().map(|a| a.label()).collect();
-        let index = accents.iter().position(|a| *a == s.accent()).unwrap_or(0);
-        let out = setting(
-            ui,
-            theme,
-            "Workbench: Accent Color",
-            "Tints buttons, focus rings, links and the selection.",
-            s.accent() != d.accent(),
-            186.0,
-            26.0,
-            |ui| match dropdown(ui, theme, "accent", &labels, index) {
-                Some(picked) if picked != index => {
-                    s.set_accent(accents[picked]);
-                    true
-                }
-                _ => false,
-            },
-        );
-        if out.reset {
-            s.set_accent(d.accent());
-            action.edited = true;
-        }
-        action.edited |= out.changed;
-    }
     if rows.hit(
         "Workbench: Breadcrumbs: Enabled",
         "Show the file path and symbol trail above the editor.",
@@ -2114,6 +2177,84 @@ fn setting(
 
 // ── Controls ────────────────────────────────────────────────────────────────
 
+/// DARK / LIGHT / System segmented switch for the colour theme.
+fn mode_switch(ui: &mut Ui, theme: &Theme, current: theme::Mode) -> theme::Mode {
+    let modes = [theme::Mode::Dark, theme::Mode::Light, theme::Mode::System];
+    let labels = ["DARK", "LIGHT", "System"];
+    let total = ui.available_width();
+    let gap = 4.0;
+    let w = ((total - gap * 2.0) / 3.0).max(36.0);
+    let mut picked = current;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (mode, label) in modes.iter().zip(labels) {
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+            let on = *mode == current;
+            let fill = if on { theme.accent } else { theme.surface_hi };
+            let stroke = if on {
+                theme.accent
+            } else if resp.hovered() {
+                theme.border_strong
+            } else {
+                theme.border
+            };
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(4),
+                fill,
+                Stroke::new(1.0, stroke),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                theme::ui_medium(10.5),
+                if on {
+                    theme::on_accent(fill)
+                } else {
+                    theme.text_dim
+                },
+            );
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                picked = *mode;
+            }
+        }
+    });
+    picked
+}
+
+/// Accent presets as colour dots; the active one carries a ring.
+fn accent_picker(ui: &mut Ui, theme: &Theme, current: theme::Accent) -> Option<theme::Accent> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for accent in theme::Accent::ALL {
+            let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+            let center = rect.center();
+            ui.painter().circle_filled(center, 7.0, accent.swatch());
+            if accent == current {
+                ui.painter()
+                    .circle_stroke(center, 9.0, Stroke::new(1.5, theme.text));
+            } else if resp.hovered() {
+                ui.painter()
+                    .circle_stroke(center, 9.0, Stroke::new(1.0, theme.border_strong));
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                picked = Some(accent);
+            }
+            let _ = resp.on_hover_text(accent.label());
+        }
+    });
+    picked
+}
+
 /// On/off settings use the app's switch rather than a VS Code checkbox: the
 /// rest of OxiCode reads this way, so settings should too.
 fn toggle(ui: &mut Ui, theme: &Theme, value: &mut bool) -> bool {
@@ -2415,7 +2556,7 @@ fn number_field(
         ui,
         rect.shrink2(vec2(8.0, 0.0)),
         &mut buf,
-        crate::ui::Field::new("settings-number", 13.0, theme),
+        crate::ui::Field::new(id, 13.0, theme),
     );
     let mut changed = false;
     if resp.changed() {
@@ -2463,7 +2604,7 @@ fn percent_field(
         ui,
         rect.shrink2(vec2(8.0, 0.0)),
         &mut buf,
-        crate::ui::Field::new("settings-percent", 13.0, theme),
+        crate::ui::Field::new(id, 13.0, theme),
     );
     let mut changed = false;
     if resp.changed() {

@@ -39,6 +39,12 @@ pub struct OxiApp {
     /// Symbols across the workspace, filled by the index job for Ctrl+T.
     ws_symbols: Vec<(String, String, usize)>,
     ws_symbols_pending: bool,
+    /// Workspace symbol cache backing F12, Shift+F12 and the palette.
+    symbol_index: crate::symbols::SymbolIndex,
+    symbol_index_root: Option<PathBuf>,
+    /// Find-references overlay state and its current rows.
+    references: palette::ReferencesUi,
+    reference_items: Vec<palette::ReferenceItem>,
     jobs_tx: Sender<JobResult>,
     jobs_rx: Receiver<JobResult>,
     open: Vec<OpenFile>,
@@ -66,8 +72,12 @@ pub struct OxiApp {
     agent: AgentData,
     agent_ui: AgentUi,
     agent_cmd: agent::WorkerHandle,
+    /// Per-turn snapshots of files the agent changed, for "Revert this turn".
+    checkpoints: crate::checkpoints::Checkpoints,
     agent_rx: Receiver<Ev>,
     palette: PaletteState,
+    /// Run Task picker: Cargo, npm and Make tasks from the workspace root.
+    task_palette: crate::ui::task_palette::TaskPaletteState,
     /// Side-by-side Markdown preview beside the focused editor (Ctrl+K V).
     preview: crate::ui::preview_view::PreviewState,
     settings_open: bool,
@@ -81,6 +91,11 @@ pub struct OxiApp {
     diag_running: bool,
     diag_rx: Option<std::sync::mpsc::Receiver<Vec<crate::diagnostics::Diagnostic>>>,
     diag_pending: bool,
+    /// Tests panel: visible, the running or most recent run, and whether its
+    /// gutter marks have been settled.
+    tests_open: bool,
+    test_run: Option<crate::test_runner::TestRun>,
+    test_settled: bool,
     window_focused: bool,
     attention: bool,
     closed_tabs: Vec<(std::path::PathBuf, crate::editor::Pos)>,
@@ -97,8 +112,13 @@ pub struct OxiApp {
     close_confirm: Option<usize>,
     pending_discard: Option<String>,
     diff_view: Option<(String, String)>,
+    diff_ui: crate::ui::git_view::DiffUi,
+    blame_key: Option<(std::path::PathBuf, u128, String)>,
+    blame_lines: std::collections::HashMap<usize, crate::git::BlameLine>,
+    blame: Option<crate::git::BlameLine>,
     applied_font: f32,
     applied_scale: f32,
+    applied_font_family: String,
     sidebar_width: f32,
     agent_width: f32,
     title: String,
@@ -128,6 +148,23 @@ pub struct OxiApp {
     chord_at: Option<Instant>,
     /// Tab being dragged along the strip, for reordering.
     tab_drag: Option<usize>,
+    /// Open tab paths in most-recently-activated order, newest first.
+    mru: Vec<PathBuf>,
+    /// Active tab path as last seen, so activation order can be tracked.
+    last_active_path: Option<PathBuf>,
+    /// Ctrl+Tab most-recently-used switcher popup.
+    switcher: palette::SwitcherState,
+    switcher_paths: Vec<PathBuf>,
+    /// Editor pane rect for detecting a tab dropped on a split edge.
+    editor_rect: egui::Rect,
+    /// Side highlighted while a tab is dragged over a split edge.
+    split_drop: Option<palette::SplitSide>,
+    /// Compare-with file picker, started from an Explorer row.
+    compare_pick: Option<ComparePick>,
+    /// Side-by-side comparison window.
+    compare: crate::ui::diff_view::CompareState,
+    /// Pending move waiting for collision confirmation: (from, to_dir).
+    move_confirm: Option<(PathBuf, PathBuf)>,
     /// When the caret last moved, so saving it can wait for a pause.
     caret_dirty_at: Option<Instant>,
     /// Zen mode hides the chrome; the pair is what it looked like before.
@@ -150,7 +187,7 @@ enum DragEdge {
 enum JobResult {
     Index(Vec<String>),
     Search(Vec<SearchHit>),
-    Symbols(Vec<(String, String, usize)>),
+    Symbols(PathBuf, crate::symbols::SymbolIndex),
 }
 
 use crate::ui::sidebar::{self, View as SidebarView};
@@ -201,6 +238,14 @@ impl NavHistory {
 struct SecondPane {
     open: Vec<OpenFile>,
     active: Option<usize>,
+}
+
+/// Workspace files offered by the Explorer's "Compare with…" picker.
+struct ComparePick {
+    source: PathBuf,
+    query: String,
+    selected: usize,
+    files: Vec<String>,
 }
 
 /// Run the language's formatter over `text` and return what it produced.
@@ -394,7 +439,7 @@ impl OxiApp {
                 .filter(|folder| folder.is_dir()),
         );
         let settings = workspace_settings.apply(&user_settings);
-        theme::install_fonts(&cc.egui_ctx);
+        theme::install_fonts_for(&cc.egui_ctx, settings.font_family_key());
         if let Some(system) = cc.egui_ctx.system_theme() {
             theme::set_system_dark(system == egui::Theme::Dark);
         }
@@ -413,7 +458,7 @@ impl OxiApp {
         let notifier = crate::notify::Notifier::spawn();
         let agent_cmd = agent::spawn(ev_tx, notifier.sender());
         let mut app = Self {
-            settings_page: settings_view::Page::TextEditor,
+            settings_page: settings_view::Page::EditorFonts,
             updater: {
                 let mut updater = crate::update::Updater::new();
                 // A build left staged by the last session is ready to swap in:
@@ -425,6 +470,15 @@ impl OxiApp {
             saved_toast_at: None,
             chord_at: None,
             tab_drag: None,
+            mru: Vec::new(),
+            last_active_path: None,
+            switcher: palette::SwitcherState::default(),
+            switcher_paths: Vec::new(),
+            editor_rect: egui::Rect::NOTHING,
+            split_drop: None,
+            compare_pick: None,
+            compare: crate::ui::diff_view::CompareState::default(),
+            move_confirm: None,
             caret_dirty_at: None,
             zen: false,
             zen_saved: (true, true),
@@ -433,6 +487,7 @@ impl OxiApp {
             autosave_at: None,
             applied_font: settings.mono_size,
             applied_scale: settings.ui_scale,
+            applied_font_family: settings.font_family_key().to_string(),
             sidebar_open: settings.sidebar_open,
             agent_open: settings.agent_open,
             sidebar_width: design::clamp_sidebar_width(settings.sidebar_width),
@@ -447,6 +502,10 @@ impl OxiApp {
             index_pending: false,
             ws_symbols: Vec::new(),
             ws_symbols_pending: false,
+            symbol_index: crate::symbols::SymbolIndex::default(),
+            symbol_index_root: None,
+            references: palette::ReferencesUi::default(),
+            reference_items: Vec::new(),
             jobs_tx,
             jobs_rx,
             open: Vec::new(),
@@ -471,7 +530,9 @@ impl OxiApp {
             },
             agent_cmd,
             agent_rx,
+            checkpoints: crate::checkpoints::Checkpoints::new(),
             palette: PaletteState::default(),
+            task_palette: crate::ui::task_palette::TaskPaletteState::default(),
             preview: crate::ui::preview_view::PreviewState::default(),
             settings_open: false,
             api_open: false,
@@ -481,6 +542,9 @@ impl OxiApp {
             diag_running: false,
             diag_rx: None,
             diag_pending: false,
+            tests_open: false,
+            test_run: None,
+            test_settled: true,
             window_focused: true,
             attention: false,
             closed_tabs: Vec::new(),
@@ -495,6 +559,10 @@ impl OxiApp {
             close_confirm: None,
             pending_discard: None,
             diff_view: None,
+            diff_ui: crate::ui::git_view::DiffUi::default(),
+            blame_key: None,
+            blame_lines: std::collections::HashMap::new(),
+            blame: None,
             title: String::new(),
             started: Instant::now(),
             pending_session_focus: false,
@@ -642,6 +710,154 @@ impl OxiApp {
         }
     }
 
+    fn toggle_tests(&mut self) {
+        self.tests_open = !self.tests_open;
+    }
+
+    fn stop_tests(&mut self) {
+        if let Some(run) = &self.test_run {
+            if !run.is_done() {
+                run.stop();
+            }
+        }
+    }
+
+    /// Run the test function at `line` (0-based) of open file `idx`, or the
+    /// whole suite when `line` is `None`. The run streams into the Tests panel.
+    fn start_test_at_line(&mut self, ctx: &egui::Context, idx: usize, line: Option<usize>) {
+        let Some(file) = self.open.get(idx) else {
+            return;
+        };
+        let Some(path) = file.buffer.path.clone() else {
+            self.toast("Save the file before running its tests", true);
+            return;
+        };
+        let Some((root, framework)) = crate::test_runner::detect_for_file(&path) else {
+            self.toast("No test runner found for this file", true);
+            return;
+        };
+        let test = match line {
+            Some(line) => {
+                let lines: Vec<&str> = (0..self.open[idx].buffer.line_count())
+                    .map(|i| self.open[idx].buffer.line(i))
+                    .collect();
+                crate::test_runner::test_at(&lines, line).filter(|t| t.line == line)
+            }
+            None => None,
+        };
+        if line.is_some() && test.is_none() {
+            self.toast("No test function on that line", true);
+            return;
+        }
+        if self.open[idx].buffer.dirty {
+            self.save_tab(idx);
+        }
+        let spec = crate::test_runner::build_command(
+            framework,
+            &root,
+            Some(&path),
+            test.as_ref().map(|t| t.name.as_str()),
+        );
+        let label = test
+            .as_ref()
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| "All tests".to_string());
+        let mark_line = test.as_ref().map(|t| t.line);
+        if let Some(prev) = &self.test_run {
+            if !prev.is_done() {
+                prev.stop();
+            }
+        }
+        if let Some(mark) = mark_line {
+            crate::test_runner::set_mark(&path, mark, crate::test_runner::MarkState::Running);
+        } else {
+            crate::test_runner::clear_marks(&path);
+        }
+        let repaint_ctx = ctx.clone();
+        let repaint: std::sync::Arc<dyn Fn() + Send + Sync> =
+            std::sync::Arc::new(move || repaint_ctx.request_repaint());
+        self.test_run = Some(crate::test_runner::TestRun::start(
+            spec,
+            label,
+            Some(path),
+            mark_line,
+            Some(repaint),
+        ));
+        self.test_settled = false;
+        self.tests_open = true;
+    }
+
+    fn run_test_at_cursor(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.active else {
+            self.toast("Open a file with a test to run", true);
+            return;
+        };
+        let caret = self.open[idx].buffer.cursor.line;
+        self.start_test_at_line(ctx, idx, Some(caret));
+    }
+
+    fn run_all_tests(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.active else {
+            self.toast("Open a file to run its tests", true);
+            return;
+        };
+        self.start_test_at_line(ctx, idx, None);
+    }
+
+    /// Settle the gutter marks and announce the outcome once a run finishes.
+    fn poll_tests(&mut self) {
+        if self.test_settled {
+            return;
+        }
+        let Some(run) = &self.test_run else {
+            return;
+        };
+        let snap = run.snapshot();
+        if !snap.done {
+            return;
+        }
+        self.test_settled = true;
+        let label = run.label.clone();
+        let state = if snap.success == Some(true) {
+            crate::test_runner::MarkState::Passed
+        } else {
+            crate::test_runner::MarkState::Failed
+        };
+        match (run.file.clone(), run.line) {
+            (Some(path), Some(line)) => crate::test_runner::set_mark(&path, line, state),
+            (Some(path), None) => {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let lines: Vec<&str> = text.lines().collect();
+                for tf in crate::test_runner::test_functions(&lines) {
+                    let found = snap.results.iter().find(|(name, _)| {
+                        name == &tf.name
+                            || name.rsplit("::").next() == Some(tf.name.as_str())
+                            || name.rsplit('.').next() == Some(tf.name.as_str())
+                    });
+                    if let Some((_, ok)) = found {
+                        crate::test_runner::set_mark(
+                            &path,
+                            tf.line,
+                            if *ok {
+                                crate::test_runner::MarkState::Passed
+                            } else {
+                                crate::test_runner::MarkState::Failed
+                            },
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        if snap.success == Some(true) {
+            self.toast(format!("Tests passed · {label}"), false);
+        } else if snap.stopped {
+            self.toast("Test run stopped", false);
+        } else {
+            self.toast(format!("Tests failed · {label}"), true);
+        }
+    }
+
     fn toggle_terminal(&mut self) {
         if self.terminal.visible {
             self.terminal.close();
@@ -654,6 +870,33 @@ impl OxiApp {
             self.terminal.open(&cwd);
         }
         self.settings.terminal_visible = self.terminal.visible;
+    }
+
+    /// Open the Run Task picker, rescanning the workspace for tasks.
+    fn open_task_palette(&mut self) {
+        let root = self.workspace.clone();
+        self.task_palette.open_for(root.as_deref());
+    }
+
+    /// Run a detected task in a fresh terminal tab at the workspace root.
+    fn run_task(&mut self, task: crate::tasks::Task) {
+        let cwd = self
+            .workspace
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        if self.terminal.open_task(&cwd, &task.label, &task.command) {
+            self.settings.terminal_visible = true;
+        } else {
+            self.toast("Could not start a shell for the task", true);
+        }
+    }
+
+    fn workspace_cwd(&self) -> PathBuf {
+        self.workspace
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default()
     }
 
     fn refresh_git(&mut self) {
@@ -947,8 +1190,16 @@ _Exported from OxiCode_
         self.index.clear();
         self.ws_symbols.clear();
         self.ws_symbols_pending = false;
+        self.symbol_index = crate::symbols::SymbolIndex::default();
+        self.symbol_index_root = None;
+        self.references.open = false;
+        self.reference_items.clear();
         self.search = SearchState::default();
         self.git = crate::ui::git_view::GitUi::default();
+        self.diff_ui = crate::ui::git_view::DiffUi::default();
+        self.blame_key = None;
+        self.blame_lines.clear();
+        self.blame = None;
         if self.terminal.visible {
             self.terminal.restart(&root);
         }
@@ -983,40 +1234,21 @@ _Exported from OxiCode_
         }
     }
 
-    /// Fill the workspace symbol list once: read every indexed file whose size
-    /// is sane and pull out its definitions.
+    /// Build the workspace symbol cache once per folder: every source file
+    /// under the root gets its outline extracted off the UI thread.
     fn ensure_workspace_symbols(&mut self) {
-        if self.ws_symbols_pending || !self.ws_symbols.is_empty() || self.workspace.is_none() {
-            return;
-        }
         let Some(root) = self.workspace.clone() else {
             return;
         };
+        if self.ws_symbols_pending || self.symbol_index_root.as_deref() == Some(root.as_path()) {
+            return;
+        }
         self.ws_symbols_pending = true;
+        self.symbol_index_root = Some(root.clone());
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
-            let files = fs_ops::index_files(&root, fs_ops::MAX_INDEX_FILES);
-            let mut out = Vec::new();
-            for rel in files.iter().take(6000) {
-                let path = root.join(rel);
-                let Ok(meta) = std::fs::metadata(&path) else {
-                    continue;
-                };
-                if meta.len() > 400_000 {
-                    continue;
-                }
-                let Ok(text) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
-                let lines: Vec<&str> = text.lines().collect();
-                for (name, line) in palette::file_symbols_for(&path, &lines) {
-                    out.push((name.trim().to_string(), rel.clone(), line));
-                }
-                if out.len() > 60_000 {
-                    break;
-                }
-            }
-            let _ = tx.send(JobResult::Symbols(out));
+            let index = crate::symbols::SymbolIndex::build(&root);
+            let _ = tx.send(JobResult::Symbols(root, index));
         });
     }
 
@@ -1444,6 +1676,18 @@ _Exported from OxiCode_
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
+                if let Some(rel) = self
+                    .workspace
+                    .as_ref()
+                    .and_then(|root| path.strip_prefix(root).ok())
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                {
+                    if let Some(saved) = self.open.get(idx) {
+                        self.symbol_index
+                            .update_file_text(&rel, &saved.buffer.text());
+                        self.ws_symbols = self.symbol_index.workspace_symbols();
+                    }
+                }
                 self.toast(format!("Saved {name}"), false);
                 self.tree.invalidate();
                 self.refresh_recovery();
@@ -1745,9 +1989,12 @@ _Exported from OxiCode_
                     self.search.results = hits;
                     self.search.running = false;
                 }
-                JobResult::Symbols(found) => {
-                    self.ws_symbols = found;
-                    self.ws_symbols_pending = false;
+                JobResult::Symbols(root, index) => {
+                    if self.workspace.as_deref() == Some(root.as_path()) {
+                        self.ws_symbols = index.workspace_symbols();
+                        self.symbol_index = index;
+                        self.ws_symbols_pending = false;
+                    }
                 }
             }
         }
@@ -2123,6 +2370,25 @@ _Exported from OxiCode_
                     if text.is_empty() {
                         continue;
                     }
+                    let open_paths: Vec<std::path::PathBuf> = self
+                        .open
+                        .iter()
+                        .filter_map(|f| f.buffer.path.clone())
+                        .collect();
+                    let index: &[String] = if self.index.is_empty() {
+                        &self.agent_ui.mention_files
+                    } else {
+                        &self.index
+                    };
+                    self.checkpoints.begin_turn(
+                        self.agent.active.clone(),
+                        &text,
+                        self.workspace.as_deref(),
+                        index,
+                        &open_paths,
+                        self.agent.messages.len(),
+                    );
+                    self.agent_ui.revert_confirm = None;
                     self.agent_ui.composer.clear();
                     self.agent_ui.stick_bottom = true;
                     self.agent.error = None;
@@ -2293,7 +2559,73 @@ _Exported from OxiCode_
                     self.agent_cmd.send(Cmd::CancelSignIn);
                 }
                 AgentAction::InstallKilo => self.agent_cmd.send(Cmd::InstallKilo),
+                AgentAction::RevertTurn(id) => match self.checkpoints.revert(id) {
+                    Ok(outcome) => {
+                        crate::checkpoints::reload_buffers(&mut self.open, &outcome.paths);
+                        self.agent_ui.turn_checkpoints =
+                            self.checkpoints.view_for(self.agent.active.as_deref());
+                        let msg = if outcome.files.len() == 1 {
+                            format!("Reverted {} to its pre-turn content", outcome.files[0])
+                        } else {
+                            format!(
+                                "Reverted {} files to their pre-turn content",
+                                outcome.files.len()
+                            )
+                        };
+                        self.toast(msg, false);
+                    }
+                    Err(err) => self.toast(err, true),
+                },
             }
+        }
+    }
+
+    /// Run an editor selection action through the agent panel: Ask and Send
+    /// pre-fill the composer, Explain and Fix send right away.
+    fn selection_agent_action(
+        &mut self,
+        idx: usize,
+        action: crate::ui::agent_panel::SelectionAction,
+    ) {
+        let workspace = self.workspace.clone();
+        let Some((text, path, start_line, end_line)) = self.open.get(idx).and_then(|file| {
+            let (a, b) = file.buffer.selection()?;
+            let text = file.buffer.selected_text();
+            if text.trim().is_empty() {
+                return None;
+            }
+            let (lo, hi) = if (a.line, a.col) <= (b.line, b.col) {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let end_line = if hi.col == 0 && hi.line > lo.line {
+                hi.line
+            } else {
+                hi.line + 1
+            };
+            let path = file.buffer.path.as_deref().map(|p| {
+                workspace
+                    .as_deref()
+                    .and_then(|root| p.strip_prefix(root).ok())
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| p.display().to_string())
+            });
+            Some((text, path, lo.line + 1, end_line))
+        }) else {
+            return;
+        };
+        let req = crate::ui::agent_panel::SelectionRequest {
+            action,
+            path,
+            start_line,
+            end_line,
+            text,
+        };
+        let send = crate::ui::agent_panel::apply_selection_action(&mut self.agent_ui, &req);
+        self.agent_open = true;
+        if let Some(act) = send {
+            self.handle_agent_actions(vec![act]);
         }
     }
 
@@ -2364,6 +2696,181 @@ _Exported from OxiCode_
         });
     }
 
+    /// Remember the active tab's path at the front of the MRU list whenever
+    /// the editor's focus lands on a different tab.
+    fn track_mru(&mut self) {
+        let current = self
+            .active
+            .and_then(|i| self.open.get(i))
+            .and_then(|f| f.buffer.path.clone());
+        if current != self.last_active_path {
+            self.last_active_path = current.clone();
+            if let Some(path) = current {
+                self.mru.retain(|p| p != &path);
+                self.mru.insert(0, path);
+                self.mru.truncate(64);
+            }
+        }
+    }
+
+    /// Every open tab (both panes) in most-recently-used order.
+    fn tab_switcher_order(&self) -> Vec<PathBuf> {
+        let mut open: Vec<PathBuf> = Vec::new();
+        for f in self
+            .open
+            .iter()
+            .chain(self.second.iter().flat_map(|p| p.open.iter()))
+        {
+            if let Some(p) = f.buffer.path.clone() {
+                if !open.contains(&p) {
+                    open.push(p);
+                }
+            }
+        }
+        let keys: Vec<String> = open.iter().map(|p| self.rel_key(p)).collect();
+        let mru_keys: Vec<String> = self.mru.iter().map(|p| self.rel_key(p)).collect();
+        let mut out = Vec::new();
+        for key in palette::mru_order(&keys, &mru_keys) {
+            if let Some(path) = open
+                .iter()
+                .zip(keys.iter())
+                .find(|(_, k)| k.as_str() == key.as_str())
+                .map(|(p, _)| p.clone())
+            {
+                out.push(path);
+            }
+        }
+        out
+    }
+
+    fn open_switcher(&mut self, reverse: bool) {
+        let paths = self.tab_switcher_order();
+        if paths.len() <= 1 {
+            return;
+        }
+        let n = paths.len();
+        self.switcher.order = paths.iter().map(|p| self.rel_key(p)).collect();
+        self.switcher.selected = if reverse { n - 1 } else { 1 };
+        self.switcher.open = true;
+        self.switcher_paths = paths;
+    }
+
+    fn cycle_switcher(&mut self, step: i32) {
+        let n = self.switcher.order.len();
+        if n == 0 {
+            return;
+        }
+        let n_i = n as i32;
+        self.switcher.selected =
+            (((self.switcher.selected as i32 + step) % n_i + n_i) % n_i) as usize;
+    }
+
+    fn commit_switcher(&mut self) {
+        let path = self.switcher_paths.get(self.switcher.selected).cloned();
+        self.switcher.open = false;
+        self.switcher.selected = 0;
+        self.switcher.order.clear();
+        self.switcher_paths.clear();
+        let Some(path) = path else {
+            return;
+        };
+        if let Some(i) = self
+            .open
+            .iter()
+            .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+        {
+            self.active = Some(i);
+            self.want_editor_focus = true;
+        } else if self.second.as_ref().is_some_and(|p| {
+            p.open
+                .iter()
+                .any(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+        }) {
+            self.focus_second();
+            if let Some(i) = self
+                .open
+                .iter()
+                .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+            {
+                self.active = Some(i);
+                self.want_editor_focus = true;
+            }
+        }
+    }
+
+    /// Handle Ctrl+Tab: opens the MRU switcher on press, cycles while held,
+    /// and switches on Enter or when Ctrl is released. Esc cancels.
+    fn handle_tab_switcher(&mut self, ctx: &egui::Context, cmd: bool) -> bool {
+        let keys = crate::keymap::Keymap::from_settings(&self.settings);
+        let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let alt = ctx.input(|i| i.modifiers.alt);
+        let forward = keys.hit("next_tab", cmd, shift, alt, |k| pressed(k));
+        let back = keys.hit("prev_tab", cmd, shift, alt, |k| pressed(k));
+        let consume = |id: &str| match keys.chord(id) {
+            Some(chord) => {
+                Self::consume_shortcut(ctx, chord.key, chord.ctrl, chord.shift, chord.alt)
+            }
+            None => false,
+        };
+        if self.switcher.open {
+            if pressed(egui::Key::Escape) {
+                self.switcher.open = false;
+                self.switcher.order.clear();
+                self.switcher.selected = 0;
+                self.switcher_paths.clear();
+                return true;
+            }
+            if pressed(egui::Key::Enter) {
+                self.commit_switcher();
+                return true;
+            }
+            if forward || back {
+                if forward {
+                    consume("next_tab");
+                    self.cycle_switcher(1);
+                } else {
+                    consume("prev_tab");
+                    self.cycle_switcher(-1);
+                }
+                // Swallow the Tab press so it never moves focus.
+                Self::consume_key_press(ctx, egui::Key::Tab);
+                return true;
+            }
+            if pressed(egui::Key::ArrowDown) {
+                self.cycle_switcher(1);
+                return true;
+            }
+            if pressed(egui::Key::ArrowUp) {
+                self.cycle_switcher(-1);
+                return true;
+            }
+            if !cmd {
+                self.commit_switcher();
+            }
+            return true;
+        }
+        if forward || back {
+            if forward {
+                consume("next_tab");
+            } else {
+                consume("prev_tab");
+            }
+            Self::consume_key_press(ctx, egui::Key::Tab);
+            self.open_switcher(back);
+            return true;
+        }
+        false
+    }
+
+    /// Drop every press/release of `key` from this frame's input.
+    fn consume_key_press(ctx: &egui::Context, key: egui::Key) {
+        ctx.input_mut(|i| {
+            i.events
+                .retain(|e| !matches!(e, egui::Event::Key { key: k, .. } if *k == key));
+        });
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         // While the settings page waits for a new chord, the key press
         // belongs to the rebind control.
@@ -2372,6 +2879,9 @@ _Exported from OxiCode_
         }
         let (cmd, shift, alt) =
             ctx.input(|i| (i.modifiers.command, i.modifiers.shift, i.modifiers.alt));
+        if self.handle_tab_switcher(ctx, cmd) {
+            return;
+        }
         let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
         let keys = crate::keymap::Keymap::from_settings(&self.settings);
         let hit = |id: &str| keys.hit(id, cmd, shift, alt, |key| pressed(key));
@@ -2479,6 +2989,12 @@ _Exported from OxiCode_
         if hit("problems") {
             self.toggle_problems();
         }
+        if Self::consume_shortcut(ctx, egui::Key::R, true, true, false) {
+            self.run_test_at_cursor(ctx);
+        }
+        if Self::consume_shortcut(ctx, egui::Key::R, true, true, true) {
+            self.run_all_tests(ctx);
+        }
         if cmd && pressed(egui::Key::Num1) && self.second.is_some() && self.open_on_right {
             self.focus_second();
         }
@@ -2541,16 +3057,6 @@ _Exported from OxiCode_
         if cmd && alt && pressed(egui::Key::N) {
             self.agent_open = true;
             self.agent_cmd.send(Cmd::NewSession);
-        }
-        if hit("next_tab") && self.open.len() > 1 {
-            if let Some(idx) = self.active {
-                self.active = Some((idx + 1) % self.open.len());
-            }
-        }
-        if hit("prev_tab") && self.open.len() > 1 {
-            if let Some(idx) = self.active {
-                self.active = Some((idx + self.open.len() - 1) % self.open.len());
-            }
         }
         if cmd && pressed(egui::Key::PageDown) && self.open.len() > 1 {
             if let Some(idx) = self.active {
@@ -2976,6 +3482,20 @@ _Exported from OxiCode_
                     self.toggle_problems();
                     ui.close();
                 }
+                if crate::ui::menu_item(ui, theme, "Test Results", "", true) {
+                    self.toggle_tests();
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Run Test at Cursor", "Ctrl+Shift+R", true) {
+                    let ctx = ui.ctx().clone();
+                    self.run_test_at_cursor(&ctx);
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Run All Tests", "Ctrl+Shift+Alt+R", true) {
+                    let ctx = ui.ctx().clone();
+                    self.run_all_tests(&ctx);
+                    ui.close();
+                }
                 crate::ui::menu_item(ui, theme, "Output", "Ctrl+Shift+U", false);
                 crate::ui::menu_item(ui, theme, "Debug Console", "Ctrl+Shift+Y", false);
                 crate::ui::menu_gap(ui);
@@ -3097,7 +3617,10 @@ _Exported from OxiCode_
                 }
                 crate::ui::menu_item(ui, theme, "Split Terminal", "Ctrl+Shift+5", false);
                 crate::ui::menu_gap(ui);
-                crate::ui::menu_item(ui, theme, "Run Task…", "", false);
+                if crate::ui::menu_item(ui, theme, "Run Task…", "", true) {
+                    self.open_task_palette();
+                    ui.close();
+                }
                 crate::ui::menu_item(ui, theme, "Run Build Task…", "", false);
                 crate::ui::menu_item(ui, theme, "Show Running Terminals and Tasks", "", false);
                 crate::ui::menu_gap(ui);
@@ -3235,6 +3758,10 @@ _Exported from OxiCode_
         }
         self.workspace = None;
         self.index.clear();
+        self.symbol_index = crate::symbols::SymbolIndex::default();
+        self.symbol_index_root = None;
+        self.ws_symbols.clear();
+        self.ws_symbols_pending = false;
         self.tree = crate::ui::explorer::TreeState::default();
         self.remember_open_files();
         self.ensure_title(&egui::Context::default());
@@ -3263,52 +3790,101 @@ _Exported from OxiCode_
         Some(word)
     }
 
-    /// F12: jump to the workspace definition of the word under the caret.
+    /// F12: jump to the definition of the word under the caret. The open
+    /// buffer's own outline wins, then the workspace symbol index ranked by
+    /// same language and nearest path.
     fn goto_definition(&mut self) {
         let Some(word) = self.word_at_caret() else {
             return;
         };
-        if self.ws_symbols.is_empty() {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let same = {
+            let Some(file) = self.open.get(idx) else {
+                return;
+            };
+            let lines: Vec<&str> = (0..file.buffer.line_count())
+                .map(|i| file.buffer.line(i))
+                .collect();
+            crate::symbols::definition_in_lines(file.buffer.path.as_deref(), &lines, &word)
+        };
+        if let Some(def) = same {
+            self.goto(idx, def.line, 1);
+            return;
+        }
+        let (current_rel, current_lang) =
+            match self.open.get(idx).and_then(|f| f.buffer.path.as_ref()) {
+                Some(path) => (Some(self.rel_key(path)), crate::lang::detect(path)),
+                None => (None, crate::lang::Lang::Plain),
+            };
+        if self.workspace.is_some()
+            && (self.ws_symbols_pending
+                || self.symbol_index_root.as_deref() != self.workspace.as_deref())
+        {
             self.ensure_workspace_symbols();
             self.toast("Indexing symbols — try again in a moment", false);
             return;
         }
-        let current = self
-            .active
-            .and_then(|idx| self.open.get(idx))
-            .and_then(|f| f.buffer.path.clone())
-            .map(|p| self.rel_key(&p));
-        let mut hits: Vec<(String, String, usize)> = self
-            .ws_symbols
-            .iter()
-            .filter(|(name, _, _)| name == &word)
-            .cloned()
-            .collect();
-        if hits.is_empty() {
-            self.toast(format!("No definition found for {word}"), true);
-            return;
+        if let Some(def) =
+            self.symbol_index
+                .find_definition(&word, current_rel.as_deref(), current_lang)
+        {
+            if let Some(root) = self.workspace.clone() {
+                self.open_file(root.join(&def.rel), Some(def.line), Some(1));
+                return;
+            }
         }
-        hits.sort_by_key(|(_, path, line)| {
-            let same = current.as_deref() != Some(path.as_str());
-            (same, path.clone(), *line)
-        });
-        if let Some(root) = self.workspace.clone() {
-            let (_, path, line) = hits[0].clone();
-            self.open_file(root.join(path), Some(line), Some(1));
-        }
+        self.toast(format!("No definition found for {word}"), true);
     }
 
-    /// Shift+F12: list the word's uses in the search pane.
+    /// Shift+F12: collect word-boundary usages across the workspace and show
+    /// them in a palette-style list.
     fn find_references(&mut self) {
         let Some(word) = self.word_at_caret() else {
             return;
         };
-        self.search.query = word;
-        self.search.case = true;
-        self.search.whole_word = true;
-        self.sidebar_open = true;
-        self.set_sidebar_view(SidebarView::Search);
-        self.run_search();
+        let Some(root) = self.workspace.clone() else {
+            self.toast("Open a folder to find references", true);
+            return;
+        };
+        let local = self
+            .active
+            .and_then(|idx| self.open.get(idx))
+            .and_then(|f| {
+                f.buffer
+                    .path
+                    .as_deref()
+                    .map(|p| (self.rel_key(p), f.buffer.text()))
+            });
+        let mut refs =
+            crate::symbols::collect_references(&root, &word, crate::symbols::MAX_REFERENCES);
+        if let Some((rel, text)) = local {
+            // The open buffer may hold unsaved edits the disk scan misses.
+            refs.retain(|r| r.rel != rel);
+            let mut local_refs = Vec::new();
+            crate::symbols::references_in_text(&rel, &word, &text, &mut local_refs);
+            local_refs.append(&mut refs);
+            refs = local_refs;
+            refs.truncate(crate::symbols::MAX_REFERENCES);
+        }
+        if refs.is_empty() {
+            self.toast(format!("No references to {word}"), true);
+            return;
+        }
+        self.reference_items = refs
+            .into_iter()
+            .map(|r| palette::ReferenceItem {
+                rel: r.rel,
+                line: r.line,
+                col: r.col,
+                snippet: r.snippet,
+            })
+            .collect();
+        self.references.open = true;
+        self.references.title = word;
+        self.references.selected = 0;
+        self.references.focus = true;
     }
 
     /// Shift+Alt+F: format the focused buffer in place.
@@ -3394,6 +3970,22 @@ _Exported from OxiCode_
     }
 
     fn handle_palette(&mut self, ctx: &egui::Context) {
+        // Typing "Run Task" in the command palette hands over to the task
+        // picker; the palette itself stays owned by its own module.
+        if self.palette.open
+            && self.palette.mode == PaletteMode::Commands
+            && self
+                .palette
+                .query
+                .trim()
+                .to_lowercase()
+                .contains("run task")
+        {
+            self.palette.open = false;
+            self.palette.query.clear();
+            self.open_task_palette();
+            return;
+        }
         let symbols = self.active_symbols();
         if let Some(action) = palette::show(
             ctx,
@@ -3410,6 +4002,10 @@ _Exported from OxiCode_
                         self.open_file(root.join(rel), None, None);
                     }
                 }
+                PaletteAction::Command(palette::Command::RunTestAtCursor) => {
+                    self.run_test_at_cursor(ctx)
+                }
+                PaletteAction::Command(palette::Command::RunAllTests) => self.run_all_tests(ctx),
                 PaletteAction::Command(cmd) => self.run_command(cmd),
                 PaletteAction::GotoLine(line) => {
                     if let Some(idx) = self.active {
@@ -3421,6 +4017,25 @@ _Exported from OxiCode_
                         self.open_file(root.join(path), Some(line), Some(1));
                     }
                 }
+            }
+        }
+    }
+
+    fn handle_references(&mut self, ctx: &egui::Context) {
+        if !self.references.open {
+            return;
+        }
+        if let Some(hit) = palette::show_references(
+            ctx,
+            &mut self.references,
+            &self.reference_items,
+            theme::active(),
+        ) {
+            if let (Some(item), Some(root)) = (
+                self.reference_items.get(hit).cloned(),
+                self.workspace.clone(),
+            ) {
+                self.open_file(root.join(&item.rel), Some(item.line), Some(item.col + 1));
             }
         }
     }
@@ -3447,6 +4062,7 @@ _Exported from OxiCode_
         use palette::Command as C;
         match cmd {
             C::OpenFolder => self.choose_folder(),
+            C::RunTestAtCursor | C::RunAllTests => {}
             C::Save => self.save_active(),
             C::SaveAll => self.save_all(),
             C::ReopenTab => self.reopen_closed(),
@@ -4205,8 +4821,11 @@ _Exported from OxiCode_
                 }
                 if let Some(rel) = outcome.diff {
                     if let Some(root) = self.workspace.clone() {
-                        match crate::git::diff(&root, &rel) {
-                            Ok(text) => self.diff_view = Some((rel, text)),
+                        match crate::git::combined_diff(&root, &rel) {
+                            Ok(text) => {
+                                self.diff_ui = crate::ui::git_view::DiffUi::default();
+                                self.diff_view = Some((rel, text));
+                            }
                             Err(err) => self.toast(err, true),
                         }
                     }
@@ -4319,7 +4938,7 @@ _Exported from OxiCode_
         }
     }
 
-    fn tab_strip(&mut self, ui: &mut Ui) {
+    fn tab_strip(&mut self, ui: &mut Ui, pane_rect: egui::Rect) {
         crate::ui::hscroll(ui, "tabs")
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -4503,10 +5122,22 @@ _Exported from OxiCode_
                             }
                         }
                     }
-                    // Finish a tab drag: drop it into the slot under the pointer.
+                    // Finish a tab drag: drop it into the slot under the pointer,
+                    // or on an edge of the editor to open it in a split pane.
+                    let drag_pointer = ui.input(|i| i.pointer.interact_pos());
+                    let hover_side = if self.tab_drag.is_some() {
+                        drag_pointer.and_then(|p| palette::split_zone(pane_rect, space::TAB, p))
+                    } else {
+                        None
+                    };
+                    self.split_drop = hover_side;
                     if let Some(from) = self.tab_drag {
                         if ui.input(|i| i.pointer.any_released()) {
-                            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                            let side = drag_pointer
+                                .and_then(|p| palette::split_zone(pane_rect, space::TAB, p));
+                            if let Some(side) = side {
+                                self.drop_tab_to_split(from, side);
+                            } else if let Some(p) = drag_pointer {
                                 let to = tab_rects
                                     .iter()
                                     .position(|r| p.x < r.center().x)
@@ -4527,6 +5158,7 @@ _Exported from OxiCode_
                                     self.remember_open_files();
                                 }
                             }
+                            self.split_drop = None;
                             self.tab_drag = None;
                         }
                     }
@@ -4615,11 +5247,13 @@ _Exported from OxiCode_
 
         let Some(mut other) = self.second.take() else {
             let rect = ui.available_rect_before_wrap();
+            self.editor_rect = rect;
             self.editor_pane(ui, rect, true);
             return;
         };
 
         let rect = ui.available_rect_before_wrap();
+        self.editor_rect = rect;
         let below = self.settings.split_below;
         let ratio = self.split_ratio.clamp(0.2, 0.8);
         let (left, divider, right) = split_rects(rect, ratio, below);
@@ -4640,99 +5274,34 @@ _Exported from OxiCode_
     }
 
     /// Path and symbol trail above the editor: `src › ui › app.rs › OxiApp › menu_bar`.
-    /// Symbol crumbs jump to their line; path crumbs are just orientation.
+    /// Enclosing symbols come from the file's outline (outermost to innermost
+    /// for the cursor line); symbol crumbs jump to their 1-based line.
     fn breadcrumbs(&mut self, ui: &mut Ui, idx: usize) {
         let theme = theme::active();
-        let (rel, line, chain) = {
+        let crumbs = {
             let Some(file) = self.open.get(idx) else {
                 return;
             };
             let Some(path) = file.buffer.path.clone() else {
                 return;
             };
-            let line = file.buffer.cursor.line;
-            let mut chain: Vec<usize> = file.view.folds.ancestors(line);
-            if palette::header_name(file.buffer.line(line)).is_some() {
-                chain.push(line);
+            let lines: Vec<&str> = (0..file.buffer.line_count())
+                .map(|i| file.buffer.line(i))
+                .collect();
+            let outline = palette::file_outline_for(&path, &lines);
+            let line = file.buffer.cursor.line + 1;
+            let enclosing = crate::symbols::enclosing_symbols(&outline, line);
+            let mut crumbs: Vec<(String, Option<usize>)> = Vec::new();
+            for part in self.rel_key(&path).split('/').filter(|p| !p.is_empty()) {
+                crumbs.push((part.to_string(), None));
             }
-            (self.rel_key(&path), line, chain)
+            for sym in enclosing {
+                crumbs.push((sym.name, Some(sym.line)));
+            }
+            crumbs
         };
-        let mut crumbs: Vec<(String, Option<usize>)> = Vec::new();
-        for part in rel.split('/').filter(|p| !p.is_empty()) {
-            crumbs.push((part.to_string(), None));
-        }
-        for at in chain {
-            if let Some(file) = self.open.get(idx) {
-                if let Some(name) = palette::header_name(file.buffer.line(at)) {
-                    crumbs.push((name, Some(at)));
-                }
-            }
-        }
-        let _ = line;
-        if crumbs.is_empty() {
-            return;
-        }
-
-        const H: f32 = 22.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), H), Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, theme.panel);
-        // Live click targets only while the pointer is on the strip; the rest
-        // of the time the crumbs are plain painting.
-        let live = ui.rect_contains_pointer(rect);
-        let font = theme::ui_font(11.0);
-        let mut x = rect.left() + space::M;
-        let mut jump: Option<usize> = None;
-        for (i, (label, target)) in crumbs.iter().enumerate() {
-            let galley = ui
-                .painter()
-                .layout_no_wrap(label.clone(), font.clone(), theme.text_dim);
-            let w = galley.size().x;
-            if x + w > rect.right() - space::M {
-                break;
-            }
-            let item = egui::Rect::from_min_size(
-                pos2(x, rect.top() + (H - galley.size().y) * 0.5),
-                vec2(w, galley.size().y),
-            );
-            let sense = if live { Sense::click() } else { Sense::hover() };
-            let resp = ui.interact(item, ui.make_persistent_id(("crumb", idx, i)), sense);
-            // One layout per crumb; only the hovered one is laid out again in
-            // the brighter colour, so an idle strip stays cheap.
-            let color = match target {
-                Some(_) if resp.hovered() => theme.text,
-                Some(_) => theme.text_dim,
-                None => theme.text_faint,
-            };
-            if color == theme.text_dim {
-                ui.painter().galley(item.min, galley, color);
-            } else {
-                let galley = ui
-                    .painter()
-                    .layout_no_wrap(label.clone(), font.clone(), color);
-                ui.painter().galley(item.min, galley, color);
-            }
-            if resp.clicked() {
-                jump = *target;
-            }
-            x += w;
-            if i + 1 < crumbs.len() {
-                let sep =
-                    ui.painter()
-                        .layout_no_wrap("›".to_owned(), font.clone(), theme.text_disabled);
-                ui.painter().galley(
-                    pos2(x + 4.0, rect.top() + (H - sep.size().y) * 0.5),
-                    sep.clone(),
-                    theme.text_disabled,
-                );
-                x += sep.size().x + 8.0;
-            }
-        }
-        ui.painter().line_segment(
-            [rect.left_bottom(), rect.right_bottom()],
-            Stroke::new(1.0, theme.border_soft),
-        );
-        if let Some(target) = jump {
-            self.goto(idx, target + 1, 1);
+        if let Some(target) = palette::breadcrumb_bar(ui, &crumbs, theme) {
+            self.goto(idx, target, 1);
         }
     }
 
@@ -4778,7 +5347,7 @@ _Exported from OxiCode_
             // spacing here would leave a dead band below the tab row.
             let gap = ui.spacing().item_spacing.y;
             ui.spacing_mut().item_spacing.y = 0.0;
-            self.tab_strip(ui);
+            self.tab_strip(ui, rect);
             crate::ui::hline(ui, theme::active());
             ui.spacing_mut().item_spacing.y = gap;
             let Some(idx) = self.active else { return };
@@ -4828,6 +5397,7 @@ _Exported from OxiCode_
                 crate::ui::image_view::show(ui, image, theme::active());
                 return;
             }
+            editor_view::conflict_strip(ui, &mut self.open[idx], theme::active());
             // A tab switch hands the keyboard to the editor that just became
             // active, the way VS Code does, so the arrows work without a click.
             let active_path = self.open[idx].buffer.path.clone();
@@ -4865,6 +5435,10 @@ _Exported from OxiCode_
             if out.save {
                 self.save_tab(idx);
             }
+            if let Some(line) = out.run_test {
+                let ctx = ui.ctx().clone();
+                self.start_test_at_line(&ctx, idx, Some(line));
+            }
             if let Some(cmd) = out.command {
                 // Menu picks that need more than the buffer: they run here so
                 // the editor stays ignorant of panels, tabs and the disk.
@@ -4884,6 +5458,9 @@ _Exported from OxiCode_
                     EditorCommand::ToggleTerminal => self.toggle_terminal(),
                     EditorCommand::GotoDefinition => self.goto_definition(),
                 }
+            }
+            if let Some(action) = out.selection_action {
+                self.selection_agent_action(idx, action);
             }
             if out.zoom != 0.0 {
                 let next = if out.zoom <= -1000.0 {
@@ -5040,6 +5617,30 @@ _Exported from OxiCode_
         self.focus_second();
         self.open_had_tabs = true;
         self.second_had_tabs = true;
+    }
+
+    /// Open a tab dragged onto a split edge in the other pane, splitting when
+    /// the editor is not split yet.
+    fn drop_tab_to_split(&mut self, idx: usize, side: palette::SplitSide) {
+        let Some(path) = self
+            .open
+            .get(idx)
+            .and_then(|f| f.buffer.path.clone())
+        else {
+            return;
+        };
+        self.move_tab_to_other(idx);
+        let in_focused = self
+            .open
+            .iter()
+            .any(|f| f.buffer.path.as_deref() == Some(path.as_path()));
+        self.open_on_right = match side {
+            palette::SplitSide::Left => !in_focused,
+            palette::SplitSide::Right => in_focused,
+        };
+        self.want_second_focus = false;
+        self.want_editor_focus = true;
+        self.split_drop = None;
     }
 
     /// Move the focused pane's state into the second slot, and vice versa.
@@ -5202,6 +5803,141 @@ _Exported from OxiCode_
                 ctx.copy_text(path.display().to_string());
                 self.toast("Path copied", false);
             }
+            FsAction::Duplicate(path) => {
+                let Some(root) = self.workspace.clone() else {
+                    return;
+                };
+                match fs_ops::duplicate_entry(&root, &path) {
+                    Ok(copy) => {
+                        let name = copy
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "item".into());
+                        self.tree.selected = Some(copy);
+                        self.tree.invalidate();
+                        self.reindex_workspace();
+                        self.toast(format!("Created {name}"), false);
+                    }
+                    Err(e) => self.toast(e, true),
+                }
+            }
+            FsAction::CompareWith(path) => {
+                let Some(root) = self.workspace.clone() else {
+                    return;
+                };
+                let mut files = self.index.clone();
+                if files.is_empty() {
+                    files = fs_ops::index_files(&root, 2000);
+                }
+                files.retain(|f| root.join(f) != path);
+                self.compare_pick = Some(ComparePick {
+                    source: path,
+                    query: String::new(),
+                    selected: 0,
+                    files,
+                });
+            }
+            FsAction::Move { from, to_dir } => {
+                let Some(root) = self.workspace.clone() else {
+                    return;
+                };
+                match fs_ops::move_target(&root, &from, &to_dir) {
+                    Ok(target) if target == from => {}
+                    Ok(target) if target.exists() => {
+                        self.move_confirm = Some((from, to_dir));
+                    }
+                    Ok(_) => self.apply_move(from, to_dir, false),
+                    Err(e) => self.toast(e, true),
+                }
+            }
+        }
+    }
+
+    /// Move `from` into `to_dir`, rewriting every open tab and the tree state
+    /// that pointed into the old location.
+    fn apply_move(&mut self, from: PathBuf, to_dir: PathBuf, replace: bool) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let result = if replace {
+            fs_ops::move_entry_replace(&root, &from, &to_dir)
+        } else {
+            fs_ops::move_entry(&root, &from, &to_dir)
+        };
+        match result {
+            Ok(new_path) => {
+                self.rewrite_paths(&from, &new_path);
+                self.tree.selected = Some(new_path.clone());
+                self.tree.invalidate();
+                self.reindex_workspace();
+                let label = new_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "item".into());
+                self.toast(format!("Moved to {label}"), false);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// Point open tabs, MRU entries, expanded folders and closed-tab history at
+    /// the new path after `from` moved to `to`.
+    fn rewrite_paths(&mut self, from: &std::path::Path, to: &std::path::Path) {
+        for file in self
+            .open
+            .iter_mut()
+            .chain(self.second.iter_mut().flat_map(|p| p.open.iter_mut()))
+        {
+            if let Some(path) = file.buffer.path.as_mut() {
+                if let Some(updated) = fs_ops::remap_path(path, from, to) {
+                    *path = updated;
+                }
+            }
+        }
+        for path in self.mru.iter_mut() {
+            if let Some(updated) = fs_ops::remap_path(path, from, to) {
+                *path = updated;
+            }
+        }
+        if let Some(path) = self.last_active_path.as_mut() {
+            if let Some(updated) = fs_ops::remap_path(path, from, to) {
+                *path = updated;
+            }
+        }
+        let expanded: Vec<PathBuf> = self.tree.open.iter().cloned().collect();
+        for path in expanded {
+            if let Some(updated) = fs_ops::remap_path(&path, from, to) {
+                self.tree.open.remove(&path);
+                self.tree.open.insert(updated);
+            }
+        }
+        self.closed_tabs = self
+            .closed_tabs
+            .drain(..)
+            .map(|(path, pos)| (fs_ops::remap_path(&path, from, to).unwrap_or(path), pos))
+            .collect();
+        if self.switcher.open {
+            self.switcher.open = false;
+            self.switcher.order.clear();
+            self.switcher_paths.clear();
+        }
+        self.remember_open_files();
+    }
+
+    fn open_compare(&mut self, left: PathBuf, right: PathBuf) {
+        let root = self.workspace.clone();
+        match (fs_ops::read_text(&left), fs_ops::read_text(&right)) {
+            (Ok(a), Ok(b)) => {
+                let rel = |p: &std::path::Path| {
+                    root.as_ref()
+                        .and_then(|r| p.strip_prefix(r).ok())
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|| p.to_string_lossy().replace('\\', "/"))
+                };
+                self.compare =
+                    crate::ui::diff_view::CompareState::build(rel(&left), rel(&right), &a, &b);
+            }
+            (Err(e), _) | (_, Err(e)) => self.toast(e, true),
         }
     }
 
@@ -5215,9 +5951,69 @@ _Exported from OxiCode_
         }
     }
 
+    /// Query `git blame` for the active file's caret line, cached per line
+    /// until the file, its timestamp or the repository head changes.
+    fn refresh_blame(&mut self) {
+        let Some(idx) = self.active else {
+            self.blame = None;
+            return;
+        };
+        let Some(root) = self.workspace.clone() else {
+            self.blame = None;
+            return;
+        };
+        let Some(file) = self.open.get(idx) else {
+            self.blame = None;
+            return;
+        };
+        if file.image.is_some() || file.buffer.dirty || !self.git.status.repo {
+            self.blame = None;
+            return;
+        }
+        let Some(path) = file.buffer.path.clone() else {
+            self.blame = None;
+            return;
+        };
+        let Ok(rel) = path.strip_prefix(&root) else {
+            self.blame = None;
+            return;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let line = file.buffer.cursor.line + 1;
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let head = self
+            .git
+            .info
+            .commits
+            .first()
+            .map(|c| c.hash.clone())
+            .unwrap_or_default();
+        let key = (path, mtime, head);
+        if self.blame_key.as_ref() != Some(&key) {
+            self.blame_key = Some(key);
+            self.blame_lines.clear();
+        }
+        self.blame = match self.blame_lines.get(&line) {
+            Some(blame) => Some(blame.clone()),
+            None => match crate::git::blame_line(&root, &rel, line) {
+                Ok(blame) => {
+                    self.blame_lines.insert(line, blame.clone());
+                    Some(blame)
+                }
+                Err(_) => None,
+            },
+        };
+    }
+
     fn statusbar(&mut self, ui: &mut Ui) {
         let mut sign_in = false;
         let mut start_update = false;
+        self.refresh_blame();
         ui.horizontal_centered(|ui| {
             ui.add_space(space::L);
             let mut shown_path = false;
@@ -5240,6 +6036,10 @@ _Exported from OxiCode_
                     let _ = label;
                     if file.buffer.dirty {
                         ui.label(RichText::new("●").size(9.0).color(theme::active().accent));
+                    }
+                    if let Some(blame) = &self.blame {
+                        ui.add_space(space::M);
+                        editor_view::blame_label(ui, blame, theme::active());
                     }
                     shown_path = true;
 
@@ -5595,6 +6395,12 @@ _Exported from OxiCode_
 
     fn agent_section(&mut self, ui: &mut Ui) {
         self.agent.titles = self.settings.session_titles.clone();
+        self.checkpoints.observe(
+            self.agent.active.as_deref(),
+            &self.agent.messages,
+            self.workspace.as_deref(),
+        );
+        self.agent_ui.turn_checkpoints = self.checkpoints.view_for(self.agent.active.as_deref());
         if self.agent_ui.mention_files.is_empty() {
             if let Some(root) = &self.workspace {
                 self.agent_ui.mention_files = fs_ops::index_files(root, fs_ops::MAX_INDEX_FILES);
@@ -5885,123 +6691,292 @@ _Exported from OxiCode_
     }
 
     fn diff_modal(&mut self, ctx: &egui::Context) {
-        let Some((path, diff)) = self.diff_view.clone() else {
+        if self.diff_view.is_none() {
+            return;
+        }
+        let root = self.workspace.clone();
+        let outcome = crate::ui::git_view::diff_modal(
+            ctx,
+            &mut self.diff_view,
+            &mut self.diff_ui,
+            root.as_deref(),
+            theme::active(),
+        );
+        if outcome.close {
+            self.diff_view = None;
+        }
+        if let Some(rel) = outcome.changed_path {
+            self.refresh_git();
+            self.blame_key = None;
+            self.blame_lines.clear();
+            self.blame = None;
+            if let Some(root) = root {
+                let abs = root.join(&rel);
+                for file in self.open.iter_mut() {
+                    if file.buffer.path.as_deref() == Some(abs.as_path()) && !file.buffer.dirty {
+                        if let Ok(text) = std::fs::read_to_string(&abs) {
+                            file.buffer.reload(&text);
+                        }
+                    }
+                }
+                if let Some(second) = self.second.as_mut() {
+                    for file in second.open.iter_mut() {
+                        if file.buffer.path.as_deref() == Some(abs.as_path()) && !file.buffer.dirty
+                        {
+                            if let Ok(text) = std::fs::read_to_string(&abs) {
+                                file.buffer.reload(&text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn move_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some((from, to_dir)) = self.move_confirm.clone() else {
             return;
         };
-        let mut close = false;
+        let name = from
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| from.display().to_string());
+        let folder = to_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| to_dir.display().to_string());
         let screen = ctx.content_rect();
-        let width = 820.0f32.min(screen.width() - 60.0);
-        let height = (screen.height() - 120.0).min(620.0);
-        egui::Area::new(Id::unique("diff-scrim"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.left_top())
+        let width = 380.0f32.min(screen.width() - 40.0);
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Area::new(Id::unique("move-confirm-scrim"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(0.0, 0.0))
             .show(ctx, |ui| {
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
                 ui.painter()
                     .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
                 if resp.clicked() {
-                    close = true;
+                    cancel = true;
                 }
             });
-        egui::Area::new(Id::unique("diff-modal"))
-            .order(egui::Order::Foreground)
+        egui::Area::new(Id::unique("move-confirm"))
+            .order(crate::ui::MODAL_ORDER)
             .fixed_pos(pos2(
                 screen.center().x - width / 2.0,
-                (screen.center().y - height / 2.0).max(screen.top() + 30.0),
+                screen.center().y - 86.0,
             ))
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(theme::active().panel)
+                    .fill(theme::active().surface)
                     .stroke(Stroke::new(1.0, theme::active().border_strong))
                     .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .inner_margin(Margin::same(space::L as i8))
                     .shadow(egui::epaint::Shadow {
-                        offset: [0, 16],
-                        blur: 40,
+                        offset: [0, 18],
+                        blur: 44,
                         spread: 0,
-                        color: Color32::from_black_alpha(120),
+                        color: Color32::from_black_alpha(190),
                     })
-                    .inner_margin(Margin::ZERO)
                     .show(ui, |ui| {
-                        ui.set_width(width);
+                        ui.set_width(width - 32.0);
+                        ui.label(
+                            RichText::new("Replace existing item?")
+                                .font(theme::ui_medium(13.5))
+                                .color(theme::active().text),
+                        );
+                        ui.add_space(space::S);
+                        ui.label(
+                            RichText::new(format!(
+                                "“{name}” already exists in “{folder}”. Moving it here replaces the existing item."
+                            ))
+                            .size(11.5)
+                            .color(theme::active().text_dim),
+                        );
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            cancel = true;
+                        }
+                        ui.add_space(space::L);
                         ui.horizontal(|ui| {
-                            ui.add_space(space::M);
-                            ui.label(
-                                RichText::new("Diff")
-                                    .size(11.0)
-                                    .color(theme::active().text_faint)
-                                    .extra_letter_spacing(0.6),
-                            );
-                            ui.label(RichText::new(&path).size(11.5).color(theme::active().text));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add_space(space::S);
-                                    if crate::ui::icon_button(
-                                        ui,
-                                        crate::icons::Icon::Close,
-                                        22.0,
-                                        "Close",
-                                        theme::active(),
-                                    )
-                                    .clicked()
-                                    {
-                                        close = true;
-                                    }
-                                    ui.label(
-                                        RichText::new(format!("{} lines", diff.lines().count()))
-                                            .size(10.0)
-                                            .color(theme::active().text_disabled),
-                                    );
-                                },
-                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let button = egui::Button::new(
+                                    RichText::new("Replace").size(12.0).color(Color32::WHITE),
+                                )
+                                .fill(theme::active().red)
+                                .corner_radius(CornerRadius::same(space::RADIUS_M))
+                                .min_size(vec2(76.0, 28.0));
+                                if ui.add(button).clicked() {
+                                    confirm = true;
+                                }
+                                ui.add_space(space::XS);
+                                if crate::ui::secondary_button(ui, "Cancel", theme::active()).clicked()
+                                {
+                                    cancel = true;
+                                }
+                            });
                         });
-                        crate::ui::hline(ui, theme::active());
-                        crate::ui::vscroll(ui, "diff-body")
-                            .max_height(height - 42.0)
-                            .auto_shrink([false, false])
+                    });
+            });
+        if confirm && !cancel {
+            self.move_confirm = None;
+            self.apply_move(from, to_dir, true);
+        } else if cancel {
+            self.move_confirm = None;
+        }
+    }
+
+    fn compare_pick_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut pick) = self.compare_pick.take() else {
+            return;
+        };
+        let root = self.workspace.clone();
+        let source_rel = self.rel_key(&pick.source);
+        let source_name = pick
+            .source
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| source_rel.clone());
+        let q = pick.query.trim().to_lowercase();
+        let mut matches: Vec<&String> = pick
+            .files
+            .iter()
+            .filter(|f| {
+                if q.is_empty() {
+                    return true;
+                }
+                f.to_lowercase().contains(&q) || crate::util::fuzzy_score(&q, f).is_some()
+            })
+            .collect();
+        if !q.is_empty() {
+            matches.sort_by_key(|f| {
+                let lower = f.to_lowercase();
+                let exact = if lower.contains(&q) { 0 } else { 1 };
+                (exact, lower)
+            });
+        }
+        let shown: Vec<String> = matches.into_iter().take(80).cloned().collect();
+        pick.selected = pick.selected.min(shown.len().saturating_sub(1));
+        let mut chosen: Option<String> = None;
+        let mut close = false;
+        let screen = ctx.content_rect();
+        let width = 460.0f32.min(screen.width() - 40.0);
+        egui::Area::new(Id::unique("compare-pick-scrim"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        egui::Area::new(Id::unique("compare-pick"))
+            .order(crate::ui::MODAL_ORDER)
+            .fixed_pos(pos2(
+                screen.center().x - width / 2.0,
+                (screen.center().y - 190.0).max(screen.top() + 30.0),
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::active().surface)
+                    .stroke(Stroke::new(1.0, theme::active().border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .inner_margin(Margin::same(space::M as i8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 14],
+                        blur: 36,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(width - 24.0);
+                        ui.label(
+                            RichText::new(format!("Compare “{source_name}” with…"))
+                                .font(theme::ui_medium(13.0))
+                                .color(theme::active().text),
+                        );
+                        ui.add_space(space::S);
+                        let edit = crate::ui::field(
+                            ui,
+                            ui.available_width(),
+                            &mut pick.query,
+                            crate::ui::Field::new("compare-pick-query", 12.5, theme::active())
+                                .hint("Search workspace files…"),
+                            theme::active(),
+                        );
+                        edit.request_focus();
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let up = ui.input(|i| i.key_pressed(egui::Key::ArrowUp));
+                        let down = ui.input(|i| i.key_pressed(egui::Key::ArrowDown));
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        if esc {
+                            close = true;
+                        }
+                        if up && !shown.is_empty() {
+                            pick.selected = (pick.selected + shown.len() - 1) % shown.len();
+                        }
+                        if down && !shown.is_empty() {
+                            pick.selected = (pick.selected + 1) % shown.len();
+                        }
+                        if enter && !shown.is_empty() {
+                            chosen = Some(shown[pick.selected].clone());
+                        }
+                        ui.add_space(space::XS);
+                        if shown.is_empty() {
+                            ui.label(
+                                RichText::new("No matching files")
+                                    .size(11.5)
+                                    .color(theme::active().text_faint),
+                            );
+                        }
+                        crate::ui::vscroll(ui, "compare-pick-list")
+                            .max_height(260.0)
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                ui.set_width(width - 2.0);
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                for line in diff.lines() {
-                                    let color =
-                                        if line.starts_with("+++") || line.starts_with("---") {
-                                            theme::active().text_faint
-                                        } else if line.starts_with('+') {
-                                            theme::active().green
-                                        } else if line.starts_with('-') {
-                                            theme::active().red
-                                        } else if line.starts_with("@@") {
-                                            theme::active().accent
-                                        } else {
-                                            theme::active().text_dim
-                                        };
-                                    let bg = if line.starts_with('+') {
-                                        Color32::from_rgba_unmultiplied(0x30, 0xd1, 0x58, 16)
-                                    } else if line.starts_with('-') {
-                                        Color32::from_rgba_unmultiplied(0xf4, 0x45, 0x3a, 16)
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    };
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        vec2(ui.available_width(), 17.0),
-                                        Sense::hover(),
+                                for (idx, rel) in shown.iter().enumerate() {
+                                    let selected = idx == pick.selected;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 24.0),
+                                        Sense::click(),
                                     );
-                                    if bg != Color32::TRANSPARENT {
-                                        ui.painter().rect_filled(rect, 0.0, bg);
+                                    if selected || resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(4),
+                                            if selected {
+                                                theme::active().accent_soft
+                                            } else {
+                                                theme::active().wash(10)
+                                            },
+                                        );
                                     }
                                     ui.painter().text(
-                                        pos2(rect.left() + space::M, rect.center().y),
+                                        pos2(rect.left() + 8.0, rect.center().y),
                                         egui::Align2::LEFT_CENTER,
-                                        line,
-                                        crate::theme::mono_font(11.0),
-                                        color,
+                                        rel,
+                                        theme::ui_font(12.0),
+                                        if selected {
+                                            theme::active().text
+                                        } else {
+                                            theme::active().text_dim
+                                        },
                                     );
+                                    if resp.clicked() {
+                                        chosen = Some(rel.clone());
+                                    }
                                 }
                             });
                     });
             });
-        if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.diff_view = None;
+        if let Some(rel) = chosen {
+            if let Some(root) = root {
+                self.open_compare(pick.source.clone(), root.join(rel));
+            }
+            return;
+        }
+        if !close {
+            self.compare_pick = Some(pick);
         }
     }
 
@@ -6405,6 +7380,10 @@ _Exported from OxiCode_
             if action.edited {
                 crate::theme::set_accent(self.settings.accent());
                 crate::theme::set_mode(self.settings.mode());
+                if self.settings.font_family_key() != self.applied_font_family {
+                    crate::theme::install_fonts_for(ctx, self.settings.font_family_key());
+                    self.applied_font_family = self.settings.font_family_key().to_string();
+                }
                 crate::theme::apply_style(ctx, self.settings.mono_size, self.settings.ui_scale);
                 self.applied_font = self.settings.mono_size;
                 self.applied_scale = self.settings.ui_scale;
@@ -6799,6 +7778,12 @@ impl eframe::App for OxiApp {
             self.poll_diagnostics();
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+        if self.test_run.is_some() {
+            self.poll_tests();
+            if self.test_run.as_ref().is_some_and(|run| !run.is_done()) {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
         if self.api_open && self.api.sync_from_disk() {
             ctx.request_repaint();
         }
@@ -6854,6 +7839,11 @@ impl eframe::App for OxiApp {
                 egui::UserAttentionType::Informational,
             ));
         }
+        if self.settings.font_family_key() != self.applied_font_family {
+            theme::install_fonts_for(&ctx, self.settings.font_family_key());
+            self.applied_font_family = self.settings.font_family_key().to_string();
+            theme::apply_style(&ctx, self.settings.mono_size, self.settings.ui_scale);
+        }
         if (self.settings.mono_size - self.applied_font).abs() > f32::EPSILON
             || (self.settings.ui_scale - self.applied_scale).abs() > f32::EPSILON
         {
@@ -6861,9 +7851,15 @@ impl eframe::App for OxiApp {
             self.applied_font = self.settings.mono_size;
             self.applied_scale = self.settings.ui_scale;
         }
+        self.track_mru();
         // Settings lives in the editor area like a VS Code settings tab, so
         // the ordinary shortcuts (panels, tabs, save) stay live while it is up.
-        if !self.palette.open && self.fs_prompt.is_none() {
+        if !self.palette.open
+            && !self.references.open
+            && self.fs_prompt.is_none()
+            && self.move_confirm.is_none()
+            && self.compare_pick.is_none()
+        {
             self.handle_shortcuts(&ctx);
         }
         if let Some(on) = self.want_fullscreen.take() {
@@ -6930,9 +7926,20 @@ impl eframe::App for OxiApp {
                 let outcome =
                     crate::ui::terminal_view::show(ui, &mut self.terminal, theme::active());
                 if outcome.clear {
-                    if let Some(term) = self.terminal.term.as_ref() {
-                        term.clear();
-                    }
+                    self.terminal.clear_active();
+                }
+                if let Some(idx) = outcome.select_tab {
+                    self.terminal.select(idx);
+                }
+                if let Some(idx) = outcome.close_tab {
+                    self.terminal.close_tab(idx);
+                }
+                if outcome.new_tab {
+                    let cwd = self.workspace_cwd();
+                    self.terminal.new_tab(&cwd);
+                }
+                if outcome.run_task {
+                    self.open_task_palette();
                 }
                 if outcome.toggle_size {
                     self.terminal.height = if self.terminal.height > 300.0 {
@@ -6996,6 +8003,56 @@ impl eframe::App for OxiApp {
             });
         }
 
+        if self.tests_open && !self.zen {
+            let height = 200.0;
+            let panel = egui::Panel::bottom("tests-shell")
+                .resizable(false)
+                .default_size(height)
+                .min_size(height)
+                .max_size(height)
+                .frame(
+                    Frame::new()
+                        .fill(theme::active().panel)
+                        .inner_margin(Margin::ZERO),
+                );
+            let snap = self.test_run.as_ref().map(|run| run.snapshot());
+            let empty = crate::test_runner::RunSnapshot::default();
+            panel.show(ui, |ui| {
+                let outcome = {
+                    let settled = snap.as_ref().unwrap_or(&empty);
+                    let view = crate::ui::tests_view::TestsView {
+                        label: self
+                            .test_run
+                            .as_ref()
+                            .map(|run| run.label.as_str())
+                            .unwrap_or(""),
+                        command: self
+                            .test_run
+                            .as_ref()
+                            .map(|run| run.command.as_str())
+                            .unwrap_or(""),
+                        running: self.test_run.is_some() && !settled.done,
+                        stopped: settled.stopped,
+                        success: settled.success,
+                        exit_code: settled.exit_code,
+                        summary: settled.summary,
+                        output: &settled.output,
+                    };
+                    crate::ui::tests_view::show(ui, &view, theme::active())
+                };
+                if outcome.close {
+                    self.tests_open = false;
+                }
+                if outcome.stop {
+                    self.stop_tests();
+                }
+                if outcome.clear {
+                    self.test_run = None;
+                    self.test_settled = true;
+                }
+            });
+        }
+
         if self.sidebar_open {
             let panel = egui::Panel::left("sidebar")
                 .resizable(false)
@@ -7052,6 +8109,48 @@ impl eframe::App for OxiApp {
             )
             .show(ui, |ui| self.editor_area(ui));
 
+        // Drop indicator for a tab dragged onto a split edge.
+        if let Some(side) = self.split_drop {
+            let r = self.editor_rect;
+            if r.width() > 20.0 && r.height() > 20.0 {
+                let w = (r.width() * 0.42).clamp(120.0, 320.0);
+                let rect = match side {
+                    palette::SplitSide::Left => {
+                        egui::Rect::from_min_max(r.min, pos2(r.left() + w, r.bottom()))
+                    }
+                    palette::SplitSide::Right => {
+                        egui::Rect::from_min_max(pos2(r.right() - w, r.top()), r.max)
+                    }
+                };
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    Order::Foreground,
+                    Id::unique("tab-split-drop"),
+                ));
+                painter.rect_filled(
+                    rect,
+                    0.0,
+                    theme::active().accent.gamma_multiply(0.22),
+                );
+                painter.rect_stroke(
+                    rect,
+                    0.0,
+                    Stroke::new(1.5, theme::active().accent),
+                    egui::StrokeKind::Inside,
+                );
+                let label = match side {
+                    palette::SplitSide::Left => "Split left",
+                    palette::SplitSide::Right => "Split right",
+                };
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    theme::ui_medium(12.0),
+                    theme::active().accent_text,
+                );
+            }
+        }
+
         // Splitter strips sit above the editor so a drag on the boundary resizes
         // the panel instead of selecting text.
         let mut strips: Vec<(&str, egui::Rect, DragEdge, egui::CursorIcon)> = Vec::new();
@@ -7102,6 +8201,16 @@ impl eframe::App for OxiApp {
         }
 
         self.handle_palette(&ctx);
+        self.handle_references(&ctx);
+        palette::show_switcher(&ctx, &self.switcher, theme::active());
+        self.compare_pick_modal(&ctx);
+        self.move_confirm_modal(&ctx);
+        crate::ui::diff_view::show(&ctx, &mut self.compare, theme::active());
+        if let Some(task) =
+            crate::ui::task_palette::show(&ctx, &mut self.task_palette, theme::active())
+        {
+            self.run_task(task);
+        }
         self.modals(&ctx);
         if (self.pending_discard.is_some() || self.diff_view.is_some())
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))

@@ -22,6 +22,8 @@ impl ModelChoice {
 pub struct Settings {
     pub ui_scale: f32,
     pub mono_size: f32,
+    /// Editor monospace font key from `theme::MONO_FONTS`; `None` is system default.
+    pub font_family: Option<String>,
     pub word_wrap: bool,
     /// Legacy daylight switch, migrated into `theme_mode`.
     pub light_theme: bool,
@@ -371,6 +373,22 @@ impl Settings {
     pub fn set_accent(&mut self, accent: crate::theme::Accent) {
         self.theme_accent = Some(accent.key().to_string());
     }
+
+    /// The editor font key, never empty; `system` means the automatic pick.
+    pub fn font_family_key(&self) -> &str {
+        self.font_family
+            .as_deref()
+            .filter(|k| !k.is_empty())
+            .unwrap_or("system")
+    }
+
+    pub fn set_font_family(&mut self, key: &str) {
+        self.font_family = if key.is_empty() || key == "system" {
+            None
+        } else {
+            Some(key.to_string())
+        };
+    }
 }
 
 impl Default for Settings {
@@ -378,6 +396,7 @@ impl Default for Settings {
         Self {
             ui_scale: 1.0,
             mono_size: 12.5,
+            font_family: None,
             word_wrap: false,
             light_theme: false,
             theme_mode: None,
@@ -692,6 +711,50 @@ mod tests {
         assert!(s.keybindings.is_empty());
         assert!(!workspace_key("restore_session"));
         assert!(!workspace_key("keybindings"));
+    }
+
+    #[test]
+    fn editor_fonts_and_tab_size_round_trip_through_json() {
+        let mut s = Settings::default();
+        assert_eq!(s.font_family_key(), "system");
+        assert_eq!(s.indent_width, None);
+        s.set_font_family("jetbrains-mono");
+        s.mono_size = 15.0;
+        s.indent_width = Some(2);
+        s.set_mode(crate::theme::Mode::Light);
+        s.set_accent(crate::theme::Accent::Emerald);
+        let text = serde_json::to_string_pretty(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.font_family_key(), "jetbrains-mono");
+        assert_eq!(back.mono_size, 15.0);
+        assert_eq!(back.indent_width, Some(2));
+        assert_eq!(back.mode(), crate::theme::Mode::Light);
+        assert_eq!(back.accent(), crate::theme::Accent::Emerald);
+    }
+
+    #[test]
+    fn setting_the_system_family_clears_the_override() {
+        let mut s = Settings::default();
+        s.set_font_family("consolas");
+        assert_eq!(s.font_family.as_deref(), Some("consolas"));
+        s.set_font_family("system");
+        assert_eq!(s.font_family, None);
+        assert_eq!(s.font_family_key(), "system");
+        s.set_font_family("system");
+        assert_eq!(s.font_family_key(), "system");
+    }
+
+    #[test]
+    fn font_family_can_be_overridden_by_a_workspace() {
+        let user = Settings::default();
+        let mut ws = WorkspaceSettings::default();
+        ws.set("font_family", serde_json::json!("cascadia-code"));
+        ws.set("indent_width", serde_json::json!(4));
+        let merged = ws.apply(&user);
+        assert_eq!(merged.font_family_key(), "cascadia-code");
+        assert_eq!(merged.indent_width, Some(4));
+        assert!(workspace_key("font_family"));
+        assert!(workspace_key("indent_width"));
     }
 }
 

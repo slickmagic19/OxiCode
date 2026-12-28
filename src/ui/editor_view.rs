@@ -1,5 +1,6 @@
 use crate::editor::{Buffer, Move, Pos};
 use crate::highlight::{Highlighter, Span};
+use crate::icons::Icon;
 use crate::theme::{self, Theme};
 use egui::{
     pos2, vec2, Color32, CornerRadius, CursorIcon, Event, FontId, Key, Margin, PointerButton, Rect,
@@ -393,6 +394,11 @@ pub struct ViewState {
     pub wrap_layout: Option<WrapLayout>,
     /// Collapsed regions for this file.
     pub folds: FoldState,
+    /// Merge-conflict blocks cached against the buffer revision, and which
+    /// one the conflict strip is currently pointing at.
+    conflict_rev: u64,
+    conflicts: Vec<crate::git::ConflictBlock>,
+    pub conflict_index: usize,
     /// Bracket nesting depth at the start of each line, cached per revision.
     depth_rev: u64,
     line_depth: Vec<u16>,
@@ -440,6 +446,9 @@ impl Default for ViewState {
             max_col_cache: (u64::MAX, 0),
             wrap_layout: None,
             folds: FoldState::default(),
+            conflict_rev: u64::MAX,
+            conflicts: Vec::new(),
+            conflict_index: 0,
             depth_rev: u64::MAX,
             line_depth: Vec::new(),
             caret_goal: None,
@@ -475,6 +484,133 @@ impl ViewState {
     fn depth_at(&self, line: usize) -> u16 {
         self.line_depth.get(line).copied().unwrap_or(0)
     }
+
+    /// Re-scan the buffer for conflict markers only when it changed.
+    pub fn ensure_conflicts(&mut self, buffer: &Buffer) {
+        if self.conflict_rev == buffer.rev {
+            return;
+        }
+        self.conflict_rev = buffer.rev;
+        self.conflicts = if buffer.lines.iter().any(|l| l.starts_with("<<<<<<<")) {
+            crate::git::detect_conflicts(&buffer.lines)
+        } else {
+            Vec::new()
+        };
+        if self.conflicts.is_empty() {
+            self.conflict_index = 0;
+        } else if self.conflict_index >= self.conflicts.len() {
+            self.conflict_index = self.conflicts.len() - 1;
+        }
+    }
+
+    pub fn conflict_count(&mut self, buffer: &Buffer) -> usize {
+        self.ensure_conflicts(buffer);
+        self.conflicts.len()
+    }
+}
+
+/// Banner above the editor for merge-conflict blocks: block navigation plus
+/// Accept Current / Accept Incoming / Accept Both, applied to the buffer as
+/// one undoable edit.
+pub fn conflict_strip(ui: &mut Ui, file: &mut OpenFile, theme: &Theme) {
+    file.view.ensure_conflicts(&file.buffer);
+    let total = file.view.conflicts.len();
+    if total == 0 {
+        return;
+    }
+    let index = file.view.conflict_index.min(total - 1);
+    let block = file.view.conflicts[index].clone();
+    let mut action: Option<crate::git::ConflictChoice> = None;
+    let mut nav: i32 = 0;
+
+    egui::Frame::new()
+        .fill(theme.surface_hi)
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(format!("Merge conflict {}/{}", index + 1, total))
+                        .size(11.5)
+                        .color(theme.yellow),
+                );
+                if crate::ui::icon_button(ui, Icon::ChevronLeft, 22.0, "Previous conflict", theme)
+                    .clicked()
+                {
+                    nav = -1;
+                }
+                if crate::ui::icon_button(ui, Icon::ChevronRight, 22.0, "Next conflict", theme)
+                    .clicked()
+                {
+                    nav = 1;
+                }
+                let ours_label = if block.ours_label.is_empty() {
+                    "HEAD"
+                } else {
+                    block.ours_label.as_str()
+                };
+                let theirs_label = if block.theirs_label.is_empty() {
+                    "incoming"
+                } else {
+                    block.theirs_label.as_str()
+                };
+                if crate::ui::secondary_button(ui, "Accept Current", theme)
+                    .on_hover_text(format!("Keep {ours_label}"))
+                    .clicked()
+                {
+                    action = Some(crate::git::ConflictChoice::Current);
+                }
+                if crate::ui::secondary_button(ui, "Accept Incoming", theme)
+                    .on_hover_text(format!("Keep {theirs_label}"))
+                    .clicked()
+                {
+                    action = Some(crate::git::ConflictChoice::Incoming);
+                }
+                if crate::ui::secondary_button(ui, "Accept Both", theme)
+                    .on_hover_text("Keep current then incoming")
+                    .clicked()
+                {
+                    action = Some(crate::git::ConflictChoice::Both);
+                }
+            });
+        });
+    crate::ui::hline(ui, theme);
+
+    if nav != 0 {
+        let next = if nav < 0 {
+            if index == 0 {
+                total - 1
+            } else {
+                index - 1
+            }
+        } else {
+            (index + 1) % total
+        };
+        file.view.conflict_index = next;
+        let line = file.view.conflicts[next].start;
+        file.buffer.set_cursor(Pos::new(line, 0), false);
+        file.view.reveal = true;
+    }
+    if let Some(choice) = action {
+        if crate::git::resolve_conflict(&mut file.buffer, &block, choice) {
+            file.view.conflict_rev = 0;
+            file.view.ensure_conflicts(&file.buffer);
+        }
+    }
+}
+
+/// Concise blame annotation for the status bar.
+pub fn blame_label(ui: &mut Ui, blame: &crate::git::BlameLine, theme: &Theme) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(blame.summary())
+                .size(11.0)
+                .color(theme.text_faint),
+        )
+        .truncate(),
+    )
+    .on_hover_text(blame.tooltip());
 }
 
 impl OpenFile {
@@ -756,6 +892,10 @@ pub struct EditorOutput {
     pub zoom: f32,
     /// Something the editor menu asked for that only the app can carry out.
     pub command: Option<EditorCommand>,
+    /// An agent action picked from the selection menu.
+    pub selection_action: Option<crate::ui::agent_panel::SelectionAction>,
+    /// 0-based line of the test whose gutter play marker was clicked.
+    pub run_test: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -778,6 +918,8 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         save: false,
         zoom: 0.0,
         command: None,
+        selection_action: None,
+        run_test: None,
     };
     let font = theme::mono_font(style.font_size);
     let (row_h, char_w) = ui
@@ -786,10 +928,19 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
     let row_h = row_h.max(10.0);
     let char_w = char_w.max(4.0);
     let digits = file.buffer.line_count().max(1).to_string().len().max(2);
+    // Test functions get their own gutter column: a play marker (or the run's
+    // pass/fail mark) right after the fold chevrons.
+    let test_fns = {
+        let lines: Vec<&str> = (0..file.buffer.line_count())
+            .map(|i| file.buffer.line(i))
+            .collect();
+        crate::test_runner::test_functions(&lines)
+    };
+    let test_col = if test_fns.is_empty() { 0.0 } else { 16.0 };
     let gutter_w = if style.line_numbers {
-        digits as f32 * char_w + 24.0
+        digits as f32 * char_w + 24.0 + test_col
     } else {
-        16.0
+        16.0 + test_col
     };
 
     let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
@@ -967,6 +1118,11 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                     && p.x < rect.left() + 18.0
                     && p.y >= text_rect.top()
                     && p.y < text_rect.bottom();
+                let on_test = test_col > 0.0
+                    && p.x >= rect.left() + 18.0
+                    && p.x < rect.left() + 18.0 + test_col
+                    && p.y >= text_rect.top()
+                    && p.y < text_rect.bottom();
                 let mut folded = false;
                 let goto_def = ui.input(|i| i.modifiers.command);
                 let add_caret = ui.input(|i| i.modifiers.alt);
@@ -1006,6 +1162,20 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                     );
                     buffer.add_caret(pos, false);
                     view.last_input = now;
+                } else if on_test {
+                    let line = match wrap.as_ref() {
+                        Some(w) => w.line_at(p.y - text_rect.top() + view.scroll_y),
+                        None => {
+                            let row = ((p.y - text_rect.top() + view.scroll_y) / line_h)
+                                .floor()
+                                .max(0.0) as usize;
+                            view.folds.line_at_row(row)
+                        }
+                    };
+                    if test_fns.iter().any(|t| t.line == line) {
+                        out.run_test = Some(line);
+                        folded = true;
+                    }
                 } else if on_fold {
                     let line = match wrap.as_ref() {
                         Some(w) => w.line_at(p.y - text_rect.top() + view.scroll_y),
@@ -1178,6 +1348,15 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             if crate::ui::menu_item(ui, theme, "Select All", "Ctrl+A", true) {
                 buffer.select_all();
                 ui.close();
+            }
+            if has_sel {
+                crate::ui::menu_gap(ui);
+                for action in crate::ui::agent_panel::SelectionAction::ALL {
+                    if crate::ui::menu_item(ui, theme, action.label(), "", true) {
+                        out.selection_action = Some(action);
+                        ui.close();
+                    }
+                }
             }
             crate::ui::menu_gap(ui);
             if crate::ui::menu_item(ui, theme, "Toggle Comment", "Ctrl+/", true) {
@@ -1381,6 +1560,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             now,
             wrap.as_ref(),
             wrap_w,
+            &test_fns,
         );
         view.wrap_layout = wrap;
 
@@ -1483,11 +1663,12 @@ fn paint_editor(
     now: f64,
     wrap: Option<&WrapLayout>,
     wrap_w: f32,
+    test_fns: &[crate::test_runner::TestFn],
 ) {
     if let Some(wrap) = wrap {
         paint_wrapped(
             ui, rect, text_rect, buffer, spans, view, theme, style, font, wrap, wrap_w, char_w,
-            focused, now,
+            focused, now, &test_fns,
         );
         return;
     }
@@ -1858,6 +2039,34 @@ fn paint_editor(
         }
     }
 
+    // Test markers: a play triangle per test function, replaced by the run's
+    // pass/fail state once it has finished.
+    if !test_fns.is_empty() {
+        for tf in test_fns {
+            if folds.hidden(tf.line) {
+                continue;
+            }
+            let row = folds.row_of(tf.line);
+            if row < first || row >= last {
+                continue;
+            }
+            let cy = row_y(row);
+            if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
+                continue;
+            }
+            let box_rect = Rect::from_min_size(
+                pos2(rect.left() + 18.0, cy + (line_h - 14.0) * 0.5),
+                vec2(14.0, 14.0),
+            );
+            let hovered = ui.rect_contains_pointer(box_rect);
+            let state = buffer
+                .path
+                .as_deref()
+                .and_then(|p| crate::test_runner::mark_for(p, tf.line));
+            crate::ui::tests_view::paint_marker(&gutter_painter, box_rect, state, hovered, theme);
+        }
+    }
+
     // Sticky scopes: the enclosing block headers that scrolled off the top,
     // pinned so the eye keeps its place, the way VS Code's sticky scroll does.
     let sticky = sticky_scopes(folds, folds.line_at_row(first), style.sticky);
@@ -2014,6 +2223,7 @@ fn paint_wrapped(
     char_w: f32,
     focused: bool,
     now: f64,
+    test_fns: &[crate::test_runner::TestFn],
 ) {
     if wrap.tops.is_empty() {
         return;
@@ -2101,6 +2311,35 @@ fn paint_wrapped(
                     theme.text_dim,
                 );
             }
+        }
+    }
+
+    if !test_fns.is_empty() {
+        let gutter_painter = painter.with_clip_rect(Rect::from_min_max(
+            rect.min,
+            pos2(text_rect.left(), rect.max.y),
+        ));
+        for tf in test_fns {
+            if tf.line < first || tf.line >= last || view.folds.hidden(tf.line) {
+                continue;
+            }
+            let top = top_of(tf.line);
+            let height = wrap
+                .heights
+                .get(tf.line)
+                .copied()
+                .unwrap_or(row_h)
+                .max(row_h);
+            let box_rect = Rect::from_min_size(
+                pos2(rect.left() + 18.0, top + (height - 14.0) * 0.5),
+                vec2(14.0, 14.0),
+            );
+            let hovered = ui.rect_contains_pointer(box_rect);
+            let state = buffer
+                .path
+                .as_deref()
+                .and_then(|p| crate::test_runner::mark_for(p, tf.line));
+            crate::ui::tests_view::paint_marker(&gutter_painter, box_rect, state, hovered, theme);
         }
     }
 
@@ -3936,6 +4175,8 @@ target column",
             save: false,
             zoom: 0.0,
             command: None,
+            selection_action: None,
+            run_test: None,
         };
         let mut frame = ctx.run_ui(raw(events), |ui| {
             handle_keys(

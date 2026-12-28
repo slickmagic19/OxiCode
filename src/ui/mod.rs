@@ -1,6 +1,7 @@
 pub mod add_model;
 pub mod agent_panel;
 pub mod api_view;
+pub mod diff_view;
 pub mod editor_view;
 pub mod explorer;
 pub mod git_view;
@@ -11,7 +12,9 @@ pub mod preview_view;
 pub mod problems_view;
 pub mod settings_view;
 pub mod sidebar;
+pub mod task_palette;
 pub mod terminal_view;
+pub mod tests_view;
 
 use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};
