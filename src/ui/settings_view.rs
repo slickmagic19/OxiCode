@@ -2556,7 +2556,7 @@ fn number_field(
         ui,
         rect.shrink2(vec2(8.0, 0.0)),
         &mut buf,
-        crate::ui::Field::new("settings-number", 13.0, theme),
+        crate::ui::Field::new(id, 13.0, theme),
     );
     let mut changed = false;
     if resp.changed() {
@@ -2604,7 +2604,7 @@ fn percent_field(
         ui,
         rect.shrink2(vec2(8.0, 0.0)),
         &mut buf,
-        crate::ui::Field::new("settings-percent", 13.0, theme),
+        crate::ui::Field::new(id, 13.0, theme),
     );
     let mut changed = false;
     if resp.changed() {
