@@ -68,6 +68,8 @@ pub struct OxiApp {
     agent_cmd: agent::WorkerHandle,
     agent_rx: Receiver<Ev>,
     palette: PaletteState,
+    /// Side-by-side Markdown preview beside the focused editor (Ctrl+K V).
+    preview: crate::ui::preview_view::PreviewState,
     settings_open: bool,
     settings_page: settings_view::Page,
     /// The HTTP client, open over the editor area like Thunder Client's panel.
@@ -461,6 +463,7 @@ impl OxiApp {
             agent_cmd,
             agent_rx,
             palette: PaletteState::default(),
+            preview: crate::ui::preview_view::PreviewState::default(),
             settings_open: false,
             api_open: false,
             api: crate::api::Api::new(crate::api::store_path(None)),
@@ -1323,6 +1326,7 @@ _Exported from OxiCode_
             egui::Key::U if cmd => self.comment_active(false),
             egui::Key::S => self.save_all(),
             egui::Key::W => self.close_all_tabs(),
+            egui::Key::V => self.preview.toggle(),
             egui::Key::Z => self.toggle_zen(),
             egui::Key::Num0 => self.fold_active(FoldAction::All),
             egui::Key::Num1 => self.fold_active(FoldAction::Level(1)),
@@ -2086,6 +2090,32 @@ _Exported from OxiCode_
         })
     }
 
+    /// Removes the second key of a Ctrl+K chord (and the text egui would type
+    /// for it) so the chord's letter never lands in the editor buffer.
+    fn consume_chord_key(ctx: &egui::Context, key: egui::Key) {
+        ctx.input_mut(|i| {
+            let mut eat_text = false;
+            i.events.retain(|event| match event {
+                egui::Event::Key {
+                    key: k,
+                    pressed: true,
+                    ..
+                } if *k == key && !eat_text => {
+                    eat_text = true;
+                    false
+                }
+                egui::Event::Text(text) if eat_text && text.chars().count() == 1 => {
+                    eat_text = false;
+                    false
+                }
+                _ => {
+                    eat_text = false;
+                    true
+                }
+            });
+        });
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let (cmd, shift, alt) =
             ctx.input(|i| (i.modifiers.command, i.modifiers.shift, i.modifiers.alt));
@@ -2116,6 +2146,7 @@ _Exported from OxiCode_
         if cmd && !shift && !alt && pressed(egui::Key::K) {
             match chord_key {
                 Some((key, key_cmd)) => {
+                    Self::consume_chord_key(ctx, key);
                     self.run_chord(key, key_cmd);
                 }
                 None => self.chord_at = Some(std::time::Instant::now()),
@@ -2132,6 +2163,7 @@ _Exported from OxiCode_
             if !expired && any_key {
                 if let Some((key, key_cmd)) = chord_key {
                     self.chord_at = None;
+                    Self::consume_chord_key(ctx, key);
                     self.run_chord(key, key_cmd);
                     return;
                 }
@@ -2557,6 +2589,17 @@ _Exported from OxiCode_
             Self::menu_popup(ui, theme, |ui| {
                 if crate::ui::menu_item(ui, theme, "Command Palette…", "Ctrl+Shift+P", true) {
                     self.open_palette(PaletteMode::Commands);
+                    ui.close();
+                }
+                let preview = self.preview.open;
+                if crate::ui::menu_item(
+                    ui,
+                    theme,
+                    if preview { "Preview ✓" } else { "Preview" },
+                    "Ctrl+K V",
+                    true,
+                ) {
+                    self.preview.toggle();
                     ui.close();
                 }
                 crate::ui::menu_gap(ui);
@@ -4467,6 +4510,20 @@ _Exported from OxiCode_
                 indent: self.settings.indent_width,
             };
             if let Some(image) = self.open[idx].image.as_mut() {
+                if focused && self.preview.open {
+                    let whole = ui.available_rect_before_wrap();
+                    let s = crate::ui::preview_view::split(whole);
+                    ui.painter()
+                        .rect_filled(s.divider, 0.0, theme::active().border);
+                    let mut left = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(s.editor)
+                            .layout(Layout::top_down(Align::Min)),
+                    );
+                    crate::ui::image_view::show(&mut left, image, theme::active());
+                    self.preview_pane(ui, idx, s.preview);
+                    return;
+                }
                 crate::ui::image_view::show(ui, image, theme::active());
                 return;
             }
@@ -4481,7 +4538,26 @@ _Exported from OxiCode_
                 self.open[idx].view.want_focus = true;
                 self.want_editor_focus = false;
             }
-            let out = editor_view::show(ui, &mut self.open[idx], theme::active(), &style);
+            let split_rect = if focused && self.preview.open {
+                let whole = ui.available_rect_before_wrap();
+                let s = crate::ui::preview_view::split(whole);
+                ui.painter()
+                    .rect_filled(s.divider, 0.0, theme::active().border);
+                Some(s)
+            } else {
+                None
+            };
+            let out = match &split_rect {
+                Some(s) => {
+                    let mut ed = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(s.editor)
+                            .layout(Layout::top_down(Align::Min)),
+                    );
+                    editor_view::show(&mut ed, &mut self.open[idx], theme::active(), &style)
+                }
+                None => editor_view::show(ui, &mut self.open[idx], theme::active(), &style),
+            };
             if self.open[idx].buffer.dirty {
                 self.open[idx].preview = false;
             }
@@ -4519,6 +4595,9 @@ _Exported from OxiCode_
                     self.save_user_settings();
                 }
             }
+            if let Some(s) = split_rect {
+                self.preview_pane(ui, idx, s.preview);
+            }
         });
         if !focused {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
@@ -4526,6 +4605,37 @@ _Exported from OxiCode_
                     self.want_second_focus = true;
                 }
             }
+        }
+    }
+
+    /// Draw the side-by-side preview for tab `idx` in `rect`, reading the
+    /// buffer text live so edits show up as they are typed.
+    fn preview_pane(&mut self, ui: &mut Ui, idx: usize, rect: egui::Rect) {
+        let Some(file) = self.open.get(idx) else {
+            return;
+        };
+        let path = file.buffer.path.clone();
+        let name = path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_string());
+        let text = file.buffer.text();
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::top_down(Align::Min))
+                .id_salt("preview-pane"),
+        );
+        let out = crate::ui::preview_view::show(
+            &mut child,
+            &name,
+            path.as_deref(),
+            &text,
+            theme::active(),
+        );
+        if out.close {
+            self.preview.close();
         }
     }
 
