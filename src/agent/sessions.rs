@@ -156,6 +156,10 @@ pub struct SessionRecord {
     pub messages: Vec<StoredMessage>,
     #[serde(default)]
     pub pinned: bool,
+    /// Model chosen for this conversation; `None` follows the global default,
+    /// an empty choice means Auto (server default).
+    #[serde(default)]
+    pub model: Option<crate::config::ModelChoice>,
 }
 
 impl SessionRecord {
@@ -436,6 +440,14 @@ impl SessionStore {
     pub fn set_pinned(&mut self, id: &str, pinned: bool) {
         if let Some(rec) = self.find_mut(id) {
             rec.pinned = pinned;
+        }
+    }
+
+    /// Remember the model a conversation runs on.
+    pub fn set_model(&mut self, id: &str, model: Option<crate::config::ModelChoice>) {
+        self.ensure_record(id, 0);
+        if let Some(rec) = self.find_mut(id) {
+            rec.model = model;
         }
     }
 

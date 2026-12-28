@@ -96,6 +96,8 @@ pub struct OxiApp {
     agent_cmd: agent::WorkerHandle,
     /// Per-turn snapshots of files the agent changed, for "Revert this turn".
     checkpoints: crate::checkpoints::Checkpoints,
+    /// Agent edits held until the person applies or rejects them.
+    pending_edits: crate::agent::pending::PendingEdits,
     agent_rx: Receiver<Ev>,
     palette: PaletteState,
     /// Run Task picker: Cargo, npm and Make tasks from the workspace root.
@@ -819,6 +821,7 @@ impl OxiApp {
             agent_cmd,
             agent_rx,
             checkpoints: crate::checkpoints::Checkpoints::new(),
+            pending_edits: crate::agent::pending::PendingEdits::new(),
             palette: PaletteState::default(),
             task_palette: crate::ui::task_palette::TaskPaletteState::default(),
             trash: crate::ui::trash_view::TrashState::default(),
@@ -3337,6 +3340,15 @@ _Exported from OxiCode_
         for notice in mention_notices {
             self.toast(notice, true);
         }
+        if crate::agent::workspace_context::has_workspace_mention(&text) {
+            if let Some(root) = self.workspace.as_deref() {
+                text.push_str(&crate::agent::workspace_context::block(
+                    root,
+                    &self.symbol_index,
+                    crate::agent::workspace_context::DEFAULT_BUDGET,
+                ));
+            }
+        }
         let mut images: Vec<(String, Vec<u8>)> = Vec::new();
         let vision = self.model_reads_images();
         for a in &atts {
@@ -3411,9 +3423,10 @@ _Exported from OxiCode_
         }
         self.agent.error = None;
         self.agent.run_error = None;
+        let model = self.model_for_session(target.as_deref());
         self.agent_cmd.send(Cmd::Send {
             text,
-            model: self.settings.model.clone(),
+            model,
             agent: self.settings.agent.clone(),
             variant: self.reasoning_variant(),
             images,
@@ -3741,9 +3754,10 @@ _Exported from OxiCode_
                         self.agent_ui.stick_bottom = true;
                         self.agent.error = None;
                         self.agent.run_error = None;
+                        let model = self.model_for_session(self.agent.active.as_deref());
                         self.agent_cmd.send(Cmd::Send {
                             text,
-                            model: self.settings.model.clone(),
+                            model,
                             agent: self.settings.agent.clone(),
                             variant: self.reasoning_variant(),
                             images: Vec::new(),
@@ -3771,12 +3785,68 @@ _Exported from OxiCode_
                 AgentAction::AddModel => self.open_add_model(false),
                 AgentAction::AddProvider => self.open_add_model(true),
                 AgentAction::SetModel(m) => {
+                    let choice = Some(m.choice());
+                    if let Some(id) = self.agent.active.clone() {
+                        self.agent.store.set_model(&id, choice.clone());
+                        self.save_agent_store();
+                    }
                     self.settings.model = if m.provider_id.is_empty() && m.model_id.is_empty() {
                         None
                     } else {
                         Some(m.choice())
                     };
                     self.save_user_settings();
+                }
+                AgentAction::ApplyPending(id) => match self.pending_edits.apply(id) {
+                    Ok(edit) => {
+                        crate::checkpoints::reload_buffers(
+                            &mut self.open,
+                            std::slice::from_ref(&edit.path),
+                        );
+                        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
+                        self.sync_pending_to_panes();
+                        self.toast(format!("Applied {}", edit.rel), false);
+                    }
+                    Err(err) => self.toast(err, true),
+                },
+                AgentAction::RejectPending(id) => match self.pending_edits.reject(id) {
+                    Ok(edit) => {
+                        crate::checkpoints::reload_buffers(
+                            &mut self.open,
+                            std::slice::from_ref(&edit.path),
+                        );
+                        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
+                        self.sync_pending_to_panes();
+                        self.toast(format!("Rejected {}", edit.rel), false);
+                    }
+                    Err(err) => self.toast(err, true),
+                },
+                AgentAction::ApplyAllPending => {
+                    let session = self.agent.active.clone();
+                    let (done, errors) = self.pending_edits.apply_all(session.as_deref());
+                    let paths: Vec<std::path::PathBuf> =
+                        done.iter().map(|e| e.path.clone()).collect();
+                    crate::checkpoints::reload_buffers(&mut self.open, &paths);
+                    self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
+                    self.sync_pending_to_panes();
+                    if !done.is_empty() {
+                        self.toast(format!("Applied {} file(s)", done.len()), false);
+                    }
+                    if let Some(err) = errors.into_iter().next() {
+                        self.toast(err, true);
+                    }
+                }
+                AgentAction::RejectAllPending => {
+                    let session = self.agent.active.clone();
+                    let done = self.pending_edits.reject_all(session.as_deref());
+                    let paths: Vec<std::path::PathBuf> =
+                        done.iter().map(|e| e.path.clone()).collect();
+                    crate::checkpoints::reload_buffers(&mut self.open, &paths);
+                    self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
+                    self.sync_pending_to_panes();
+                    if !done.is_empty() {
+                        self.toast(format!("Rejected {} file(s)", done.len()), false);
+                    }
                 }
                 AgentAction::SetReasoning(variant) => {
                     self.settings.reasoning = variant;
@@ -5593,6 +5663,10 @@ _Exported from OxiCode_
                 self.sidebar_view = SidebarView::Git;
                 self.refresh_git();
             }
+            C::ManagePromptTemplates => {
+                self.agent_ui.templates_open = true;
+                self.agent_open = true;
+            }
             C::ToggleGhostText => self.toggle_ghost_text(),
             C::ToggleInlineChanges => {
                 self.inline_changes = !self.inline_changes;
@@ -5682,10 +5756,53 @@ _Exported from OxiCode_
         }
     }
 
+    /// The model a conversation runs on: its own pick wins, otherwise the
+    /// saved default. A per-session empty choice means Auto (server default).
+    fn model_for_session(&self, session: Option<&str>) -> Option<crate::config::ModelChoice> {
+        let picked = session
+            .and_then(|id| self.agent.store.find(id))
+            .and_then(|rec| rec.model.clone());
+        match picked {
+            Some(m) if m.provider_id.is_empty() && m.model_id.is_empty() => None,
+            Some(m) => Some(m),
+            None => self.settings.model.clone(),
+        }
+    }
+
+    fn active_session_model(&self) -> Option<crate::config::ModelChoice> {
+        self.model_for_session(self.agent.active.as_deref())
+    }
+
+    fn sync_pending_to_panes(&mut self) {
+        let edits = self.pending_edits.edits().to_vec();
+        self.agent_ui.pending_edits = edits.clone();
+        if let Some(second) = self.agent_ui.second.as_deref_mut() {
+            second.pending_edits = edits;
+        }
+    }
+
+    /// Draw the prompt-templates manager window and persist its edits.
+    fn show_templates_manager(&mut self, ctx: &egui::Context) {
+        if !self.agent_ui.templates_open {
+            return;
+        }
+        let changed = agent_panel::templates_manager(
+            ctx,
+            &mut self.agent_ui.templates,
+            &mut self.agent_ui.templates_draft,
+            &mut self.agent_ui.templates_open,
+            theme::active(),
+        );
+        if changed {
+            crate::config::save_templates(&self.agent_ui.templates);
+        }
+    }
+
     /// Whether the selected model can actually see images; clipboard pictures
     /// only go over as file parts when it can.
     fn model_reads_images(&self) -> bool {
-        let Some(model) = self.settings.model.as_ref() else {
+        let model = self.active_session_model();
+        let Some(model) = model.as_ref() else {
             return false;
         };
         self.agent
@@ -5702,7 +5819,8 @@ _Exported from OxiCode_
     /// only while the selected model actually offers it.
     fn reasoning_variant(&self) -> Option<String> {
         let want = self.settings.reasoning.clone()?;
-        let model = self.settings.model.as_ref()?;
+        let active = self.active_session_model();
+        let model = active.as_ref()?;
         let offered = self
             .agent
             .models
@@ -8199,25 +8317,38 @@ _Exported from OxiCode_
             self.workspace.as_deref(),
         );
         self.agent_ui.turn_checkpoints = self.checkpoints.view_for(self.agent.active.as_deref());
+        let staged = self.pending_edits.observe(
+            self.agent.active.as_deref(),
+            &self.agent.messages,
+            self.workspace.as_deref(),
+            &self.checkpoints,
+        );
+        if staged > 0 {
+            let paths: Vec<std::path::PathBuf> = self
+                .pending_edits
+                .edits()
+                .iter()
+                .map(|e| e.path.clone())
+                .collect();
+            crate::checkpoints::reload_buffers(&mut self.open, &paths);
+        }
+        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
+        if let Some(second) = self.agent_ui.second.as_deref_mut() {
+            second.pending_edits = self.pending_edits.edits().to_vec();
+        }
         if self.agent_ui.mention_files.is_empty() {
             if let Some(root) = &self.workspace {
                 self.agent_ui.mention_files = fs_ops::index_files(root, fs_ops::MAX_INDEX_FILES);
             }
         }
-        let model_label = self
-            .settings
-            .model
-            .as_ref()
-            .map(|m| m.label())
-            .unwrap_or_else(|| "Auto".into());
-        let _ = &model_label;
+        let session_model = self.active_session_model();
         let actions = agent_panel::show(
             ui,
             &self.agent,
             &mut self.agent_ui,
             theme::active(),
             agent_panel::AgentPrefs {
-                model: self.settings.model.as_ref(),
+                model: session_model.as_ref(),
                 agent_name: self.settings.agent.as_deref(),
                 full_auto: self.settings.full_auto,
                 free_only: self.settings.free_agents_only,
@@ -8226,6 +8357,7 @@ _Exported from OxiCode_
             },
         );
         self.handle_agent_actions(actions);
+        self.show_templates_manager(ui.ctx());
         if self.pending_session_focus {
             self.pending_session_focus = false;
             self.agent_ui.focus_composer = true;

@@ -80,6 +80,7 @@ pub enum Command {
     DebugPause,
     DebugStop,
     ToggleBreakpoint,
+    ManagePromptTemplates,
 }
 
 pub struct PaletteState {
@@ -187,6 +188,11 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Pause Debugger", Command::DebugPause, ""),
         ("Stop Debugging", Command::DebugStop, "Shift+F5"),
         ("Toggle Breakpoint", Command::ToggleBreakpoint, "F9"),
+        (
+            "Manage Prompt Templates…",
+            Command::ManagePromptTemplates,
+            "",
+        ),
     ]
 }
 

@@ -184,6 +184,43 @@ pub fn delete_template(templates: &mut Vec<PromptTemplate>, name: &str) -> bool 
     templates.len() != before
 }
 
+/// Edit one template's name and body. Rejects blank fields and a rename that
+/// would collide with another saved template.
+pub fn update_template(
+    templates: &mut Vec<PromptTemplate>,
+    index: usize,
+    name: &str,
+    prompt: &str,
+) -> bool {
+    let name = name.trim();
+    if name.is_empty() || prompt.trim().is_empty() {
+        return false;
+    }
+    if templates
+        .iter()
+        .enumerate()
+        .any(|(i, t)| i != index && t.name == name)
+    {
+        return false;
+    }
+    let Some(t) = templates.get_mut(index) else {
+        return false;
+    };
+    t.name = name.to_string();
+    t.prompt = prompt.to_string();
+    true
+}
+
+/// Move a template to a new position, keeping the list order persisted.
+pub fn move_template(templates: &mut Vec<PromptTemplate>, from: usize, to: usize) -> bool {
+    if from >= templates.len() || to >= templates.len() || from == to {
+        return false;
+    }
+    let t = templates.remove(from);
+    templates.insert(to, t);
+    true
+}
+
 /// Settings that belong to the window and the session rather than to a
 /// project, so a workspace file cannot move them.
 pub fn workspace_key(key: &str) -> bool {
@@ -1026,6 +1063,42 @@ mod template_tests {
         assert_eq!(loaded, list);
         assert!(delete_template(&mut loaded.clone(), "Tests"));
         assert_eq!(loaded.len(), 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn template_manager_edits_reorder_and_persist() {
+        let path = temp_path("manager");
+        let mut list = Vec::new();
+        assert!(upsert_template(&mut list, "Review", "Review the diff"));
+        assert!(upsert_template(&mut list, "Tests", "Run the tests"));
+        assert!(upsert_template(&mut list, "Docs", "Update the docs"));
+        assert!(update_template(
+            &mut list,
+            0,
+            "Review PR",
+            "Review the diff and risks"
+        ));
+        assert_eq!(list[0].name, "Review PR");
+        assert_eq!(list[0].prompt, "Review the diff and risks");
+        assert!(!update_template(&mut list, 0, "Tests", "dup name"));
+        assert!(!update_template(&mut list, 0, "  ", "blank name"));
+        assert!(!update_template(&mut list, 0, "Ok", "   "));
+        assert!(!update_template(&mut list, 99, "Missing", "body"));
+        assert_eq!(list[0].name, "Review PR");
+        assert!(move_template(&mut list, 2, 0));
+        assert_eq!(list[0].name, "Docs");
+        assert_eq!(list[1].name, "Review PR");
+        assert_eq!(list[2].name, "Tests");
+        assert!(!move_template(&mut list, 0, 9));
+        assert!(delete_template(&mut list, "Tests"));
+        save_templates_to(&path, &list);
+        let loaded = load_templates_from(&path);
+        assert_eq!(
+            loaded.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["Docs", "Review PR"]
+        );
+        assert_eq!(loaded[1].prompt, "Review the diff and risks");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
