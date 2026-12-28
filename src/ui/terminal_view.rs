@@ -222,6 +222,8 @@ pub struct TerminalOutcome {
     /// A tab was picked or its close button clicked.
     pub select_tab: Option<usize>,
     pub close_tab: Option<usize>,
+    /// A link in the output was clicked.
+    pub open_link: Option<crate::links::LinkTarget>,
 }
 
 pub fn show(ui: &mut Ui, state: &mut TerminalUi, theme: &Theme) -> TerminalOutcome {
@@ -235,6 +237,7 @@ pub fn show(ui: &mut Ui, state: &mut TerminalUi, theme: &Theme) -> TerminalOutco
         run_task: false,
         select_tab: None,
         close_tab: None,
+        open_link: None,
     };
     let area = ui.max_rect();
     ui.painter().rect_filled(area, 0.0, theme.panel);
@@ -376,15 +379,26 @@ pub fn show(ui: &mut Ui, state: &mut TerminalUi, theme: &Theme) -> TerminalOutco
                     );
                     ui.add_space(6.0);
                 } else {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&output)
-                                .font(theme::mono_font(12.0))
-                                .color(theme.text_dim),
-                        )
-                        .selectable(true)
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
+                    let width = ui.available_width();
+                    let base = egui::TextFormat {
+                        font_id: theme::mono_font(12.0),
+                        color: theme.text_dim,
+                        ..Default::default()
+                    };
+                    let (job, links) =
+                        crate::links::linkified_job(&output, base, theme.accent, width);
+                    let galley = ui.painter().layout_job(job);
+                    let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
+                    if let Some(target) = crate::links::overlay_links(
+                        ui,
+                        resp.rect.min,
+                        &galley,
+                        &links,
+                        theme,
+                        "terminal-link",
+                    ) {
+                        out.open_link = Some(target);
+                    }
                 }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;

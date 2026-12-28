@@ -1318,6 +1318,22 @@ _Exported from OxiCode_
         self.open_file_mode(path, line, col, false);
     }
 
+    /// Follow a clicked link: URLs go to the browser, files open in the editor
+    /// at the referenced line.
+    fn open_link_target(&mut self, target: &crate::links::LinkTarget, bases: &[PathBuf]) {
+        let refs: Vec<&std::path::Path> = bases.iter().map(|p| p.as_path()).collect();
+        match crate::links::resolve_target(target, &refs) {
+            crate::links::LinkAction::OpenUrl(url) => crate::update::open_url(&url),
+            crate::links::LinkAction::OpenFile { path, line, col } => {
+                if path.is_file() {
+                    self.open_file(path, line, col);
+                } else {
+                    self.toast(format!("File not found: {}", path.display()), true);
+                }
+            }
+        }
+    }
+
     /// Single-click open: reuse the one preview tab, as VS Code does.
     fn open_preview(&mut self, path: PathBuf, line: Option<usize>, col: Option<usize>) {
         self.open_file_mode(path, line, col, true);
@@ -2468,6 +2484,14 @@ _Exported from OxiCode_
                     if abs.is_file() {
                         self.open_file(abs, None, None);
                     }
+                }
+                AgentAction::OpenLink(target) => {
+                    let mut bases = Vec::new();
+                    if let Some(ws) = self.workspace.clone() {
+                        bases.push(ws);
+                    }
+                    bases.push(self.workspace_cwd());
+                    self.open_link_target(&target, &bases);
                 }
                 AgentAction::ExportChat => self.export_chat(),
                 AgentAction::TogglePin(id) => {
@@ -7927,6 +7951,16 @@ impl eframe::App for OxiApp {
                     crate::ui::terminal_view::show(ui, &mut self.terminal, theme::active());
                 if outcome.clear {
                     self.terminal.clear_active();
+                }
+                if let Some(target) = outcome.open_link {
+                    let mut bases = Vec::new();
+                    if let Some(term) = self.terminal.active_term() {
+                        bases.push(term.cwd.clone());
+                    }
+                    if let Some(ws) = self.workspace.clone() {
+                        bases.push(ws);
+                    }
+                    self.open_link_target(&target, &bases);
                 }
                 if let Some(idx) = outcome.select_tab {
                     self.terminal.select(idx);
