@@ -244,7 +244,7 @@ pub fn overlay_links(
                 continue;
             }
             let hit = rect.expand2(egui::vec2(0.0, 1.0));
-            let id = egui::Id::new((
+            let id = egui::Id::unique((
                 "oxi-link",
                 salt,
                 rect.min.x.to_bits(),
