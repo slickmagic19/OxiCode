@@ -7,7 +7,7 @@ use egui::{pos2, vec2, Color32, CornerRadius, Key, Margin, RichText, Sense, Stro
 pub enum PaletteMode {
     Files,
     Commands,
-    /// Go to Symbol in Editor: functions, types and headings of the open file.
+    /// Go to Symbol in File: functions, types and headings of the open file.
     Symbols,
     /// Go to Symbol in Workspace: the same, across every indexed file.
     Workspace,
@@ -71,6 +71,7 @@ impl Default for PaletteState {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum PaletteAction {
     OpenFile(String),
     Command(Command),
@@ -89,11 +90,7 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Close Tab", Command::CloseTab, "Ctrl+W"),
         ("Close All Editors", Command::CloseAllTabs, "Ctrl+K W"),
         ("Go to Line…", Command::GotoLine, "Ctrl+G"),
-        (
-            "Go to Symbol in Editor…",
-            Command::GotoSymbol,
-            "Ctrl+Shift+O",
-        ),
+        ("Go to Symbol in File…", Command::GotoSymbol, "Ctrl+Shift+O"),
         ("Go to Definition", Command::GotoDefinition, "F12"),
         ("Go to References", Command::FindReferences, "Shift+F12"),
         ("Format Document", Command::FormatDocument, "Shift+Alt+F"),
@@ -153,6 +150,69 @@ pub fn header_name(line: &str) -> Option<String> {
         .map(|(name, _)| name.trim().to_string())
 }
 
+/// What kind of definition an outline entry points at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymbolKind {
+    Function,
+    Method,
+    Struct,
+    Enum,
+    Trait,
+    Class,
+    Interface,
+    Const,
+    Static,
+    Type,
+    Module,
+    Impl,
+    Macro,
+    Heading,
+    Namespace,
+    Variable,
+}
+
+impl SymbolKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Function => "fn",
+            Self::Method => "method",
+            Self::Struct => "struct",
+            Self::Enum => "enum",
+            Self::Trait => "trait",
+            Self::Class => "class",
+            Self::Interface => "interface",
+            Self::Const => "const",
+            Self::Static => "static",
+            Self::Type => "type",
+            Self::Module => "mod",
+            Self::Impl => "impl",
+            Self::Macro => "macro",
+            Self::Heading => "heading",
+            Self::Namespace => "ns",
+            Self::Variable => "var",
+        }
+    }
+}
+
+/// One entry in the file outline: kind, name, 1-based line and nesting depth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineSymbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub line: usize,
+    pub depth: usize,
+}
+
+/// Outline of a buffer with no path on disk (parsed as Rust, the OxiCode default).
+pub fn file_outline(lines: &[&str]) -> Vec<OutlineSymbol> {
+    file_outline_in(crate::lang::Lang::Rust, lines)
+}
+
+/// Outline for one file, choosing the parser from the path's language.
+pub fn file_outline_for(path: &std::path::Path, lines: &[&str]) -> Vec<OutlineSymbol> {
+    file_outline_in(crate::lang::detect(path), lines)
+}
+
 /// Names worth jumping to in a text buffer: definitions recognised across the
 /// languages OxiCode highlights, plus markdown headings. Indentation is kept as
 /// leading spaces so nesting reads at a glance.
@@ -167,67 +227,634 @@ pub fn file_symbols_for(path: &std::path::Path, lines: &[&str]) -> Vec<(String, 
 }
 
 fn file_symbols_in(lang: crate::lang::Lang, lines: &[&str]) -> Vec<(String, usize)> {
-    const KEYWORDS: [&str; 12] = [
-        "fn ",
-        "def ",
-        "class ",
-        "struct ",
-        "enum ",
-        "trait ",
-        "interface ",
-        "impl ",
-        "function ",
-        "module ",
-        "type ",
-        "func ",
-    ];
+    file_outline_in(lang, lines)
+        .into_iter()
+        .map(|sym| (format!("{}{}", " ".repeat(sym.depth), sym.name), sym.line))
+        .collect()
+}
+
+const GENERIC_KEYWORDS: [(&str, SymbolKind); 13] = [
+    ("fn ", SymbolKind::Function),
+    ("def ", SymbolKind::Function),
+    ("class ", SymbolKind::Class),
+    ("struct ", SymbolKind::Struct),
+    ("enum ", SymbolKind::Enum),
+    ("trait ", SymbolKind::Trait),
+    ("interface ", SymbolKind::Interface),
+    ("impl ", SymbolKind::Impl),
+    ("function ", SymbolKind::Function),
+    ("module ", SymbolKind::Module),
+    ("type ", SymbolKind::Type),
+    ("func ", SymbolKind::Function),
+    ("fun ", SymbolKind::Function),
+];
+
+const NOT_FUNCTIONS: [&str; 19] = [
+    "if", "for", "while", "switch", "catch", "return", "else", "do", "try", "new", "delete",
+    "sizeof", "match", "loop", "when", "throw", "await", "yield", "case",
+];
+
+#[derive(Default)]
+struct Modifiers {
+    is_const: bool,
+    is_static: bool,
+    is_final: bool,
+}
+
+fn strip_modifiers(mut s: &str) -> (&str, Modifiers) {
+    let mut mods = Modifiers::default();
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("pub(") {
+            if let Some(close) = rest.find(')') {
+                s = &rest[close + 1..];
+                continue;
+            }
+        }
+        if let Some(rest) = s.strip_prefix("pub ") {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("template") {
+            let rest = rest.trim_start();
+            if rest.starts_with('<') {
+                if let Some(close) = rest.find('>') {
+                    s = &rest[close + 1..];
+                    continue;
+                }
+            }
+        }
+        let mut matched = false;
+        for kw in [
+            "export",
+            "default",
+            "public",
+            "private",
+            "protected",
+            "abstract",
+            "virtual",
+            "async",
+            "unsafe",
+            "readonly",
+            "declare",
+            "override",
+            "inline",
+            "extern \"C\"",
+            "extern",
+            "typedef",
+            "mut",
+        ] {
+            if let Some(rest) = s.strip_prefix(kw) {
+                if rest.chars().next().map_or(false, |c| c.is_whitespace()) {
+                    s = rest.trim_start();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("const ") {
+            mods.is_const = true;
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("static ") {
+            mods.is_static = true;
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("final ") {
+            mods.is_final = true;
+            s = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    (s, mods)
+}
+
+fn leading_ident(s: &str) -> String {
+    s.trim_start()
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+        .collect()
+}
+
+fn call_name(s: &str) -> Option<String> {
+    let open = s.find('(')?;
+    let chars: Vec<char> = s[..open].trim_end().chars().collect();
+    let mut end = chars.len();
+    while end > 0 && (chars[end - 1].is_whitespace() || matches!(chars[end - 1], '*' | '&')) {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 {
+        let c = chars[start - 1];
+        if c.is_alphanumeric() || matches!(c, '_' | ':' | '~' | '$') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    if start >= end {
+        return None;
+    }
+    let name: String = chars[start..end].iter().collect();
+    let name = name.trim_start_matches(':').trim_start_matches('~');
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn c_like_call(body: &str, depth: usize) -> Option<(String, SymbolKind)> {
+    let open = body.find('(')?;
+    let before = &body[..open];
+    if before.contains('=') {
+        return None;
+    }
+    let first = before.split_whitespace().next()?;
+    let first = leading_ident(first.trim_start_matches(['*', '&']));
+    if NOT_FUNCTIONS.contains(&first.as_str()) {
+        return None;
+    }
+    let name = call_name(body)?;
+    let tail = name.rsplit("::").next().unwrap_or(&name);
+    let tail_ident = leading_ident(tail);
+    if tail_ident.is_empty() || NOT_FUNCTIONS.contains(&tail_ident.as_str()) {
+        return None;
+    }
+    let has_brace = body.contains('{');
+    if !has_brace && depth > 0 {
+        return None;
+    }
+    let kind = if name.contains("::") || depth > 0 {
+        SymbolKind::Method
+    } else {
+        SymbolKind::Function
+    };
+    Some((name, kind))
+}
+
+fn assigned_name(s: &str) -> Option<String> {
+    let before = s.split('=').next()?.trim_end();
+    let head = before.split(':').next().unwrap_or(before).trim_end();
+    let candidate = head
+        .split_whitespace()
+        .last()?
+        .trim_start_matches(['*', '&'])
+        .trim_start();
+    let id = leading_ident(candidate);
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+fn uppercase_const(s: &str) -> Option<String> {
+    let name = leading_ident(s);
+    if name.len() < 2
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        || !name.chars().any(|c| c.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let rest = s[name.len()..].trim_start();
+    if rest.starts_with('=') || rest.starts_with(':') {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn markdown_heading(trimmed: &str) -> Option<String> {
+    let level = trimmed.chars().take_while(|c| *c == '#').count();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    let after = &trimmed[level..];
+    if !after.starts_with(' ') && !after.starts_with('\t') {
+        return None;
+    }
+    let name = after.trim_end_matches('#').trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn is_comment_line(lang: crate::lang::Lang, trimmed: &str) -> bool {
+    if trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("*/")
+        || trimmed.starts_with("<!--")
+        || trimmed.starts_with("-- ")
+        || trimmed.starts_with('@')
+        || trimmed.starts_with("\"\"\"")
+        || trimmed.starts_with("'''")
+    {
+        return true;
+    }
+    if trimmed.starts_with('#') {
+        return !matches!(
+            lang,
+            crate::lang::Lang::C | crate::lang::Lang::Cpp | crate::lang::Lang::ObjectiveC
+        );
+    }
+    false
+}
+
+fn generic_keyword(body: &str, depth: usize, line: usize) -> Option<OutlineSymbol> {
+    for (kw, kind) in GENERIC_KEYWORDS {
+        if let Some(rest) = body.strip_prefix(kw) {
+            let name = leading_ident(rest);
+            if name.is_empty() {
+                continue;
+            }
+            let kind = if depth > 0 && kind == SymbolKind::Function {
+                SymbolKind::Method
+            } else {
+                kind
+            };
+            return Some(OutlineSymbol {
+                name,
+                kind,
+                line,
+                depth,
+            });
+        }
+    }
+    None
+}
+
+fn parse_line(
+    lang: crate::lang::Lang,
+    raw: &str,
+    trimmed: &str,
+    line_no: usize,
+) -> Option<OutlineSymbol> {
+    use crate::lang::Lang;
+    let indent = raw.len() - trimmed.len();
+    let depth = (indent / 2).min(10);
+    if matches!(lang, Lang::C | Lang::Cpp | Lang::ObjectiveC) && trimmed.starts_with('#') {
+        if let Some(rest) = trimmed.strip_prefix("#define") {
+            let name = leading_ident(rest.trim_start());
+            if !name.is_empty() {
+                return Some(OutlineSymbol {
+                    name,
+                    kind: SymbolKind::Macro,
+                    line: line_no,
+                    depth,
+                });
+            }
+        }
+        return None;
+    }
+    let (body, mods) = strip_modifiers(trimmed);
+    if body.is_empty() {
+        return None;
+    }
+    let mk = |name: String, kind: SymbolKind| -> Option<OutlineSymbol> {
+        if name.is_empty() {
+            None
+        } else {
+            Some(OutlineSymbol {
+                name,
+                kind,
+                line: line_no,
+                depth,
+            })
+        }
+    };
+    match lang {
+        Lang::Rust => {
+            if let Some(rest) = body.strip_prefix("fn ") {
+                let kind = if depth > 0 {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                return mk(leading_ident(rest), kind);
+            }
+            if let Some(rest) = body
+                .strip_prefix("struct ")
+                .or_else(|| body.strip_prefix("union "))
+            {
+                return mk(leading_ident(rest), SymbolKind::Struct);
+            }
+            if let Some(rest) = body.strip_prefix("enum ") {
+                return mk(leading_ident(rest), SymbolKind::Enum);
+            }
+            if let Some(rest) = body.strip_prefix("trait ") {
+                return mk(leading_ident(rest), SymbolKind::Trait);
+            }
+            if let Some(rest) = body.strip_prefix("type ") {
+                return mk(leading_ident(rest), SymbolKind::Type);
+            }
+            if let Some(rest) = body.strip_prefix("mod ") {
+                return mk(leading_ident(rest), SymbolKind::Module);
+            }
+            if let Some(rest) = body.strip_prefix("macro_rules!") {
+                return mk(leading_ident(rest), SymbolKind::Macro);
+            }
+            if body == "impl" || body.starts_with("impl ") || body.starts_with("impl<") {
+                let mut rest = body.trim_start_matches("impl").trim_start();
+                if rest.starts_with('<') {
+                    if let Some(close) = rest.find('>') {
+                        rest = rest[close + 1..].trim_start();
+                    }
+                }
+                let head = rest
+                    .split(['{', ';'])
+                    .next()
+                    .unwrap_or(rest)
+                    .split(" where ")
+                    .next()
+                    .unwrap_or(rest)
+                    .trim()
+                    .to_string();
+                return mk(head, SymbolKind::Impl);
+            }
+            if mods.is_static {
+                if let Some(name) = assigned_name(body) {
+                    return mk(name, SymbolKind::Static);
+                }
+            }
+            if mods.is_const {
+                if let Some(name) = assigned_name(body) {
+                    return mk(name, SymbolKind::Const);
+                }
+            }
+            generic_keyword(body, depth, line_no)
+        }
+        Lang::JavaScript | Lang::TypeScript | Lang::Jsx | Lang::Tsx => {
+            if let Some(rest) = body.strip_prefix("function ") {
+                let kind = if depth > 0 {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                return mk(leading_ident(rest.trim_start_matches('*')), kind);
+            }
+            if let Some(rest) = body.strip_prefix("function*") {
+                let kind = if depth > 0 {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                return mk(leading_ident(rest), kind);
+            }
+            if let Some(rest) = body.strip_prefix("class ") {
+                return mk(leading_ident(rest), SymbolKind::Class);
+            }
+            if let Some(rest) = body.strip_prefix("interface ") {
+                return mk(leading_ident(rest), SymbolKind::Interface);
+            }
+            if let Some(rest) = body.strip_prefix("enum ") {
+                return mk(leading_ident(rest), SymbolKind::Enum);
+            }
+            if let Some(rest) = body.strip_prefix("type ") {
+                if rest.contains('=') {
+                    return mk(leading_ident(rest), SymbolKind::Type);
+                }
+            }
+            if let Some(rest) = body
+                .strip_prefix("namespace ")
+                .or_else(|| body.strip_prefix("module "))
+            {
+                return mk(leading_ident(rest), SymbolKind::Namespace);
+            }
+            if mods.is_const {
+                if let Some(name) = assigned_name(body) {
+                    let rhs = body.split_once('=').map(|(_, r)| r).unwrap_or("");
+                    let kind = if rhs.contains("=>") || rhs.contains("function") {
+                        SymbolKind::Function
+                    } else {
+                        SymbolKind::Const
+                    };
+                    return mk(name, kind);
+                }
+            }
+            for kw in ["let ", "var "] {
+                if let Some(rest) = body.strip_prefix(kw) {
+                    if let Some(name) = assigned_name(rest) {
+                        let rhs = rest.split_once('=').map(|(_, r)| r).unwrap_or("");
+                        if rhs.contains("=>") || rhs.contains("function") {
+                            let kind = if depth > 0 {
+                                SymbolKind::Method
+                            } else {
+                                SymbolKind::Function
+                            };
+                            return mk(name, kind);
+                        }
+                    }
+                }
+            }
+            if depth > 0 && body.contains('(') && body.contains('{') {
+                if let Some((name, kind)) = c_like_call(body, depth) {
+                    return mk(name, kind);
+                }
+            }
+            generic_keyword(body, depth, line_no)
+        }
+        Lang::Python => {
+            if let Some(rest) = body.strip_prefix("def ") {
+                let kind = if depth > 0 {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                return mk(leading_ident(rest), kind);
+            }
+            if let Some(rest) = body.strip_prefix("class ") {
+                return mk(leading_ident(rest), SymbolKind::Class);
+            }
+            if depth == 0 {
+                if let Some(name) = uppercase_const(trimmed) {
+                    return mk(name, SymbolKind::Const);
+                }
+            }
+            generic_keyword(body, depth, line_no)
+        }
+        Lang::Go => {
+            if let Some(rest) = body.strip_prefix("func ") {
+                let rest = rest.trim_start();
+                if rest.starts_with('(') {
+                    if let Some(close) = rest.find(')') {
+                        let tail = rest[close + 1..].trim_start();
+                        return mk(leading_ident(tail), SymbolKind::Method);
+                    }
+                }
+                let kind = if depth > 0 {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                return mk(leading_ident(rest), kind);
+            }
+            if let Some(rest) = body.strip_prefix("type ") {
+                let name = leading_ident(rest);
+                let after = rest.get(name.len()..).unwrap_or("").trim_start();
+                let kind = if after.starts_with("struct") {
+                    SymbolKind::Struct
+                } else if after.starts_with("interface") {
+                    SymbolKind::Interface
+                } else {
+                    SymbolKind::Type
+                };
+                return mk(name, kind);
+            }
+            if mods.is_const {
+                if let Some(name) = assigned_name(body) {
+                    return mk(name, SymbolKind::Const);
+                }
+            }
+            if let Some(rest) = body.strip_prefix("var ") {
+                return mk(leading_ident(rest), SymbolKind::Variable);
+            }
+            generic_keyword(body, depth, line_no)
+        }
+        Lang::C | Lang::Cpp | Lang::ObjectiveC => {
+            if let Some(rest) = body.strip_prefix("struct ") {
+                return mk(leading_ident(rest), SymbolKind::Struct);
+            }
+            if lang == Lang::Cpp {
+                if let Some(rest) = body.strip_prefix("class ") {
+                    return mk(leading_ident(rest), SymbolKind::Class);
+                }
+            }
+            if let Some(rest) = body.strip_prefix("enum ") {
+                return mk(leading_ident(rest), SymbolKind::Enum);
+            }
+            if let Some(rest) = body.strip_prefix("union ") {
+                return mk(leading_ident(rest), SymbolKind::Struct);
+            }
+            if let Some(rest) = body.strip_prefix("namespace ") {
+                return mk(leading_ident(rest), SymbolKind::Namespace);
+            }
+            if trimmed.starts_with("typedef ") && !body.contains('(') {
+                let left = body.trim_end_matches(';').trim_end();
+                if let Some(candidate) = left.split_whitespace().last() {
+                    let name = leading_ident(candidate.trim_start_matches(['*', '&']));
+                    if !name.is_empty() {
+                        return mk(name, SymbolKind::Type);
+                    }
+                }
+            }
+            if mods.is_static && depth == 0 {
+                if let Some(name) = assigned_name(body) {
+                    return mk(name, SymbolKind::Static);
+                }
+            }
+            if body.contains('(') {
+                if let Some((name, kind)) = c_like_call(body, depth) {
+                    return mk(name, kind);
+                }
+            }
+            generic_keyword(body, depth, line_no)
+        }
+        Lang::Java | Lang::CSharp | Lang::Kotlin | Lang::Scala | Lang::Swift | Lang::Dart => {
+            if let Some(rest) = body.strip_prefix("class ") {
+                return mk(leading_ident(rest), SymbolKind::Class);
+            }
+            if let Some(rest) = body.strip_prefix("interface ") {
+                return mk(leading_ident(rest), SymbolKind::Interface);
+            }
+            if let Some(rest) = body.strip_prefix("enum ") {
+                return mk(leading_ident(rest), SymbolKind::Enum);
+            }
+            if let Some(rest) = body.strip_prefix("record ") {
+                return mk(leading_ident(rest), SymbolKind::Struct);
+            }
+            if let Some(rest) = body.strip_prefix("object ") {
+                return mk(leading_ident(rest), SymbolKind::Class);
+            }
+            if mods.is_const || (mods.is_static && mods.is_final) {
+                if let Some(name) = assigned_name(body) {
+                    return mk(name, SymbolKind::Const);
+                }
+            }
+            if body.contains('(') && body.contains('{') {
+                if let Some((name, kind)) = c_like_call(body, depth) {
+                    return mk(name, kind);
+                }
+            }
+            generic_keyword(body, depth, line_no)
+        }
+        Lang::Shell | Lang::PowerShell => {
+            if let Some(rest) = body
+                .strip_prefix("function ")
+                .or_else(|| body.strip_prefix("func "))
+            {
+                return mk(leading_ident(rest), SymbolKind::Function);
+            }
+            if body.contains("()") && body.contains('{') {
+                if let Some(name) = call_name(body) {
+                    return mk(name, SymbolKind::Function);
+                }
+            }
+            None
+        }
+        _ => {
+            if mods.is_static {
+                if let Some(name) = assigned_name(body) {
+                    return mk(name, SymbolKind::Static);
+                }
+            }
+            if mods.is_const {
+                if let Some(name) = assigned_name(body) {
+                    return mk(name, SymbolKind::Const);
+                }
+            }
+            generic_keyword(body, depth, line_no)
+        }
+    }
+}
+
+pub fn file_outline_in(lang: crate::lang::Lang, lines: &[&str]) -> Vec<OutlineSymbol> {
+    use crate::lang::Lang;
     let mut out = Vec::new();
+    let mut in_fence = false;
     for (idx, raw) in lines.iter().enumerate() {
+        let line_no = idx + 1;
         let line = raw.trim_end();
         let trimmed = line.trim_start();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('#') && !trimmed.starts_with("#[") {
-            if matches!(lang, crate::lang::Lang::Markdown) {
-                let level = trimmed.chars().take_while(|c| *c == '#').count();
-                if level <= 6 && trimmed.chars().nth(level) == Some(' ') {
-                    out.push((trimmed[level..].trim().to_string(), idx + 1));
-                }
+        if lang == Lang::Markdown {
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                in_fence = !in_fence;
+                continue;
             }
+            if in_fence {
+                continue;
+            }
+            if let Some(name) = markdown_heading(trimmed) {
+                let indent = line.len() - trimmed.len();
+                out.push(OutlineSymbol {
+                    name,
+                    kind: SymbolKind::Heading,
+                    line: line_no,
+                    depth: (indent / 2).min(10),
+                });
+                continue;
+            }
+        }
+        if is_comment_line(lang, trimmed) {
             continue;
         }
-        if trimmed.starts_with("//") || trimmed.starts_with('*') {
-            continue;
+        if let Some(sym) = parse_line(lang, line, trimmed, line_no) {
+            out.push(sym);
         }
-        let indent = line.len() - trimmed.len();
-        let stripped = trimmed
-            .trim_start_matches("pub(crate) ")
-            .trim_start_matches("pub(super) ")
-            .trim_start_matches("pub ")
-            .trim_start_matches("export ")
-            .trim_start_matches("public ")
-            .trim_start_matches("private ")
-            .trim_start_matches("protected ")
-            .trim_start_matches("static ")
-            .trim_start_matches("async ")
-            .trim_start_matches("unsafe ")
-            .trim_start_matches("default ")
-            .trim_start_matches("const ")
-            .trim_start_matches("abstract ");
-        let Some(rest) = KEYWORDS.iter().find_map(|kw| stripped.strip_prefix(kw)) else {
-            continue;
-        };
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
-            .collect();
-        let name = name.trim_end_matches('.');
-        if name.is_empty() {
-            continue;
-        }
-        let pad = " ".repeat((indent / 2).min(10));
-        out.push((format!("{pad}{name}"), idx + 1));
     }
     out
 }
@@ -240,7 +867,7 @@ pub fn show(
     state: &mut PaletteState,
     files: &[String],
     recent: &[String],
-    symbols: &[(String, usize)],
+    symbols: &[OutlineSymbol],
     workspace_symbols: &[(String, String, usize)],
     theme: &Theme,
 ) -> Option<PaletteAction> {
@@ -254,7 +881,7 @@ pub fn show(
 
     let mut hits: Vec<FileHit> = Vec::new();
     let mut cmds: Vec<(&'static str, Command, &'static str)> = Vec::new();
-    let mut syms: Vec<(String, usize)> = Vec::new();
+    let mut syms: Vec<&OutlineSymbol> = Vec::new();
     let mut ws_syms: Vec<(String, String, usize)> = Vec::new();
     if state.mode == PaletteMode::Workspace {
         let needle = state.query.trim().to_lowercase();
@@ -271,16 +898,24 @@ pub fn show(
         ws_syms.truncate(150);
     } else if state.mode == PaletteMode::Symbols {
         let needle = state.query.trim().to_lowercase();
-        syms = symbols
+        let mut scored: Vec<(i32, &OutlineSymbol)> = symbols
             .iter()
-            .filter(|(label, _)| {
-                needle.is_empty()
-                    || label.trim().to_lowercase().contains(&needle)
-                    || fuzzy_score(&needle, label.trim()).is_some()
+            .filter_map(|sym| {
+                if needle.is_empty() {
+                    return Some((0, sym));
+                }
+                let name = sym.name.to_lowercase();
+                if name.contains(&needle) {
+                    Some((200 + (needle.len() as i32) * 4, sym))
+                } else {
+                    fuzzy_score(&needle, &sym.name).map(|score| (score, sym))
+                }
             })
-            .cloned()
             .collect();
-        syms.truncate(120);
+        if !needle.is_empty() {
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.line.cmp(&b.1.line)));
+        }
+        syms = scored.into_iter().map(|(_, sym)| sym).take(120).collect();
     } else if state.mode == PaletteMode::Files {
         let q = state.query.trim();
         if q.is_empty() {
@@ -430,7 +1065,7 @@ pub fn show(
                                         PaletteAction::Command(cmds[state.selected].1)
                                     }
                                     PaletteMode::Symbols => {
-                                        PaletteAction::GotoLine(syms[state.selected].1)
+                                        PaletteAction::GotoLine(syms[state.selected].line)
                                     }
                                     PaletteMode::Workspace => {
                                         let hit = &ws_syms[state.selected];
@@ -509,20 +1144,33 @@ pub fn show(
                                 if syms.is_empty() {
                                     empty_hint(ui, "No symbols in this file", theme);
                                 }
-                                for (idx, (label, line)) in syms.iter().enumerate() {
+                                for (idx, sym) in syms.iter().enumerate() {
                                     let selected = idx == state.selected;
                                     let resp = row(ui, panel_w, selected, theme, |ui| {
-                                        ui.label(
-                                            RichText::new(label.trim())
-                                                .size(12.5)
-                                                .color(theme.text),
-                                        );
+                                        let pad = (sym.depth as f32 * 8.0).min(80.0);
+                                        if pad > 0.0 {
+                                            ui.add_space(pad);
+                                        }
+                                        egui::Frame::new()
+                                            .fill(theme.bg)
+                                            .stroke(Stroke::new(1.0, theme.border))
+                                            .corner_radius(CornerRadius::same(3))
+                                            .inner_margin(Margin::symmetric(4, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(sym.kind.label())
+                                                        .size(9.0)
+                                                        .color(kind_color(sym.kind, theme)),
+                                                );
+                                            });
+                                        ui.add_space(theme::space::XS + 2.0);
+                                        symbol_name(ui, &sym.name, &state.query, theme);
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 ui.add_space(theme::space::M);
                                                 ui.label(
-                                                    RichText::new(format!("Ln {line}"))
+                                                    RichText::new(format!("Ln {}", sym.line))
                                                         .size(10.0)
                                                         .color(theme.text_faint),
                                                 );
@@ -530,7 +1178,7 @@ pub fn show(
                                         );
                                     });
                                     if resp.clicked() {
-                                        action = Some(PaletteAction::GotoLine(*line));
+                                        action = Some(PaletteAction::GotoLine(sym.line));
                                         close = true;
                                     }
                                 }
@@ -578,8 +1226,8 @@ pub fn show(
                             RichText::new(match state.mode {
                                 PaletteMode::Files => "Ctrl+Shift+P  commands",
                                 PaletteMode::Commands => "Ctrl+P  files",
-                                PaletteMode::Symbols => "Ctrl+Shift+O  symbols in workspace",
-                                PaletteMode::Workspace => "Ctrl+Shift+O  symbols in this file",
+                                PaletteMode::Symbols => "Ctrl+Shift+O  go to symbol in file",
+                                PaletteMode::Workspace => "Ctrl+T  symbols in workspace",
                             })
                             .size(10.0)
                             .color(theme.text_faint),
@@ -618,8 +1266,8 @@ fn row(
     theme: &Theme,
     content: impl FnOnce(&mut Ui),
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width - 12.0, 32.0), Sense::click());
-    if selected || resp.hovered() {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width - 12.0, 32.0), Sense::hover());
+    if selected || ui.rect_contains_pointer(rect) {
         ui.painter().rect_filled(
             rect.shrink2(Vec2::new(6.0, 0.0)),
             CornerRadius::same(theme::space::RADIUS_S),
@@ -646,7 +1294,12 @@ fn row(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     content(&mut child);
-    resp
+    ui.interact(
+        rect,
+        ui.scope_id()
+            .with(("palette-row", rect.min.x.to_bits(), rect.min.y.to_bits())),
+        Sense::click(),
+    )
 }
 
 fn file_row(ui: &mut Ui, dir: &str, name: &str, query: &str, theme: &Theme) {
@@ -703,6 +1356,77 @@ fn file_row(ui: &mut Ui, dir: &str, name: &str, query: &str, theme: &Theme) {
                 .color(theme.text_faint),
         );
     }
+}
+
+fn kind_color(kind: SymbolKind, theme: &Theme) -> Color32 {
+    match kind {
+        SymbolKind::Function | SymbolKind::Method => theme.syn_func,
+        SymbolKind::Struct
+        | SymbolKind::Class
+        | SymbolKind::Interface
+        | SymbolKind::Trait
+        | SymbolKind::Type => theme.syn_type,
+        SymbolKind::Enum | SymbolKind::Const | SymbolKind::Static | SymbolKind::Variable => {
+            theme.syn_num
+        }
+        SymbolKind::Macro => theme.syn_macro,
+        SymbolKind::Heading => theme.syn_heading,
+        SymbolKind::Module | SymbolKind::Impl | SymbolKind::Namespace => theme.syn_prop,
+    }
+}
+
+fn symbol_name(ui: &mut Ui, name: &str, query: &str, theme: &Theme) {
+    let needle = query.trim();
+    if needle.is_empty() {
+        ui.label(RichText::new(name).size(12.5).color(theme.text));
+        return;
+    }
+    let indices = fuzzy_indices(needle, name);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let font = theme::ui_font(12.5);
+    let chars: Vec<char> = name.chars().collect();
+    let mut cursor = 0usize;
+    for idx in indices {
+        if idx >= chars.len() || idx < cursor {
+            continue;
+        }
+        if idx > cursor {
+            let plain: String = chars[cursor..idx].iter().collect();
+            job.append(
+                &plain,
+                0.0,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color: theme.text,
+                    ..Default::default()
+                },
+            );
+        }
+        job.append(
+            &chars[idx].to_string(),
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: theme.accent,
+                ..Default::default()
+            },
+        );
+        cursor = idx + 1;
+    }
+    if cursor < chars.len() {
+        let rest: String = chars[cursor..].iter().collect();
+        job.append(
+            &rest,
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: theme.text,
+                ..Default::default()
+            },
+        );
+    }
+    ui.add(egui::Label::new(job));
 }
 
 fn split_path(path: &str) -> (String, String) {
@@ -783,5 +1507,225 @@ mod tests {
     fn symbols_ignore_comments() {
         let lines = ["// fn ghost() {}", "    // class Nope:", "let x = 1;"];
         assert!(file_symbols(&lines).is_empty());
+    }
+
+    fn outline<'a>(path: &str, lines: &'a [&'a str]) -> Vec<(String, SymbolKind, usize)> {
+        file_outline_for(std::path::Path::new(path), lines)
+            .into_iter()
+            .map(|s| (s.name, s.kind, s.line))
+            .collect()
+    }
+
+    fn has(got: &[(String, SymbolKind, usize)], name: &str, kind: SymbolKind, line: usize) -> bool {
+        got.iter()
+            .any(|(n, k, l)| n == name && *k == kind && *l == line)
+    }
+
+    #[test]
+    fn outline_extracts_rust_kinds_and_lines() {
+        let lines = [
+            "pub struct Config {",
+            "}",
+            "pub enum Mode { Fast, Slow }",
+            "pub trait Runner {",
+            "    fn run(&self);",
+            "}",
+            "pub type Id = u64;",
+            "pub const LIMIT: usize = 10;",
+            "static CACHE: usize = 0;",
+            "mod inner;",
+            "impl Config {",
+            "    pub fn new() -> Self { Config {} }",
+            "    pub async fn load(&self) {}",
+            "}",
+            "pub fn main() {}",
+            "macro_rules! say {",
+        ];
+        let got = outline("src/main.rs", &lines);
+        assert!(has(&got, "Config", SymbolKind::Struct, 1));
+        assert!(has(&got, "Mode", SymbolKind::Enum, 3));
+        assert!(has(&got, "Runner", SymbolKind::Trait, 4));
+        assert!(has(&got, "run", SymbolKind::Method, 5));
+        assert!(has(&got, "Id", SymbolKind::Type, 7));
+        assert!(has(&got, "LIMIT", SymbolKind::Const, 8));
+        assert!(has(&got, "CACHE", SymbolKind::Static, 9));
+        assert!(has(&got, "inner", SymbolKind::Module, 10));
+        assert!(has(&got, "Config", SymbolKind::Impl, 11));
+        assert!(has(&got, "new", SymbolKind::Method, 12));
+        assert!(has(&got, "load", SymbolKind::Method, 13));
+        assert!(has(&got, "main", SymbolKind::Function, 15));
+        assert!(has(&got, "say", SymbolKind::Macro, 16));
+    }
+
+    #[test]
+    fn outline_extracts_typescript_symbols() {
+        let lines = [
+            "export interface Shape {",
+            "  area(): number;",
+            "}",
+            "export type ID = string | number;",
+            "export enum Color { Red }",
+            "export class Circle implements Shape {",
+            "  area() { return 1; }",
+            "}",
+            "export function render(shape: Shape) {}",
+            "export const MAX = 100;",
+            "export const make = () => ({});",
+            "const internal = function () {};",
+        ];
+        let got = outline("src/app.ts", &lines);
+        assert!(has(&got, "Shape", SymbolKind::Interface, 1));
+        assert!(has(&got, "ID", SymbolKind::Type, 4));
+        assert!(has(&got, "Color", SymbolKind::Enum, 5));
+        assert!(has(&got, "Circle", SymbolKind::Class, 6));
+        assert!(has(&got, "area", SymbolKind::Method, 7));
+        assert!(has(&got, "render", SymbolKind::Function, 9));
+        assert!(has(&got, "MAX", SymbolKind::Const, 10));
+        assert!(has(&got, "make", SymbolKind::Function, 11));
+        assert!(has(&got, "internal", SymbolKind::Function, 12));
+    }
+
+    #[test]
+    fn outline_extracts_python_symbols() {
+        let lines = [
+            "import os",
+            "MAX_RETRIES = 3",
+            "class Client:",
+            "    def __init__(self):",
+            "        pass",
+            "    async def fetch(self):",
+            "        pass",
+            "def main():",
+            "    pass",
+        ];
+        let got = outline("script.py", &lines);
+        assert!(has(&got, "MAX_RETRIES", SymbolKind::Const, 2));
+        assert!(has(&got, "Client", SymbolKind::Class, 3));
+        assert!(has(&got, "__init__", SymbolKind::Method, 4));
+        assert!(has(&got, "fetch", SymbolKind::Method, 6));
+        assert!(has(&got, "main", SymbolKind::Function, 8));
+    }
+
+    #[test]
+    fn outline_extracts_go_symbols() {
+        let lines = [
+            "package main",
+            "const MaxItems = 100",
+            "type Server struct {",
+            "}",
+            "type Handler interface {",
+            "}",
+            "type ID string",
+            "func New() *Server {",
+            "}",
+            "func (s *Server) Handle(w http.ResponseWriter) {",
+            "}",
+        ];
+        let got = outline("main.go", &lines);
+        assert!(has(&got, "MaxItems", SymbolKind::Const, 2));
+        assert!(has(&got, "Server", SymbolKind::Struct, 3));
+        assert!(has(&got, "Handler", SymbolKind::Interface, 5));
+        assert!(has(&got, "ID", SymbolKind::Type, 7));
+        assert!(has(&got, "New", SymbolKind::Function, 8));
+        assert!(has(&got, "Handle", SymbolKind::Method, 10));
+    }
+
+    #[test]
+    fn outline_extracts_c_and_cpp_symbols() {
+        let cpp = [
+            "#define MAX 10",
+            "struct Point {",
+            "};",
+            "enum Color { RED };",
+            "typedef unsigned long ulong;",
+            "static int counter = 0;",
+            "int add(int a, int b) {",
+            "    return a + b;",
+            "}",
+            "namespace util {",
+            "}",
+            "class Widget {",
+            "public:",
+            "    void draw() {",
+            "    }",
+            "};",
+            "int Widget::size() const {",
+            "}",
+        ];
+        let got = outline("src/widget.cpp", &cpp);
+        assert!(has(&got, "MAX", SymbolKind::Macro, 1));
+        assert!(has(&got, "Point", SymbolKind::Struct, 2));
+        assert!(has(&got, "Color", SymbolKind::Enum, 4));
+        assert!(has(&got, "ulong", SymbolKind::Type, 5));
+        assert!(has(&got, "counter", SymbolKind::Static, 6));
+        assert!(has(&got, "add", SymbolKind::Function, 7));
+        assert!(has(&got, "util", SymbolKind::Namespace, 10));
+        assert!(has(&got, "Widget", SymbolKind::Class, 12));
+        assert!(has(&got, "draw", SymbolKind::Method, 14));
+        assert!(has(&got, "Widget::size", SymbolKind::Method, 17));
+
+        let c = ["struct Node {", "};", "void walk(struct Node *n) {", "}"];
+        let got = outline("node.c", &c);
+        assert!(has(&got, "Node", SymbolKind::Struct, 1));
+        assert!(has(&got, "walk", SymbolKind::Function, 3));
+    }
+
+    #[test]
+    fn outline_extracts_java_symbols() {
+        let lines = [
+            "package app;",
+            "public class Main {",
+            "    private static final int MAX = 10;",
+            "    public Main() {",
+            "    }",
+            "    public static void main(String[] args) {",
+            "    }",
+            "    public String greet(String name) {",
+            "        return \"hi \" + name;",
+            "    }",
+            "}",
+            "interface Runnable {",
+            "    void run();",
+            "}",
+            "enum State { ON, OFF }",
+        ];
+        let got = outline("Main.java", &lines);
+        assert!(has(&got, "Main", SymbolKind::Class, 2));
+        assert!(has(&got, "MAX", SymbolKind::Const, 3));
+        assert!(has(&got, "Main", SymbolKind::Method, 4));
+        assert!(has(&got, "main", SymbolKind::Method, 6));
+        assert!(has(&got, "greet", SymbolKind::Method, 8));
+        assert!(has(&got, "Runnable", SymbolKind::Interface, 12));
+        assert!(has(&got, "State", SymbolKind::Enum, 15));
+    }
+
+    #[test]
+    fn outline_extracts_markdown_headings_and_skips_fences() {
+        let lines = [
+            "# Title",
+            "Some text",
+            "## Section",
+            "```rust",
+            "fn not_a_symbol() {}",
+            "```",
+            "### Details ##",
+            "- item",
+        ];
+        let got = outline("docs/guide.md", &lines);
+        let headings: Vec<(&str, usize)> = got
+            .iter()
+            .filter(|(_, k, _)| *k == SymbolKind::Heading)
+            .map(|(n, _, l)| (n.as_str(), *l))
+            .collect();
+        assert_eq!(headings, vec![("Title", 1), ("Section", 3), ("Details", 7)]);
+    }
+
+    #[test]
+    fn outline_falls_back_for_unlisted_languages() {
+        let lines = ["class Thing", "  def act", "  end", "end", "def top", "end"];
+        let got = outline("thing.rb", &lines);
+        assert!(has(&got, "Thing", SymbolKind::Class, 1));
+        assert!(has(&got, "act", SymbolKind::Method, 2));
+        assert!(has(&got, "top", SymbolKind::Function, 5));
     }
 }
