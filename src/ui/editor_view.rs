@@ -1469,7 +1469,11 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 out.ghost_done = true;
             }
             if focused && view.ghost.matches(caret) {
-                let accept = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
+                // Snippet Tab work (advancing a live snippet, expanding a typed
+                // prefix) comes ahead of accepting the ghost suggestion.
+                let snippet_tab = tab_has_snippet_work(buffer, view);
+                let accept = !snippet_tab
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
                 if accept {
                     view.drop_goal();
                     view.ghost.accept(buffer);
@@ -3694,6 +3698,25 @@ fn word_before_caret(buffer: &Buffer) -> (Pos, String) {
     }
     let word: String = chars[start..end].iter().collect();
     (Pos::new(cursor.line, start), word)
+}
+
+/// Whether Tab has snippet work to do: a live snippet, an open picker, or a
+/// typed prefix that matches one. Keeps snippet Tab ahead of ghost accept.
+fn tab_has_snippet_work(buffer: &Buffer, view: &ViewState) -> bool {
+    if view.snippet.is_some() || view.snippet_picker.is_some() {
+        return true;
+    }
+    if buffer.has_selection() || buffer.multi() || buffer.has_box_sel() {
+        return false;
+    }
+    let (_, word) = word_before_caret(buffer);
+    if word.is_empty() {
+        return false;
+    }
+    let all = crate::snippets::active_for(buffer.lang);
+    all.iter().any(|s| {
+        s.prefix == word || (word.chars().count() >= 2 && s.prefix.starts_with(&word))
+    })
 }
 
 /// Tab with no plain indentation to do: expand the snippet whose prefix was
