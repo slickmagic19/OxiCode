@@ -564,6 +564,7 @@ fn save_into(
             store.collections.push(api::Collection {
                 name: collection.to_string(),
                 requests: Vec::new(),
+                folders: Vec::new(),
             });
             store.collections.len() - 1
         }

@@ -213,12 +213,23 @@ fn looks_like_json(body: &str) -> bool {
     trimmed.starts_with('{') || trimmed.starts_with('[')
 }
 
+/// A named group inside a collection, the way Thunder Client nests requests
+/// in folders.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Folder {
+    pub name: String,
+    #[serde(default)]
+    pub requests: Vec<Request>,
+}
+
 /// A named group of saved requests, the way Thunder Client's collections work.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Collection {
     pub name: String,
     #[serde(default)]
     pub requests: Vec<Request>,
+    #[serde(default)]
+    pub folders: Vec<Folder>,
 }
 
 /// One line of the history list: enough to show and to restore the request.
@@ -262,20 +273,30 @@ impl Store {
     }
 
     pub fn find(&self, id: &str) -> Option<&Request> {
-        self.collections
-            .iter()
-            .flat_map(|c| c.requests.iter())
-            .find(|r| r.id == id)
+        self.all_requests().find(|r| r.id == id)
+    }
+
+    /// Every saved request, in collection, then folder, then row order.
+    pub fn all_requests(&self) -> impl Iterator<Item = &Request> {
+        self.collections.iter().flat_map(|c| {
+            c.requests
+                .iter()
+                .chain(c.folders.iter().flat_map(|f| f.requests.iter()))
+        })
+    }
+
+    /// Every saved request mutably, for in-place edits.
+    pub fn all_requests_mut(&mut self) -> impl Iterator<Item = &mut Request> {
+        self.collections.iter_mut().flat_map(|c| {
+            c.requests
+                .iter_mut()
+                .chain(c.folders.iter_mut().flat_map(|f| f.requests.iter_mut()))
+        })
     }
 
     /// Save `request` into its collection (creating it if needed).
     pub fn upsert(&mut self, request: Request) {
-        if let Some(existing) = self
-            .collections
-            .iter_mut()
-            .flat_map(|c| c.requests.iter_mut())
-            .find(|r| r.id == request.id)
-        {
+        if let Some(existing) = self.all_requests_mut().find(|r| r.id == request.id) {
             *existing = request;
         }
     }
@@ -548,14 +569,22 @@ pub fn send(request: &Request, env: &[Kv]) -> Response {
     }
 }
 
-/// Live client state: what is being edited, what came back and the saved
+/// One open request: what is being edited and the answer it got.
+pub struct Tab {
+    pub request: Request,
+    pub response: Option<Response>,
+}
+
+/// Live client state: the open request tabs, what came back and the saved
 /// collections, plus the worker channel behind a send.
 pub struct Api {
     pub store: Store,
     pub path: PathBuf,
-    pub current: Request,
-    pub response: Option<Response>,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
     pub running: bool,
+    /// The "Code" panel: the current request as a curl command.
+    pub code_open: bool,
     /// Index into `store.collections` when the current request is saved.
     pub saved_in: Option<usize>,
     /// Which request tab is open: params, headers, body or auth.
@@ -567,8 +596,8 @@ pub struct Api {
     pub save_name: String,
     pub save_collection: String,
     pub message: Option<String>,
-    tx: Sender<(u64, Request, Response)>,
-    rx: Receiver<(u64, Request, Response)>,
+    tx: Sender<(u64, usize, Request, Response)>,
+    rx: Receiver<(u64, usize, Request, Response)>,
     seq: u64,
     /// Write time of the store when we last read or wrote it, so a change
     /// made by the agent over MCP is picked up without a restart.
@@ -583,9 +612,13 @@ impl Api {
         Self {
             store,
             path,
-            current: Request::default(),
-            response: None,
+            tabs: vec![Tab {
+                request: Request::default(),
+                response: None,
+            }],
+            active: 0,
             running: false,
+            code_open: false,
             saved_in: None,
             req_tab: 0,
             resp_tab: 0,
@@ -627,25 +660,66 @@ impl Api {
             .store
             .collections
             .iter()
-            .position(|c| c.requests.iter().any(|r| r.id == self.current.id));
+            .position(|c| c.requests.iter().any(|r| r.id == self.current().id));
         true
     }
 
-    /// Start a fresh request (Thunder Client's "+").
+    /// The request in the active tab.
+    pub fn current(&self) -> &Request {
+        &self.tabs[self.active].request
+    }
+
+    pub fn current_mut(&mut self) -> &mut Request {
+        &mut self.tabs[self.active].request
+    }
+
+    /// The response in the active tab.
+    pub fn response(&self) -> Option<&Response> {
+        self.tabs[self.active].response.as_ref()
+    }
+
+    /// Start a fresh request in a new tab (Thunder Client's "+").
     pub fn new_request(&mut self) {
-        if self.current.id.is_empty() {
-            self.current = Request::default();
+        // An untouched tab is reused rather than stacking empty ones.
+        if self.current().url.is_empty()
+            && self.current().name.is_empty()
+            && self.current().body.is_empty()
+        {
             return;
         }
-        self.current = Request {
-            id: new_id(),
-            ..Default::default()
-        };
-        self.response = None;
+        self.tabs.push(Tab {
+            request: Request {
+                id: new_id(),
+                ..Default::default()
+            },
+            response: None,
+        });
+        self.active = self.tabs.len() - 1;
         self.saved_in = None;
     }
 
-    /// Send the current request on a worker thread; poll picks up the answer.
+    /// Close a tab; the neighbour takes over, and an empty strip keeps one
+    /// blank request so there is always somewhere to type.
+    pub fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.tabs.push(Tab {
+                request: Request::default(),
+                response: None,
+            });
+            self.active = 0;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        } else if index < self.active {
+            self.active -= 1;
+        }
+        self.saved_in = None;
+    }
+
+    /// Send the active request on a worker thread; poll picks up the answer.
     pub fn send(&mut self) {
         if self.running {
             return;
@@ -653,19 +727,20 @@ impl Api {
         self.running = true;
         self.seq += 1;
         let seq = self.seq;
-        let request = self.current.clone();
+        let tab = self.active;
+        let request = self.current().clone();
         let env = self.store.env.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let response = send(&request, &env);
-            let _ = tx.send((seq, request, response));
+            let _ = tx.send((seq, tab, request, response));
         });
     }
 
     /// Drain a finished send; `true` when a response landed.
     pub fn poll(&mut self) -> bool {
         let mut landed = false;
-        while let Ok((seq, request, response)) = self.rx.try_recv() {
+        while let Ok((seq, tab, request, response)) = self.rx.try_recv() {
             if seq != self.seq {
                 continue;
             }
@@ -678,7 +753,9 @@ impl Api {
                 request,
             });
             let _ = self.save_store();
-            self.response = Some(response);
+            if let Some(slot) = self.tabs.get_mut(tab) {
+                slot.response = Some(response);
+            }
             landed = true;
         }
         landed
@@ -695,12 +772,11 @@ impl Api {
         if collection.is_empty() {
             return Err("Give the collection a name".into());
         }
-        if self.current.id.is_empty() {
-            self.current.id = new_id();
+        if self.current().id.is_empty() {
+            self.current_mut().id = new_id();
         }
-        self.current.name = name.to_string();
-        let mut request = self.current.clone();
-        request.headers = request.headers.clone();
+        self.current_mut().name = name.to_string();
+        let request = self.current().clone();
         let index = match self
             .store
             .collections
@@ -712,6 +788,7 @@ impl Api {
                 self.store.collections.push(Collection {
                     name: collection.to_string(),
                     requests: Vec::new(),
+                    folders: Vec::new(),
                 });
                 self.store.collections.len() - 1
             }
@@ -732,24 +809,609 @@ impl Api {
     pub fn delete_request(&mut self, id: &str) {
         for collection in &mut self.store.collections {
             collection.requests.retain(|r| r.id != id);
+            for folder in &mut collection.folders {
+                folder.requests.retain(|r| r.id != id);
+            }
+            collection.folders.retain(|f| !f.requests.is_empty());
         }
-        self.store.collections.retain(|c| !c.requests.is_empty());
-        if self.current.id == id {
+        self.store
+            .collections
+            .retain(|c| !c.requests.is_empty() || !c.folders.is_empty());
+        if self.current().id == id {
             self.saved_in = None;
-            self.current = Request {
-                id: new_id(),
-                ..Default::default()
-            };
+            self.current_mut().id = new_id();
         }
         let _ = self.save_store();
     }
 
-    /// Open a saved request in the editor.
+    /// Open a saved request: switch to its tab when it is already open,
+    /// otherwise open a new one.
     pub fn open(&mut self, request: Request) {
-        self.current = request;
-        self.response = None;
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| !request.id.is_empty() && t.request.id == request.id)
+        {
+            self.active = index;
+            return;
+        }
+        // Reuse a blank tab rather than leaving it stranded.
+        if self.current().url.is_empty()
+            && self.current().name.is_empty()
+            && self.tabs[self.active].response.is_none()
+        {
+            self.tabs[self.active] = Tab {
+                request,
+                response: None,
+            };
+            return;
+        }
+        self.tabs.push(Tab {
+            request,
+            response: None,
+        });
+        self.active = self.tabs.len() - 1;
         self.saved_in = None;
     }
+
+    /// The current request in a tab, ready to show as a copyable snippet.
+    pub fn code(&self) -> String {
+        curl_for(self.current(), &self.store.env)
+    }
+
+    /// Merge an imported collections file into the store, keeping anything
+    /// already saved.
+    pub fn import(&mut self, text: &str) -> Result<String, String> {
+        let (collections, env) = import_text(text)?;
+        if collections.is_empty() && env.is_empty() {
+            return Err("No collections found in that file".into());
+        }
+        let mut requests = 0;
+        for incoming in collections {
+            match self
+                .store
+                .collections
+                .iter_mut()
+                .find(|c| c.name.eq_ignore_ascii_case(&incoming.name))
+            {
+                Some(existing) => {
+                    for request in incoming.requests {
+                        requests += 1;
+                        existing.requests.push(request);
+                    }
+                    for folder in incoming.folders {
+                        match existing
+                            .folders
+                            .iter_mut()
+                            .find(|f| f.name.eq_ignore_ascii_case(&folder.name))
+                        {
+                            Some(found) => {
+                                requests += folder.requests.len();
+                                found.requests.extend(folder.requests);
+                            }
+                            None => {
+                                requests += folder.requests.len();
+                                existing.folders.push(folder);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    requests += incoming.requests.iter().count()
+                        + incoming
+                            .folders
+                            .iter()
+                            .map(|f| f.requests.len())
+                            .sum::<usize>();
+                    self.store.collections.push(incoming);
+                }
+            }
+        }
+        for pair in env {
+            if !pair.key.trim().is_empty()
+                && !self
+                    .store
+                    .env
+                    .iter()
+                    .any(|e| e.key.eq_ignore_ascii_case(&pair.key))
+            {
+                self.store.env.push(pair);
+            }
+        }
+        self.save_store()?;
+        Ok(format!("Imported {requests} requests"))
+    }
+}
+
+/// The active request as a runnable curl command.
+pub fn curl_for(request: &Request, env: &[Kv]) -> String {
+    let url = full_url(request, env);
+    let mut out = format!("curl -X {}", request.method.label());
+    let mut headers = headers_for(request, env);
+    if request.method.has_body() {
+        if let Some((_, Some(kind))) = body_for(request, env) {
+            let has = headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+            if !has {
+                headers.push(("Content-Type".into(), kind));
+            }
+        }
+    }
+    for (key, value) in headers {
+        out.push_str(&format!(
+            " \\\n  -H '{}: {}'",
+            key,
+            value.replace('\'', "'\\''")
+        ));
+    }
+    if request.method.has_body() {
+        if let Some((body, _)) = body_for(request, env) {
+            out.push_str(&format!(" \\\n  -d '{}'", body.replace('\'', "'\\''")));
+        }
+    }
+    out.push_str(&format!(" \\\n  '{}'", url.replace('\'', "'\\''")));
+    out
+}
+
+/// Read a collections file: OxiCode's own store, a Thunder Client export or a
+/// Postman v2.1 collection all come back as collections plus env rows.
+pub fn import_text(text: &str) -> Result<(Vec<Collection>, Vec<Kv>), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("That file is not JSON: {e}"))?;
+    if value.get("clientName").is_some() || value.get("collections").is_some() {
+        if value.get("clientName").is_some() {
+            return Ok(from_thunder(&value));
+        }
+        if let Ok(store) = serde_json::from_value::<Store>(value.clone()) {
+            return Ok((store.collections, store.env));
+        }
+        return Ok(from_thunder(&value));
+    }
+    if value.get("item").is_some() {
+        if value.get("oxicode").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok((from_oxicode_export(&value), Vec::new()));
+        }
+        return Ok((vec![from_postman(&value)?], Vec::new()));
+    }
+    Err("No collections found in that file".into())
+}
+
+fn from_thunder(value: &serde_json::Value) -> (Vec<Collection>, Vec<Kv>) {
+    let mut collections = Vec::new();
+    for c in value
+        .get("collections")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+    {
+        let mut collection = Collection {
+            name: c
+                .get("collectionName")
+                .or_else(|| c.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Imported")
+                .to_string(),
+            requests: Vec::new(),
+            folders: Vec::new(),
+        };
+        for r in c
+            .get("requests")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let request = from_thunder_request(&r);
+            collection.requests.push(request);
+        }
+        collections.push(collection);
+    }
+    let mut env = Vec::new();
+    for e in value
+        .get("envs")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+    {
+        for var in e
+            .get("variables")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            env.push(Kv {
+                on: true,
+                key: var
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                value: var
+                    .get("value")
+                    .map(|v| match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default(),
+            });
+        }
+    }
+    (collections, env)
+}
+
+fn row_list(value: Option<&serde_json::Value>, key: &str) -> Vec<Kv> {
+    let mut rows = Vec::new();
+    for item in value
+        .and_then(|v| v.get(key))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+    {
+        rows.push(Kv {
+            on: item
+                .get("isEnabled")
+                .or_else(|| item.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            key: item
+                .get("name")
+                .or_else(|| item.get("key"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            value: item
+                .get("value")
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default(),
+        });
+    }
+    if rows.is_empty() {
+        rows.push(Kv::new());
+    }
+    rows
+}
+
+fn from_thunder_request(value: &serde_json::Value) -> Request {
+    let method = value
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    let method = Method::ALL
+        .iter()
+        .copied()
+        .find(|m| m.label() == method)
+        .unwrap_or(Method::Get);
+    let body_value = value.get("body");
+    let kind = body_value
+        .and_then(|b| b.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("none");
+    let body_kind = match kind {
+        "json" => BodyKind::Json,
+        "text" => BodyKind::Text,
+        "formencoded" | "form" => BodyKind::Form,
+        _ => BodyKind::None,
+    };
+    let body = body_value
+        .and_then(|b| b.get("raw"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let auth = value.get("auth");
+    let auth_kind = match auth.and_then(|a| a.get("type")).and_then(|v| v.as_str()) {
+        Some("bearer") => AuthKind::Bearer,
+        Some("basic") => AuthKind::Basic,
+        _ => AuthKind::None,
+    };
+    let auth_value = auth
+        .and_then(|a| a.get("bearer"))
+        .or_else(|| auth.and_then(|a| a.get("token")))
+        .or_else(|| auth.and_then(|a| a.get("basic")))
+        .and_then(|v| {
+            v.get("token")
+                .and_then(|t| t.as_str())
+                .or_else(|| v.as_str())
+        })
+        .unwrap_or_default()
+        .to_string();
+    Request {
+        id: new_id(),
+        name: value
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Request")
+            .to_string(),
+        method,
+        url: value
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        params: row_list(Some(value), "params"),
+        headers: row_list(Some(value), "headers"),
+        body_kind,
+        body,
+        form: row_list(body_value, "form"),
+        auth: auth_kind,
+        auth_value,
+    }
+}
+
+fn from_postman(value: &serde_json::Value) -> Result<Collection, String> {
+    let name = value
+        .get("info")
+        .and_then(|i| i.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Imported")
+        .to_string();
+    let mut collection = Collection {
+        name,
+        requests: Vec::new(),
+        folders: Vec::new(),
+    };
+    for item in value
+        .get("item")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+    {
+        if let Some(children) = item.get("item").and_then(|v| v.as_array()) {
+            let mut folder = Folder {
+                name: item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Folder")
+                    .to_string(),
+                requests: Vec::new(),
+            };
+            for child in children {
+                folder.requests.push(from_postman_request(child));
+            }
+            collection.folders.push(folder);
+        } else if item.get("request").is_some() {
+            collection.requests.push(from_postman_request(&item));
+        }
+    }
+    Ok(collection)
+}
+
+fn from_postman_request(item: &serde_json::Value) -> Request {
+    let request = item.get("request").cloned().unwrap_or_default();
+    let method = request
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("GET")
+        .to_ascii_uppercase();
+    let method = Method::ALL
+        .iter()
+        .copied()
+        .find(|m| m.label() == method)
+        .unwrap_or(Method::Get);
+    let url_value = request.get("url").cloned().unwrap_or_default();
+    let (url, params) = if let Some(raw) = url_value.as_str() {
+        (raw.to_string(), vec![Kv::new()])
+    } else {
+        let raw = url_value
+            .get("raw")
+            .and_then(|v| v.as_str())
+            .or_else(|| url_value.get("host").and_then(|v| v.as_str()))
+            .unwrap_or_default()
+            .to_string();
+        let mut rows: Vec<Kv> = url_value
+            .get("query")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|q| Kv {
+                on: !q.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                key: q
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+                value: q
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+            .collect();
+        if rows.is_empty() {
+            rows.push(Kv::new());
+        }
+        (raw, rows)
+    };
+    let mut headers: Vec<Kv> = request
+        .get("header")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|h| Kv {
+            on: !h.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false),
+            key: h
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            value: h
+                .get("value")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        })
+        .collect();
+    if headers.is_empty() {
+        headers.push(Kv::new());
+    }
+    let body = request.get("body").cloned().unwrap_or_default();
+    let body_kind = match body.get("mode").and_then(|v| v.as_str()) {
+        Some("raw") => {
+            let language = body
+                .get("options")
+                .and_then(|o| o.get("raw"))
+                .and_then(|r| r.get("language"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("json");
+            if language == "json" {
+                BodyKind::Json
+            } else {
+                BodyKind::Text
+            }
+        }
+        Some("urlencoded") => BodyKind::Form,
+        _ => BodyKind::None,
+    };
+    let body_text = body
+        .get("raw")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    Request {
+        id: new_id(),
+        name: item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Request")
+            .to_string(),
+        method,
+        url,
+        params,
+        headers,
+        body_kind,
+        body: body_text,
+        form: vec![Kv::new()],
+        auth: AuthKind::None,
+        auth_value: String::new(),
+    }
+}
+
+/// Export the collections as a Postman v2.1 collection document.
+pub fn export_collections(store: &Store) -> String {
+    let items: Vec<serde_json::Value> = store
+        .collections
+        .iter()
+        .map(|c| {
+            let mut entries: Vec<serde_json::Value> =
+                c.requests.iter().map(postman_request).collect();
+            for folder in &c.folders {
+                entries.push(serde_json::json!({
+                    "name": folder.name,
+                    "item": folder.requests.iter().map(postman_request).collect::<Vec<_>>()
+                }));
+            }
+            serde_json::json!({ "name": c.name, "item": entries })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "info": {
+            "name": "OxiCode",
+            "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+        },
+        "oxicode": true,
+        "item": items
+    }))
+    .unwrap_or_default()
+}
+
+/// An OxiCode export: each top-level item is a collection, its children are
+/// requests or folders, so names come back exactly as they went out.
+fn from_oxicode_export(value: &serde_json::Value) -> Vec<Collection> {
+    let mut collections = Vec::new();
+    for item in value
+        .get("item")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+    {
+        let mut collection = Collection {
+            name: item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Imported")
+                .to_string(),
+            requests: Vec::new(),
+            folders: Vec::new(),
+        };
+        for child in item
+            .get("item")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            if child.get("item").is_some() {
+                collection.folders.push(Folder {
+                    name: child
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Folder")
+                        .to_string(),
+                    requests: child
+                        .get("item")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(from_postman_request)
+                        .collect(),
+                });
+            } else if child.get("request").is_some() {
+                collection.requests.push(from_postman_request(&child));
+            }
+        }
+        collections.push(collection);
+    }
+    collections
+}
+
+fn postman_request(request: &Request) -> serde_json::Value {
+    let headers: Vec<serde_json::Value> = request
+        .headers
+        .iter()
+        .filter(|h| !h.key.trim().is_empty())
+        .map(|h| serde_json::json!({"key": h.key, "value": h.value, "disabled": !h.on}))
+        .collect();
+    let params: Vec<serde_json::Value> = request
+        .params
+        .iter()
+        .filter(|p| !p.key.trim().is_empty())
+        .map(|p| serde_json::json!({"key": p.key, "value": p.value, "disabled": !p.on}))
+        .collect();
+    let body = match request.body_kind {
+        BodyKind::None => serde_json::Value::Null,
+        BodyKind::Json => serde_json::json!({
+            "mode": "raw",
+            "raw": request.body,
+            "options": {"raw": {"language": "json"}}
+        }),
+        BodyKind::Text => serde_json::json!({"mode": "raw", "raw": request.body}),
+        BodyKind::Form => serde_json::json!({
+            "mode": "urlencoded",
+            "urlencoded": request
+                .form
+                .iter()
+                .filter(|f| !f.key.trim().is_empty())
+                .map(|f| serde_json::json!({"key": f.key, "value": f.value, "disabled": !f.on}))
+                .collect::<Vec<_>>()
+        }),
+    };
+    let mut meta = serde_json::json!({
+        "name": request.name,
+        "request": {
+            "method": request.method.label(),
+            "header": headers,
+            "url": {"raw": request.url, "query": params}
+        }
+    });
+    if !body.is_null() {
+        meta["request"]["body"] = body;
+    }
+    meta
 }
 
 fn file_stamp(path: &Path) -> Option<std::time::SystemTime> {
@@ -907,6 +1569,7 @@ mod tests {
                 url: "https://api.test/users".into(),
                 ..request("https://api.test/users")
             }],
+            folders: Vec::new(),
         });
         store.env = vec![Kv {
             on: true,
@@ -941,14 +1604,17 @@ mod tests {
             std::env::temp_dir().join(format!("oxicode-api-save-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut api = Api::new(path.clone());
-        api.current = request("https://api.test/users");
+        let first = request("https://api.test/users");
+        api.current_mut().id = first.id.clone();
+        api.current_mut().name = first.name.clone();
+        api.current_mut().url = first.url.clone();
         api.save_current("Users", "List users").expect("saved");
         assert_eq!(api.store.collections.len(), 1);
         assert_eq!(api.store.collections[0].requests.len(), 1);
         assert_eq!(api.store.collections[0].requests[0].name, "List users");
 
-        api.current.name = "ignored".into();
-        api.current.url = "https://api.test/users?page=2".into();
+        api.current_mut().name = "ignored".into();
+        api.current_mut().url = "https://api.test/users?page=2".into();
         api.save_current("Users", "List users")
             .expect("saved again");
         assert_eq!(
@@ -961,10 +1627,159 @@ mod tests {
             "https://api.test/users?page=2"
         );
 
-        let id = api.current.id.clone();
+        let id = api.current().id.clone();
         api.delete_request(&id);
         assert!(api.store.collections.is_empty());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tabs_switch_and_close_without_losing_the_blank_one() {
+        let path =
+            std::env::temp_dir().join(format!("oxicode-api-tabs-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut api = Api::new(path);
+        api.current_mut().url = "https://api.test/a".into();
+        api.new_request();
+        assert_eq!(api.tabs.len(), 2);
+        assert_eq!(api.active, 1);
+        api.current_mut().url = "https://api.test/b".into();
+        api.close_tab(1);
+        assert_eq!(api.tabs.len(), 1);
+        assert_eq!(api.current().url, "https://api.test/a");
+        api.close_tab(0);
+        assert_eq!(api.tabs.len(), 1);
+        assert!(api.current().url.is_empty());
+    }
+
+    #[test]
+    fn opening_a_saved_request_reuses_its_tab() {
+        let path =
+            std::env::temp_dir().join(format!("oxicode-api-open-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut api = Api::new(path);
+        let saved = request("https://api.test/users");
+        api.open(saved.clone());
+        assert_eq!(api.tabs.len(), 1, "a blank tab is reused");
+        api.open(saved.clone());
+        assert_eq!(api.tabs.len(), 1);
+        api.new_request();
+        api.open(saved.clone());
+        assert_eq!(api.tabs.len(), 2);
+        assert_eq!(api.active, 0, "an open tab is switched to");
+        let _ = std::fs::remove_file(&std::env::temp_dir().join("x"));
+    }
+
+    #[test]
+    fn curl_command_shows_method_headers_body_and_url() {
+        let mut req = request("https://api.test/users");
+        req.method = Method::Post;
+        req.body_kind = BodyKind::Json;
+        req.body = r#"{"a":1}"#.into();
+        req.headers = vec![Kv {
+            on: true,
+            key: "X-Trace".into(),
+            value: "abc".into(),
+        }];
+        req.auth = AuthKind::Bearer;
+        req.auth_value = "tok".into();
+        let curl = curl_for(&req, &[]);
+        assert!(curl.starts_with("curl -X POST"));
+        assert!(curl.contains("-H 'X-Trace: abc'"));
+        assert!(curl.contains("-H 'Authorization: Bearer tok'"));
+        assert!(curl.contains("-H 'Content-Type: application/json'"));
+        assert!(curl.contains("-d '{\"a\":1}'"));
+        assert!(curl.contains("'https://api.test/users'"));
+    }
+
+    #[test]
+    fn exports_and_imports_both_postman_and_thunder_files() {
+        let mut store = Store::default();
+        let mut req = request("https://api.test/users");
+        req.name = "List users".into();
+        req.method = Method::Post;
+        req.body_kind = BodyKind::Json;
+        req.body = "{\"a\":1}".into();
+        store.collections.push(Collection {
+            name: "Users".into(),
+            requests: vec![req],
+            folders: vec![Folder {
+                name: "Admin".into(),
+                requests: vec![request("https://api.test/admin")],
+            }],
+        });
+        let exported = export_collections(&store);
+        let (collections, _) = import_text(&exported).expect("postman import");
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].name, "Users");
+        assert_eq!(collections[0].requests.len(), 1);
+        assert_eq!(collections[0].requests[0].url, "https://api.test/users");
+        assert_eq!(collections[0].requests[0].body_kind, BodyKind::Json);
+        assert_eq!(collections[0].folders.len(), 1);
+        assert_eq!(
+            collections[0].folders[0].requests[0].url,
+            "https://api.test/admin"
+        );
+
+        let thunder = r#"{
+            "clientName": "Thunder Client",
+            "collections": [{
+                "collectionName": "Thunder Col",
+                "requests": [{
+                    "url": "https://api.test/echo",
+                    "method": "POST",
+                    "headers": [{"name": "X-A", "value": "1", "isEnabled": true}],
+                    "body": {"type": "json", "raw": "{\"x\":1}"}
+                }]
+            }],
+            "envs": [{"name": "dev", "variables": [{"name": "host", "value": "https://api.test"}]}]
+        }"#;
+        let (collections, env) = import_text(thunder).expect("thunder import");
+        assert_eq!(collections[0].name, "Thunder Col");
+        assert_eq!(collections[0].requests[0].method, Method::Post);
+        assert_eq!(collections[0].requests[0].body, "{\"x\":1}");
+        assert_eq!(collections[0].requests[0].headers[0].key, "X-A");
+        assert_eq!(env[0].key, "host");
+
+        // Our own store file is understood too.
+        let own = serde_json::to_string(&store).expect("json");
+        let (collections, _) = import_text(&own).expect("store import");
+        assert_eq!(collections[0].requests[0].name, "List users");
+    }
+
+    #[test]
+    fn folder_requests_are_found_updated_and_deleted() {
+        let path =
+            std::env::temp_dir().join(format!("oxicode-api-folders-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut api = Api::new(path);
+        let mut inside = request("https://api.test/folder");
+        inside.name = "In folder".into();
+        let id = inside.id.clone();
+        api.store.collections.push(Collection {
+            name: "Team".into(),
+            requests: Vec::new(),
+            folders: vec![Folder {
+                name: "Admin".into(),
+                requests: vec![inside],
+            }],
+        });
+        assert_eq!(api.store.all_requests().count(), 1);
+        assert!(api.store.find(&id).is_some());
+        let mut edited = request("https://api.test/folder");
+        edited.id = id.clone();
+        edited.url = "https://api.test/folder?page=2".into();
+        api.store.upsert(edited);
+        assert_eq!(
+            api.store.find(&id).map(|r| r.url.as_str()),
+            Some("https://api.test/folder?page=2")
+        );
+        api.delete_request(&id);
+        assert!(api.store.find(&id).is_none());
+        assert!(
+            api.store.collections.is_empty(),
+            "an emptied folder goes too"
+        );
     }
 
     #[test]

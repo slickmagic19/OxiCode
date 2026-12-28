@@ -73,6 +73,12 @@ pub struct OxiApp {
     /// The HTTP client, open over the editor area like Thunder Client's panel.
     api_open: bool,
     api: crate::api::Api,
+    /// The workspace's compiler problems, shown in the Problems panel.
+    problems: Vec<crate::diagnostics::Diagnostic>,
+    problems_open: bool,
+    diag_running: bool,
+    diag_rx: Option<std::sync::mpsc::Receiver<Vec<crate::diagnostics::Diagnostic>>>,
+    diag_pending: bool,
     window_focused: bool,
     attention: bool,
     closed_tabs: Vec<(std::path::PathBuf, crate::editor::Pos)>,
@@ -464,6 +470,11 @@ impl OxiApp {
             settings_open: false,
             api_open: false,
             api: crate::api::Api::new(crate::api::store_path(None)),
+            problems: Vec::new(),
+            problems_open: false,
+            diag_running: false,
+            diag_rx: None,
+            diag_pending: false,
             window_focused: true,
             attention: false,
             closed_tabs: Vec::new(),
@@ -551,6 +562,38 @@ impl OxiApp {
             },
             false,
         );
+    }
+
+    fn toggle_problems(&mut self) {
+        self.problems_open = !self.problems_open;
+        if self.problems_open {
+            self.diag_pending = true;
+        }
+    }
+
+    /// Start a checker run when one is owed, and pick up its report.
+    fn poll_diagnostics(&mut self) {
+        if let Some(rx) = &self.diag_rx {
+            if let Ok(found) = rx.try_recv() {
+                self.problems = found;
+                self.diag_rx = None;
+                self.diag_running = false;
+            }
+            return;
+        }
+        if self.diag_pending && !self.diag_running {
+            self.diag_pending = false;
+            if let Some(ws) = self.workspace.clone() {
+                if crate::diagnostics::checker_for(&ws).is_some() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.diag_rx = Some(rx);
+                    self.diag_running = true;
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::diagnostics::run(&ws));
+                    });
+                }
+            }
+        }
     }
 
     fn toggle_terminal(&mut self) {
@@ -1283,6 +1326,7 @@ _Exported from OxiCode_
                 self.toast(format!("Saved {name}"), false);
                 self.tree.invalidate();
                 self.refresh_recovery();
+                self.diag_pending = true;
                 true
             }
             Err(e) => {
@@ -2181,6 +2225,9 @@ _Exported from OxiCode_
         if cmd && shift && pressed(egui::Key::A) {
             self.api_open = !self.api_open;
         }
+        if cmd && shift && pressed(egui::Key::M) {
+            self.toggle_problems();
+        }
         if cmd && pressed(egui::Key::Backslash) {
             self.toggle_split();
         }
@@ -2662,7 +2709,10 @@ _Exported from OxiCode_
                     self.toggle_terminal();
                     ui.close();
                 }
-                crate::ui::menu_item(ui, theme, "Problems", "Ctrl+Shift+M", false);
+                if crate::ui::menu_item(ui, theme, "Problems", "Ctrl+Shift+M", true) {
+                    self.toggle_problems();
+                    ui.close();
+                }
                 crate::ui::menu_item(ui, theme, "Output", "Ctrl+Shift+U", false);
                 crate::ui::menu_item(ui, theme, "Debug Console", "Ctrl+Shift+Y", false);
                 crate::ui::menu_gap(ui);
@@ -4453,6 +4503,7 @@ _Exported from OxiCode_
                 self.breadcrumbs(ui, idx);
             }
             ui.spacing_mut().item_spacing.y = gap;
+            let editor_path = self.open[idx].buffer.path.clone();
             let style = EditorStyle {
                 font_size: self.settings.mono_size,
                 line_numbers: self.settings.show_line_numbers,
@@ -4465,6 +4516,12 @@ _Exported from OxiCode_
                     0
                 },
                 indent: self.settings.indent_width,
+                problems: self
+                    .problems
+                    .iter()
+                    .filter(|p| editor_path.as_deref() == Some(p.path.as_path()))
+                    .map(|p| (p.line, p.col, p.is_error()))
+                    .collect(),
             };
             if let Some(image) = self.open[idx].image.as_mut() {
                 crate::ui::image_view::show(ui, image, theme::active());
@@ -4895,6 +4952,15 @@ _Exported from OxiCode_
                         );
                     });
                 }
+            }
+            ui.add_space(space::M);
+            if crate::ui::problems_view::badge(
+                ui,
+                &self.problems,
+                self.diag_running,
+                theme::active(),
+            ) {
+                self.toggle_problems();
             }
             if !shown_path {
                 ui.label(
@@ -6370,6 +6436,10 @@ impl eframe::App for OxiApp {
             self.update_checked = true;
             self.updater.check();
         }
+        if self.diag_running || self.diag_pending {
+            self.poll_diagnostics();
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
         if self.api_open && self.api.sync_from_disk() {
             ctx.request_repaint();
         }
@@ -6532,6 +6602,39 @@ impl eframe::App for OxiApp {
             self.last_terminal_rect = resp.response.rect;
             self.settings.terminal_height = self.terminal.height;
             self.settings.terminal_visible = self.terminal.visible;
+        }
+
+        if self.problems_open && !self.zen {
+            let height = 190.0;
+            let panel = egui::Panel::bottom("problems-shell")
+                .resizable(false)
+                .default_size(height)
+                .min_size(height)
+                .max_size(height)
+                .frame(
+                    Frame::new()
+                        .fill(theme::active().panel)
+                        .inner_margin(Margin::ZERO),
+                );
+            let workspace = self.workspace.clone();
+            panel.show(ui, |ui| {
+                let outcome = crate::ui::problems_view::show(
+                    ui,
+                    &self.problems,
+                    self.diag_running,
+                    workspace.as_deref(),
+                    theme::active(),
+                );
+                if outcome.close {
+                    self.problems_open = false;
+                }
+                if outcome.rerun {
+                    self.diag_pending = true;
+                }
+                if let Some((path, line, col)) = outcome.jump {
+                    self.open_file(path, Some(line), Some(col));
+                }
+            });
         }
 
         if self.sidebar_open {
@@ -7138,6 +7241,7 @@ mod tests {
             rainbow: false,
             sticky: 0,
             indent: None,
+            problems: Vec::new(),
         };
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
