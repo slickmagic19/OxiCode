@@ -94,6 +94,8 @@ pub struct Settings {
     pub format_on_save: bool,
     /// Colour brackets by nesting depth.
     pub rainbow_brackets: bool,
+    /// Insert matching brackets and quotes as you type.
+    pub auto_close_brackets: bool,
     /// Pin the enclosing block headers while scrolling.
     pub sticky_scroll: bool,
     /// How many pinned headers sticky scroll may show at once.
@@ -458,6 +460,7 @@ impl Default for Settings {
             breadcrumbs: true,
             format_on_save: false,
             rainbow_brackets: true,
+            auto_close_brackets: true,
             sticky_scroll: true,
             sticky_lines: 3,
             indent_width: None,

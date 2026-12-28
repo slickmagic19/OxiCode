@@ -79,6 +79,12 @@ pub struct Buffer {
     /// Column the caret is trying to reach while moving between lines, so a
     /// run of Up/Down through short lines comes back to the original column.
     want_col: Option<usize>,
+    /// Disk line ending: `true` writes CRLF, `false` writes LF.
+    pub eol_crlf: bool,
+    /// Disk text starts with a UTF-8 byte-order mark.
+    pub bom: bool,
+    saved_crlf: bool,
+    saved_bom: bool,
 }
 
 /// Byte offset of a caret in the newline-joined document.
@@ -176,7 +182,9 @@ impl Buffer {
             .as_ref()
             .map(|p| crate::lang::detect(p))
             .unwrap_or(Lang::Plain);
-        let lines: Vec<String> = text
+        let (bom, eol_crlf) = detect_format(text);
+        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let lines: Vec<String> = body
             .split('\n')
             .map(|l| l.trim_end_matches('\r').to_string())
             .collect();
@@ -209,6 +217,10 @@ impl Buffer {
             indent_unit,
             tab_width,
             want_col: None,
+            eol_crlf,
+            bom,
+            saved_crlf: eol_crlf,
+            saved_bom: bom,
         }
     }
 
@@ -218,6 +230,40 @@ impl Buffer {
 
     pub fn text(&self) -> String {
         self.lines.join("\n")
+    }
+
+    /// The document as it should be written to disk: BOM restored and line
+    /// endings converted to the file's CRLF or LF setting.
+    pub fn disk_text(&self) -> String {
+        let sep = if self.eol_crlf { "\r\n" } else { "\n" };
+        let mut out = String::new();
+        if self.bom {
+            out.push('\u{feff}');
+        }
+        out.push_str(&self.lines.join(sep));
+        out
+    }
+
+    pub fn encoding_label(&self) -> &'static str {
+        if self.bom {
+            "UTF-8 BOM"
+        } else {
+            "UTF-8"
+        }
+    }
+
+    pub fn eol_label(&self) -> &'static str {
+        if self.eol_crlf {
+            "CRLF"
+        } else {
+            "LF"
+        }
+    }
+
+    /// Flip the active file between LF and CRLF; written on the next save.
+    pub fn toggle_eol(&mut self) {
+        self.eol_crlf = !self.eol_crlf;
+        self.sync_dirty();
     }
 
     pub fn line_count(&self) -> usize {
@@ -316,11 +362,15 @@ impl Buffer {
     /// Recompute the unsaved flag from the actual difference against the saved
     /// content, so undoing back to what is on disk reads clean again.
     fn sync_dirty(&mut self) {
-        self.dirty = self.lines != self.saved;
+        self.dirty = self.lines != self.saved
+            || self.eol_crlf != self.saved_crlf
+            || self.bom != self.saved_bom;
     }
 
     pub fn mark_saved(&mut self) {
         self.saved = self.lines.clone();
+        self.saved_crlf = self.eol_crlf;
+        self.saved_bom = self.bom;
         self.dirty = false;
         self.last_kind = None;
     }
@@ -334,10 +384,17 @@ impl Buffer {
             return false;
         }
         if matches!(ch, ')' | ']' | '}') {
+            let dedented = self.dedent_before_closer(ch);
             let line: Vec<char> = self.lines[self.cursor.line].chars().collect();
             if self.cursor.col < line.len() && line[self.cursor.col] == ch {
+                if dedented {
+                    self.touched();
+                }
                 self.move_cursor(Move::Right, false);
                 return true;
+            }
+            if dedented {
+                self.touched();
             }
             return false;
         }
@@ -390,8 +447,12 @@ impl Buffer {
         if self.has_selection() {
             self.delete_selection_inner();
         }
+        if matches!(ch, ')' | ']' | '}') {
+            self.dedent_before_closer(ch);
+        }
         if self.closing_overtype(ch).is_some() {
             self.move_cursor(Move::Right, false);
+            self.touched();
             self.last_kind = Some(EditKind::Insert);
             return;
         }
@@ -413,6 +474,57 @@ impl Buffer {
             ')' | ']' | '}' | '"' | '\'' => Some(()),
             _ => None,
         }
+    }
+
+    /// Line of the innermost unmatched `open` bracket ahead of the caret.
+    fn matching_open_line(&self, open: char, close: char) -> Option<usize> {
+        let mut stack: Vec<usize> = Vec::new();
+        for (li, line) in self.lines.iter().enumerate().take(self.cursor.line + 1) {
+            let chars: Vec<char> = line.chars().collect();
+            let limit = if li == self.cursor.line {
+                self.cursor.col.min(chars.len())
+            } else {
+                chars.len()
+            };
+            for &c in &chars[..limit] {
+                if c == open {
+                    stack.push(li);
+                } else if c == close {
+                    stack.pop();
+                }
+            }
+        }
+        stack.last().copied()
+    }
+
+    /// Typing a closer on a whitespace-only line pulls that line back to the
+    /// indentation of its opener. Returns whether the line moved.
+    fn dedent_before_closer(&mut self, ch: char) -> bool {
+        let open = match ch {
+            ')' => '(',
+            ']' => '[',
+            '}' => '{',
+            _ => return false,
+        };
+        let line = self.lines[self.cursor.line].clone();
+        let prefix: String = line.chars().take(self.cursor.col).collect();
+        if prefix.is_empty() || !prefix.chars().all(|c| c == ' ' || c == '\t') {
+            return false;
+        }
+        let Some(open_line) = self.matching_open_line(open, ch) else {
+            return false;
+        };
+        let target: String = self.lines[open_line]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        if target.chars().count() >= prefix.chars().count() {
+            return false;
+        }
+        let rest: String = line.chars().skip(self.cursor.col).collect();
+        self.lines[self.cursor.line] = format!("{target}{rest}");
+        self.cursor.col = target.chars().count();
+        true
     }
 
     fn insert_plain(&mut self, text: &str) {
@@ -500,10 +612,9 @@ impl Buffer {
             }
         }
         let trimmed = before.trim_end();
-        let opens = matches!(
-            trimmed.chars().last(),
-            Some('{') | Some('(') | Some('[') | Some(':')
-        );
+        let last = trimmed.chars().last();
+        let opens = matches!(last, Some('{') | Some('(') | Some('['))
+            || (last == Some(':') && self.lang == Lang::Python);
         let extra = if opens {
             self.indent_unit.clone()
         } else {
@@ -534,7 +645,7 @@ impl Buffer {
                 let next = chars[self.cursor.col];
                 let paired = matches!(
                     (prev as u32, next as u32),
-                    (40, 41) | (91, 93) | (123, 125) | (34, 34) | (96, 96)
+                    (40, 41) | (91, 93) | (123, 125) | (34, 34) | (39, 39) | (96, 96)
                 );
                 if paired {
                     self.anchor = Some(Pos::new(self.cursor.line, self.cursor.col - 1));
@@ -862,57 +973,170 @@ impl Buffer {
     }
 
     pub fn toggle_comment(&mut self) {
-        let token = self.lang.line_comment();
-        if token.is_empty() {
-            return;
+        match comment_kind(self.lang) {
+            CommentKind::None => {}
+            CommentKind::Line(token) => {
+                let (start, end) = self.comment_span();
+                let all_commented = (start..=end).all(|i| {
+                    let t = self.lines[i].trim_start();
+                    t.is_empty() || t.starts_with(token)
+                });
+                self.set_comment(!all_commented);
+            }
+            CommentKind::Block(open, close) => self.toggle_block_comment(open, close),
         }
-        let (start, end) = match self.selection() {
-            Some((s, e)) => (s.line, e.line),
-            None => (self.cursor.line, self.cursor.line),
-        };
-        let all_commented = (start..=end).all(|i| {
-            let t = self.lines[i].trim_start();
-            t.is_empty() || t.starts_with(token)
-        });
-        self.set_comment(!all_commented);
     }
 
-    /// Ctrl+K Ctrl+C / Ctrl+K Ctrl+U: add or remove the line comment outright
-    /// instead of flipping whichever state the block is in.
-    pub fn set_comment(&mut self, on: bool) {
-        let token = self.lang.line_comment();
-        if token.is_empty() {
-            return;
-        }
-        let as_removal = !on;
-        let now = now_stamp();
-        self.snapshot(EditKind::Other, now);
-        let (start, end) = match self.selection() {
+    fn comment_span(&self) -> (usize, usize) {
+        match self.selection() {
             Some((s, e)) => (s.line, e.line),
             None => (self.cursor.line, self.cursor.line),
-        };
-        for line in self.lines.iter_mut().take(end + 1).skip(start) {
-            let commented = line.trim_start().starts_with(token);
-            if as_removal {
-                if commented {
-                    if let Some(pos) = line.find(token) {
-                        let mut remove = token.len();
-                        if line[pos + remove..].starts_with(' ') {
-                            remove += 1;
-                        }
-                        line.replace_range(pos..pos + remove, "");
-                    }
-                }
-            } else if !commented && !line.trim().is_empty() {
-                let indent = line.len() - line.trim_start().len();
-                line.insert_str(indent, &format!("{token} "));
-            }
         }
+    }
+
+    fn min_line_indent(&self, start: usize, end: usize) -> usize {
+        self.lines
+            .iter()
+            .take(end + 1)
+            .skip(start)
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.chars().take_while(|c| *c == ' ' || *c == '\t').count())
+            .min()
+            .unwrap_or(0)
+    }
+
+    fn finish_comment_edit(&mut self) {
         let cursor = self.clamp_pos(self.cursor);
         self.cursor = cursor;
         let anchor = self.anchor.map(|a| self.clamp_pos(a));
         self.anchor = anchor;
         self.touched();
+    }
+
+    /// Ctrl+K Ctrl+C / Ctrl+K Ctrl+U: add or remove the line comment outright
+    /// instead of flipping whichever state the block is in.
+    pub fn set_comment(&mut self, on: bool) {
+        match comment_kind(self.lang) {
+            CommentKind::None => {}
+            CommentKind::Line(token) => self.set_line_comment(token, on),
+            CommentKind::Block(open, close) => {
+                let (start, end) = self.comment_span();
+                let wrapped = self.block_wrapped(open, close, start, end);
+                if on && !wrapped {
+                    self.wrap_block(open, close, start, end);
+                } else if !on && wrapped {
+                    self.unwrap_block(open, close, start, end);
+                }
+            }
+        }
+    }
+
+    fn set_line_comment(&mut self, token: &str, on: bool) {
+        let now = now_stamp();
+        self.snapshot(EditKind::Other, now);
+        let (start, end) = self.comment_span();
+        if on {
+            let min_indent = self.min_line_indent(start, end);
+            for line in self.lines.iter_mut().take(end + 1).skip(start) {
+                if line.trim().is_empty() || line.trim_start().starts_with(token) {
+                    continue;
+                }
+                let pos = byte_of_char(line, min_indent);
+                line.insert_str(pos, &format!("{token} "));
+            }
+        } else {
+            for line in self.lines.iter_mut().take(end + 1).skip(start) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if !line.trim_start().starts_with(token) {
+                    continue;
+                }
+                let indent = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                let pos = byte_of_char(line, indent);
+                let mut remove = token.len();
+                if line[pos + remove..].starts_with(' ') {
+                    remove += 1;
+                }
+                line.replace_range(pos..pos + remove, "");
+            }
+        }
+        self.finish_comment_edit();
+    }
+
+    fn block_wrapped(&self, open: &str, close: &str, start: usize, end: usize) -> bool {
+        let first = (start..=end).find(|&i| !self.lines[i].trim().is_empty());
+        let last = (start..=end).rev().find(|&i| !self.lines[i].trim().is_empty());
+        match (first, last) {
+            (Some(f), Some(l)) => {
+                self.lines[f].trim_start().starts_with(open)
+                    && self.lines[l].trim_end().ends_with(close)
+            }
+            _ => false,
+        }
+    }
+
+    fn wrap_block(&mut self, open: &str, close: &str, start: usize, end: usize) {
+        let now = now_stamp();
+        self.snapshot(EditKind::Other, now);
+        let first = (start..=end).find(|&i| !self.lines[i].trim().is_empty());
+        let last = (start..=end).rev().find(|&i| !self.lines[i].trim().is_empty());
+        match (first, last) {
+            (Some(f), Some(l)) => {
+                let indent = self.min_line_indent(f, f);
+                let pos = byte_of_char(&self.lines[f], indent);
+                self.lines[f].insert_str(pos, &format!("{open} "));
+                let trimmed_len = self.lines[l].trim_end().chars().count();
+                let pos = byte_of_char(&self.lines[l], trimmed_len);
+                self.lines[l].insert_str(pos, &format!(" {close}"));
+            }
+            _ => {
+                let text = format!("{open}  {close}");
+                self.insert_plain(&text);
+                let back = close.chars().count() + 1;
+                self.cursor.col = self.cursor.col.saturating_sub(back);
+            }
+        }
+        self.finish_comment_edit();
+    }
+
+    fn unwrap_block(&mut self, open: &str, close: &str, start: usize, end: usize) {
+        let first = (start..=end).find(|&i| !self.lines[i].trim().is_empty());
+        let last = (start..=end).rev().find(|&i| !self.lines[i].trim().is_empty());
+        let (Some(f), Some(l)) = (first, last) else {
+            return;
+        };
+        if !(self.lines[f].trim_start().starts_with(open) && self.lines[l].trim_end().ends_with(close))
+        {
+            return;
+        }
+        let now = now_stamp();
+        self.snapshot(EditKind::Other, now);
+        if let Some(pos) = self.lines[f].find(open) {
+            let mut remove = open.len();
+            if self.lines[f][pos + remove..].starts_with(' ') {
+                remove += 1;
+            }
+            self.lines[f].replace_range(pos..pos + remove, "");
+        }
+        let line = self.lines[l].clone();
+        if let Some(pos) = line.rfind(close) {
+            let mut remove_start = pos;
+            if remove_start > 0 && line.as_bytes()[remove_start - 1] == b' ' {
+                remove_start -= 1;
+            }
+            self.lines[l].replace_range(remove_start..pos + close.len(), "");
+        }
+        self.finish_comment_edit();
+    }
+
+    fn toggle_block_comment(&mut self, open: &str, close: &str) {
+        let (start, end) = self.comment_span();
+        if self.block_wrapped(open, close, start, end) {
+            self.unwrap_block(open, close, start, end);
+        } else {
+            self.wrap_block(open, close, start, end);
+        }
     }
 
     pub fn move_cursor(&mut self, mv: Move, extend: bool) {
@@ -1544,18 +1768,34 @@ impl Buffer {
 
     /// Replace the whole document after an external change (agent edit).
     pub fn reload(&mut self, text: &str) {
+        let (bom, crlf) = detect_format(text);
+        if bom {
+            self.bom = true;
+        }
+        if crlf {
+            self.eol_crlf = true;
+        }
         self.set_lines(text);
         self.cursor = self.clamp_pos(self.cursor);
         self.anchor = None;
         self.extras.clear();
         self.box_sel = None;
         self.saved = self.lines.clone();
+        self.saved_crlf = self.eol_crlf;
+        self.saved_bom = self.bom;
         self.dirty = false;
         self.rev += 1;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.undo_bytes = 0;
         self.redo_bytes = 0;
+    }
+
+    /// Re-read the BOM and line-ending flags from raw disk content.
+    pub fn set_format_from_text(&mut self, text: &str) {
+        let (bom, eol_crlf) = detect_format(text);
+        self.bom = bom;
+        self.eol_crlf = eol_crlf;
     }
 
     /// Restore unsaved text on top of the on-disk baseline (crash recovery),
@@ -1580,10 +1820,26 @@ impl Buffer {
     }
 }
 
+enum CommentKind {
+    None,
+    Line(&'static str),
+    Block(&'static str, &'static str),
+}
+
+fn comment_kind(lang: Lang) -> CommentKind {
+    match lang.line_comment() {
+        "" => CommentKind::None,
+        "<!--" => CommentKind::Block("<!--", "-->"),
+        "/*" => CommentKind::Block("/*", "*/"),
+        "(*" => CommentKind::Block("(*", "*)"),
+        token => CommentKind::Line(token),
+    }
+}
+
 fn is_pair(open: char, close: char) -> bool {
     matches!(
         (open, close),
-        ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'')
+        ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'') | ('`', '`')
     )
 }
 
@@ -1594,13 +1850,36 @@ fn bracket_pair(ch: char) -> Option<(char, char)> {
         '{' => Some(('{', '}')),
         '"' => Some(('"', '"')),
         '\'' => Some(('\'', '\'')),
+        '`' => Some(('`', '`')),
         _ => None,
     }
 }
 
 fn is_closing_only(after: &str) -> bool {
     let t = after.trim();
-    !t.is_empty() && matches!(t, ")" | "]" | "}" | ");" | "]," | "};")
+    !t.is_empty()
+        && matches!(t.chars().next(), Some(')' | ']' | '}'))
+        && t.chars().all(|c| matches!(c, ')' | ']' | '}' | ';' | ','))
+}
+
+/// Detect a UTF-8 BOM and CRLF line endings in raw file content.
+fn detect_format(text: &str) -> (bool, bool) {
+    (text.starts_with('\u{feff}'), text.contains("\r\n"))
+}
+
+/// Parse the Go to Line box: `line` or `line:col`, 1-based. Invalid or
+/// zero input returns `None`.
+pub fn parse_goto_input(input: &str) -> Option<(usize, usize)> {
+    let mut parts = input.trim().splitn(2, ':');
+    let line = parts.next()?.trim().parse::<usize>().ok()?;
+    if line == 0 {
+        return None;
+    }
+    let col = match parts.next() {
+        Some(raw) => raw.trim().parse::<usize>().ok().filter(|c| *c > 0).unwrap_or(1),
+        None => 1,
+    };
+    Some((line, col))
 }
 
 fn detect_indent(lines: &[String]) -> String {
@@ -2181,5 +2460,161 @@ bb");
         assert_eq!(b.all_ranges().len(), 4);
         b.insert_all("b");
         assert_eq!(b.text(), "b b b b");
+    }
+
+    fn buf_ext(name: &str, text: &str) -> Buffer {
+        Buffer::from_text(Some(PathBuf::from(name)), text)
+    }
+
+    #[test]
+    fn auto_pairs_backticks_and_skips_matching_closers() {
+        let mut b = buf("");
+        assert!(b.auto_pair('`'));
+        assert_eq!(b.text(), "``");
+        assert_eq!(b.cursor, Pos::new(0, 1));
+        assert!(b.auto_pair('`'));
+        assert_eq!(b.text(), "``", "typing the closer steps over it");
+        assert_eq!(b.cursor, Pos::new(0, 2));
+        b.backspace();
+        assert_eq!(b.text(), "`");
+    }
+
+    #[test]
+    fn backspace_deletes_empty_quote_pairs() {
+        let mut b = buf("");
+        assert!(b.auto_pair('"'));
+        assert_eq!(b.text(), "\"\"");
+        b.backspace();
+        assert_eq!(b.text(), "");
+        assert!(b.auto_pair('\''));
+        assert_eq!(b.text(), "''");
+        b.backspace();
+        assert_eq!(b.text(), "");
+    }
+
+    #[test]
+    fn auto_pair_wraps_selected_brackets() {
+        let mut b = buf("value");
+        b.select_all();
+        assert!(b.auto_pair('['));
+        assert_eq!(b.text(), "[value]");
+    }
+
+    #[test]
+    fn colon_only_indents_after_newline_in_python() {
+        let mut b = buf_ext("test.py", "def go():");
+        b.move_cursor(Move::End, false);
+        b.newline();
+        assert_eq!(b.text(), "def go():\n    ");
+        let mut r = buf("let label:");
+        r.move_cursor(Move::End, false);
+        r.newline();
+        assert_eq!(r.text(), "let label:\n");
+    }
+
+    #[test]
+    fn newline_between_a_bracket_pair_splits_the_closer_onto_its_own_line() {
+        let mut b = buf("fn main() {}");
+        b.set_cursor(Pos::new(0, 11), false);
+        b.newline();
+        assert_eq!(b.text(), "fn main() {\n    \n}");
+        assert_eq!(b.cursor, Pos::new(1, 4));
+    }
+
+    #[test]
+    fn typing_a_closer_on_a_whitespace_line_dedents_to_its_opener() {
+        let mut b = buf("fn go() {\n    let x = 1;\n    ");
+        b.set_cursor(Pos::new(2, 4), false);
+        assert!(!b.auto_pair('}'));
+        b.insert_text("}");
+        assert_eq!(b.text(), "fn go() {\n    let x = 1;\n}");
+        let mut c = buf("fn go() {\n    let x = 1;\n    ");
+        c.set_cursor(Pos::new(2, 4), false);
+        c.insert_char('}');
+        assert_eq!(c.text(), "fn go() {\n    let x = 1;\n}");
+    }
+
+    #[test]
+    fn toggle_comment_uses_each_languages_token_and_is_idempotent() {
+        for (name, original, commented) in [
+            ("t.rs", "let x = 1;", "// let x = 1;"),
+            ("t.py", "x = 1", "# x = 1"),
+            ("t.sql", "select 1;", "-- select 1;"),
+            ("t.ini", "key=value", "; key=value"),
+            ("t.html", "<p>hi</p>", "<!-- <p>hi</p> -->"),
+            ("t.css", "a { color: red; }", "/* a { color: red; } */"),
+            ("t.ml", "let x = 1", "(* let x = 1 *)"),
+        ] {
+            let mut b = buf_ext(name, original);
+            b.toggle_comment();
+            assert_eq!(b.text(), commented, "commenting {name}");
+            b.toggle_comment();
+            assert_eq!(b.text(), original, "uncommenting {name} restores the line");
+        }
+    }
+
+    #[test]
+    fn toggle_comment_indents_a_block_at_the_shared_minimum() {
+        let mut b = buf("    let a = 1;\n      let b = 2;");
+        b.select_all();
+        b.toggle_comment();
+        assert_eq!(b.text(), "    // let a = 1;\n    //   let b = 2;");
+        b.toggle_comment();
+        assert_eq!(b.text(), "    let a = 1;\n      let b = 2;");
+    }
+
+    #[test]
+    fn toggle_comment_wraps_a_multiline_html_block() {
+        let mut b = buf_ext("t.html", "<div>\n  <p>x</p>\n</div>");
+        b.select_all();
+        b.toggle_comment();
+        assert_eq!(b.text(), "<!-- <div>\n  <p>x</p>\n</div> -->");
+        b.toggle_comment();
+        assert_eq!(b.text(), "<div>\n  <p>x</p>\n</div>");
+    }
+
+    #[test]
+    fn comment_toggle_is_a_single_undo_step() {
+        let mut b = buf("a\nb");
+        b.select_all();
+        b.toggle_comment();
+        assert_eq!(b.text(), "// a\n// b");
+        assert!(b.undo());
+        assert_eq!(b.text(), "a\nb");
+    }
+
+    #[test]
+    fn parse_goto_input_reads_line_and_optional_column() {
+        assert_eq!(parse_goto_input("12"), Some((12, 1)));
+        assert_eq!(parse_goto_input("12:5"), Some((12, 5)));
+        assert_eq!(parse_goto_input(" 7 : 3 "), Some((7, 3)));
+        assert_eq!(parse_goto_input("9:0"), Some((9, 1)));
+        assert_eq!(parse_goto_input("0"), None);
+        assert_eq!(parse_goto_input("abc"), None);
+        assert_eq!(parse_goto_input(""), None);
+    }
+
+    #[test]
+    fn bom_and_crlf_round_trip_through_disk_text() {
+        let raw = "\u{feff}a\r\nb\r\n";
+        let mut b = Buffer::from_text(Some(PathBuf::from("t.txt")), raw);
+        assert!(b.bom && b.eol_crlf);
+        assert_eq!(b.text(), "a\nb\n");
+        assert_eq!(b.disk_text(), raw);
+        assert_eq!(b.encoding_label(), "UTF-8 BOM");
+        assert_eq!(b.eol_label(), "CRLF");
+        b.insert_text("x");
+        assert!(b.dirty);
+        b.mark_saved();
+        assert!(!b.dirty);
+        b.toggle_eol();
+        assert_eq!(b.eol_label(), "LF");
+        assert!(b.dirty, "changing line endings makes the file dirty");
+        assert_eq!(b.disk_text(), "\u{feff}xa\nb\n");
+        b.mark_saved();
+        assert!(!b.dirty);
+        let plain = Buffer::from_text(Some(PathBuf::from("p.txt")), "a\nb");
+        assert_eq!(plain.encoding_label(), "UTF-8");
+        assert_eq!(plain.eol_label(), "LF");
     }
 }

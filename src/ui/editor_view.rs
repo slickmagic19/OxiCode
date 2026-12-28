@@ -421,6 +421,8 @@ pub struct ViewState {
     pub snippet_picker: Option<crate::snippets::Picker>,
     /// Inline AI suggestion painted after the caret, not yet in the buffer.
     pub ghost: crate::completion::GhostText,
+    /// Insert matching brackets and quotes as the person types.
+    pub auto_close: bool,
 }
 
 impl Default for ViewState {
@@ -464,6 +466,7 @@ impl Default for ViewState {
             snippet: None,
             snippet_picker: None,
             ghost: crate::completion::GhostText::default(),
+            auto_close: true,
         }
     }
 }
@@ -3254,7 +3257,7 @@ fn handle_keys(
                         buffer.insert_all(&text);
                     } else {
                         let mut handled = false;
-                        if text.chars().count() == 1 {
+                        if view.auto_close && text.chars().count() == 1 {
                             handled = buffer.auto_pair(text.chars().next().unwrap_or(' '));
                         }
                         if !handled {
