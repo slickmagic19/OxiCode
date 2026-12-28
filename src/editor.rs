@@ -34,6 +34,7 @@ pub enum Move {
 enum EditKind {
     Insert,
     Delete,
+    Multi,
     Other,
 }
 
@@ -42,6 +43,7 @@ struct Snapshot {
     lines: Vec<String>,
     cursor: Pos,
     anchor: Option<Pos>,
+    extras: Vec<(Pos, Pos)>,
     bytes: usize,
 }
 
@@ -53,6 +55,10 @@ pub struct Buffer {
     /// Further carets, each a (start, end) range in document order. Empty for
     /// the ordinary single-caret buffer.
     pub extras: Vec<(Pos, Pos)>,
+    /// Rectangular (column) selection: (top-left, bottom-right) with the line
+    /// and column pairs normalised so the first has the smaller row and both
+    /// columns are ordered. Every row in the span selects the same columns.
+    pub box_sel: Option<(Pos, Pos)>,
     /// Whether the buffer differs from the content last loaded from or written
     /// to disk. Kept in sync by edits, undo/redo and saves.
     pub dirty: bool,
@@ -188,6 +194,7 @@ impl Buffer {
             cursor: Pos::default(),
             anchor: None,
             extras: Vec::new(),
+            box_sel: None,
             dirty: false,
             saved,
             scroll_y: 0.0,
@@ -285,6 +292,7 @@ impl Buffer {
                 lines,
                 cursor: self.cursor,
                 anchor: self.anchor,
+                extras: self.extras.clone(),
                 bytes,
             });
             self.undo_bytes += bytes;
@@ -322,6 +330,9 @@ impl Buffer {
     }
 
     pub fn auto_pair(&mut self, ch: char) -> bool {
+        if self.has_box_sel() {
+            return false;
+        }
         if matches!(ch, ')' | ']' | '}') {
             let line: Vec<char> = self.lines[self.cursor.line].chars().collect();
             if self.cursor.col < line.len() && line[self.cursor.col] == ch {
@@ -358,6 +369,10 @@ impl Buffer {
         if text.is_empty() {
             return;
         }
+        if self.has_box_sel() {
+            self.box_insert(text);
+            return;
+        }
         self.snapshot(EditKind::Insert, now);
         self.delete_selection_inner();
         self.insert_plain(text);
@@ -366,6 +381,10 @@ impl Buffer {
 
     /// Smart typing: pairs and closing-bracket overtype.
     pub fn insert_char(&mut self, ch: char) {
+        if self.has_box_sel() {
+            self.box_insert(&ch.to_string());
+            return;
+        }
         let now = now_stamp();
         self.snapshot(EditKind::Insert, now);
         if self.has_selection() {
@@ -449,6 +468,10 @@ impl Buffer {
     }
 
     pub fn newline(&mut self) {
+        if self.has_box_sel() {
+            self.box_insert("\n");
+            return;
+        }
         let now = now_stamp();
         self.snapshot(EditKind::Other, now);
         if self.has_selection() {
@@ -499,6 +522,10 @@ impl Buffer {
     }
 
     pub fn backspace(&mut self) {
+        if self.has_box_sel() {
+            self.box_delete();
+            return;
+        }
         let now = now_stamp();
         if !self.has_selection() && self.cursor.col > 0 {
             let chars: Vec<char> = self.lines[self.cursor.line].chars().collect();
@@ -555,6 +582,10 @@ impl Buffer {
     }
 
     pub fn delete_forward(&mut self) {
+        if self.has_box_sel() {
+            self.box_delete();
+            return;
+        }
         let now = now_stamp();
         if self.has_selection() {
             self.snapshot(EditKind::Delete, now);
@@ -885,6 +916,7 @@ impl Buffer {
     }
 
     pub fn move_cursor(&mut self, mv: Move, extend: bool) {
+        self.box_sel = None;
         let prev = self.cursor;
         // A plain Left or Right folds a selection to its edge instead of
         // stepping past it, the way VS Code does; Shift keeps extending.
@@ -1077,6 +1109,7 @@ impl Buffer {
     }
 
     pub fn set_cursor(&mut self, pos: Pos, extend: bool) {
+        self.box_sel = None;
         self.want_col = None;
         let target = self.clamp_pos(pos);
         if extend {
@@ -1090,18 +1123,21 @@ impl Buffer {
     }
 
     pub fn select_all(&mut self) {
+        self.box_sel = None;
         let last = self.lines.len() - 1;
         self.anchor = Some(Pos::new(0, 0));
         self.cursor = Pos::new(last, self.len_of_line(last));
     }
 
     pub fn select_line(&mut self) {
+        self.box_sel = None;
         let line = self.cursor.line;
         self.anchor = Some(Pos::new(line, 0));
         self.cursor = Pos::new(line, self.len_of_line(line));
     }
 
     pub fn select_word(&mut self) {
+        self.box_sel = None;
         let chars = self.line_chars(self.cursor.line);
         let mut start = self.cursor.col.min(chars.len());
         while start > 0 && crate::util::is_word_char(chars[start - 1]) {
@@ -1163,11 +1199,13 @@ impl Buffer {
         self.cursor = self.clamp_pos(self.cursor);
         self.anchor = None;
         self.extras.clear();
+        self.box_sel = None;
         self.touched();
     }
 
     /// Alt+click: add a caret, or a caret with the word under it selected.
     pub fn add_caret(&mut self, pos: Pos, select_word: bool) {
+        self.box_sel = None;
         let pos = self.clamp_pos(pos);
         if pos == self.cursor || pos == self.anchor.unwrap_or(self.cursor) {
             return;
@@ -1190,24 +1228,32 @@ impl Buffer {
 
     /// Ctrl+Alt+Up / Ctrl+Alt+Down: stack a caret on the neighbouring line.
     pub fn add_caret_line(&mut self, down: bool) {
-        let ends = self.all_ranges();
-        let last = ends.last().map(|(_, e)| *e).unwrap_or(self.cursor);
-        let line = if down {
-            last.line + 1
+        self.box_sel = None;
+        let ranges = self.all_ranges();
+        let (base, line) = if down {
+            let base = ranges.last().map(|(_, e)| *e).unwrap_or(self.cursor);
+            (base, base.line + 1)
         } else {
-            last.line.saturating_sub(1)
+            let base = ranges.first().map(|(s, _)| *s).unwrap_or(self.cursor);
+            (base, base.line.saturating_sub(1))
         };
-        if line == last.line || line >= self.lines.len() {
+        if !down && base.line == 0 || line >= self.lines.len() {
             return;
         }
-        let col = last.col.min(self.len_of_line(line));
-        self.extras.push((Pos::new(line, col), Pos::new(line, col)));
+        let col = base.col.min(self.len_of_line(line));
+        let caret = (Pos::new(line, col), Pos::new(line, col));
+        let primary = self.selection().unwrap_or((self.cursor, self.cursor));
+        if self.all_ranges().contains(&caret) || caret == primary {
+            return;
+        }
+        self.extras.push(caret);
         self.extras.sort_by_key(|(a, _)| (a.line, a.col));
         self.extras.dedup();
     }
 
     /// Select the next occurrence of the current selection as another caret.
     pub fn add_next_occurrence(&mut self) -> bool {
+        self.box_sel = None;
         let Some(text) = self.selection().map(|_| self.selected_text()) else {
             return false;
         };
@@ -1248,7 +1294,7 @@ impl Buffer {
         for (a, b) in ranges {
             slots.push((offset_of(&self.lines, a), offset_of(&self.lines, b.max(a))));
         }
-        self.apply_slots(&slots, text, EditKind::Insert);
+        self.apply_slots(&slots, text, EditKind::Multi);
     }
 
     /// Delete one character (or the selection) at every caret.
@@ -1264,7 +1310,7 @@ impl Buffer {
                 slots.push((prev_boundary(&self.lines, start), start));
             }
         }
-        self.apply_slots(&slots, "", EditKind::Delete);
+        self.apply_slots(&slots, "", EditKind::Multi);
     }
 
     /// Delete forward at every caret.
@@ -1280,7 +1326,92 @@ impl Buffer {
                 slots.push((start, next_boundary(&self.lines, start)));
             }
         }
-        self.apply_slots(&slots, "", EditKind::Delete);
+        self.apply_slots(&slots, "", EditKind::Multi);
+    }
+
+    // ---- column / box selection ------------------------------------------
+
+    pub fn has_box_sel(&self) -> bool {
+        self.box_sel.is_some()
+    }
+
+    /// Alt+drag: a rectangular selection spanning whole rows between the two
+    /// corners, with both columns kept ordered.
+    pub fn set_box_sel(&mut self, a: Pos, b: Pos) {
+        let a = self.clamp_pos(a);
+        let b = self.clamp_pos(b);
+        let (lo, hi) = if (a.line, a.col) <= (b.line, b.col) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let col_lo = lo.col.min(hi.col);
+        let col_hi = lo.col.max(hi.col);
+        if lo.line == hi.line && col_lo == col_hi {
+            self.box_sel = None;
+            return;
+        }
+        self.box_sel = Some((Pos::new(lo.line, col_lo), Pos::new(hi.line, col_hi)));
+    }
+
+    pub fn clear_box_sel(&mut self) {
+        self.box_sel = None;
+    }
+
+    fn box_slots(&self) -> Vec<(usize, usize)> {
+        let Some((lo, hi)) = self.box_sel else {
+            return Vec::new();
+        };
+        let last = hi.line.min(self.lines.len().saturating_sub(1));
+        let mut slots = Vec::with_capacity(last.saturating_sub(lo.line) + 1);
+        for line in lo.line..=last {
+            let len = self.len_of_line(line);
+            let from = lo.col.min(len);
+            let to = hi.col.min(len).max(from);
+            slots.push((
+                offset_of(&self.lines, Pos::new(line, from)),
+                offset_of(&self.lines, Pos::new(line, to)),
+            ));
+        }
+        slots
+    }
+
+    /// Typing over a column selection replaces the selected columns on every
+    /// row with `text` in one undo step.
+    pub fn box_insert(&mut self, text: &str) {
+        let slots = self.box_slots();
+        if slots.is_empty() {
+            return;
+        }
+        self.apply_slots(&slots, text, EditKind::Multi);
+    }
+
+    /// Backspace/Delete over a column selection removes the selected columns
+    /// from every row.
+    pub fn box_delete(&mut self) -> bool {
+        let had = self.has_box_sel();
+        if !had {
+            return false;
+        }
+        let slots = self.box_slots();
+        self.apply_slots(&slots, "", EditKind::Multi);
+        true
+    }
+
+    /// The column selection's text, one row per line.
+    pub fn box_text(&self) -> String {
+        let Some((lo, hi)) = self.box_sel else {
+            return String::new();
+        };
+        let last = hi.line.min(self.lines.len().saturating_sub(1));
+        let mut rows = Vec::new();
+        for line in lo.line..=last {
+            let chars = self.line_chars(line);
+            let from = lo.col.min(chars.len());
+            let to = hi.col.min(chars.len()).max(from);
+            rows.push(chars[from..to].iter().collect::<String>());
+        }
+        rows.join("\n")
     }
 
     /// Rebuild the document applying `text` over each byte range in one step.
@@ -1313,11 +1444,19 @@ impl Buffer {
         out.push_str(&flat[prev..]);
         self.lines = out.split('\n').map(|l| l.to_string()).collect();
         self.touched();
-        let mut positions: Vec<Pos> = ends.iter().map(|&o| pos_of(&self.lines, o)).collect();
-        let primary = positions.pop().unwrap_or(self.cursor);
-        self.cursor = primary;
+        let positions: Vec<Pos> = ends.iter().map(|&o| pos_of(&self.lines, o)).collect();
+        self.cursor = positions.last().copied().unwrap_or(self.cursor);
         self.anchor = None;
-        self.extras = positions.into_iter().map(|p| (p, p)).collect();
+        let primary = self.cursor;
+        let mut extras: Vec<(Pos, Pos)> = positions
+            .into_iter()
+            .map(|p| (p, p))
+            .filter(|(p, _)| *p != primary)
+            .collect();
+        extras.sort_by_key(|(a, _)| (a.line, a.col));
+        extras.dedup();
+        self.extras = extras;
+        self.box_sel = None;
         self.want_col = None;
     }
 
@@ -1332,6 +1471,7 @@ impl Buffer {
             lines,
             cursor: self.cursor,
             anchor: self.anchor,
+            extras: self.extras.clone(),
             bytes,
         });
         self.redo_bytes += bytes;
@@ -1344,7 +1484,12 @@ impl Buffer {
         self.lines = snap.lines;
         self.cursor = self.clamp_pos(snap.cursor);
         self.anchor = snap.anchor;
-        self.extras.clear();
+        self.extras = snap
+            .extras
+            .into_iter()
+            .map(|(a, b)| (self.clamp_pos(a), self.clamp_pos(b)))
+            .collect();
+        self.box_sel = None;
         self.rev += 1;
         self.sync_dirty();
         self.last_kind = None;
@@ -1362,6 +1507,7 @@ impl Buffer {
             lines,
             cursor: self.cursor,
             anchor: self.anchor,
+            extras: self.extras.clone(),
             bytes,
         });
         self.undo_bytes += bytes;
@@ -1374,7 +1520,12 @@ impl Buffer {
         self.lines = snap.lines;
         self.cursor = self.clamp_pos(snap.cursor);
         self.anchor = snap.anchor;
-        self.extras.clear();
+        self.extras = snap
+            .extras
+            .into_iter()
+            .map(|(a, b)| (self.clamp_pos(a), self.clamp_pos(b)))
+            .collect();
+        self.box_sel = None;
         self.rev += 1;
         self.sync_dirty();
         self.last_kind = None;
@@ -1396,6 +1547,8 @@ impl Buffer {
         self.set_lines(text);
         self.cursor = self.clamp_pos(self.cursor);
         self.anchor = None;
+        self.extras.clear();
+        self.box_sel = None;
         self.saved = self.lines.clone();
         self.dirty = false;
         self.rev += 1;
@@ -1411,6 +1564,8 @@ impl Buffer {
         self.set_lines(text);
         self.cursor = self.clamp_pos(self.cursor);
         self.anchor = None;
+        self.extras.clear();
+        self.box_sel = None;
         self.rev += 1;
         self.sync_dirty();
         self.undo_stack.clear();
