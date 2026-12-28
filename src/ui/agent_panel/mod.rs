@@ -336,6 +336,10 @@ pub struct AgentUi {
     /// Saved prompt templates, mirrored to the config dir.
     pub templates: Vec<crate::config::PromptTemplate>,
     pub template_name: String,
+    /// Per-turn checkpoints the transcript can offer as "Revert this turn".
+    pub turn_checkpoints: Vec<crate::checkpoints::TurnCheckpointView>,
+    /// Checkpoint id awaiting the person's confirm click.
+    pub revert_confirm: Option<u64>,
 }
 
 impl AgentUi {
@@ -392,6 +396,137 @@ pub enum AgentAction {
     KeepAllChanges,
     RejectAllChanges,
     OpenFile(String),
+    /// Restore the files a turn changed to their pre-turn content.
+    RevertTurn(u64),
+}
+
+/// The agent actions offered on a text selection in the editor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SelectionAction {
+    Ask,
+    Explain,
+    Fix,
+    SendToChat,
+}
+
+impl SelectionAction {
+    pub const ALL: [SelectionAction; 4] = [
+        SelectionAction::Ask,
+        SelectionAction::Explain,
+        SelectionAction::Fix,
+        SelectionAction::SendToChat,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SelectionAction::Ask => "Ask OxiCode about Selection",
+            SelectionAction::Explain => "Explain Selection",
+            SelectionAction::Fix => "Fix Selection",
+            SelectionAction::SendToChat => "Send Selection to Chat",
+        }
+    }
+
+    /// Explain and Fix send the prompt right away; Ask and Send leave it in
+    /// the composer for the person to finish.
+    pub fn sends_immediately(self) -> bool {
+        matches!(self, SelectionAction::Explain | SelectionAction::Fix)
+    }
+}
+
+/// A selection handed from the editor to the agent panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionRequest {
+    pub action: SelectionAction,
+    /// File path shown in the prompt; `None` for an unsaved buffer.
+    pub path: Option<String>,
+    /// 1-based first and last line of the selection.
+    pub start_line: usize,
+    pub end_line: usize,
+    pub text: String,
+}
+
+/// Fence language for a path's extension, empty when unknown.
+pub fn fence_language(path: Option<&str>) -> String {
+    let ext = path
+        .and_then(|p| p.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "rs" => "rust",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "jsx",
+        "py" | "pyi" => "python",
+        "rb" => "ruby",
+        "go" => "go",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "cpp",
+        "cs" => "csharp",
+        "swift" => "swift",
+        "php" => "php",
+        "lua" => "lua",
+        "sh" | "bash" | "zsh" => "bash",
+        "ps1" => "powershell",
+        "json" => "json",
+        "jsonc" => "jsonc",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "xml" => "xml",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "scss" => "scss",
+        "less" => "less",
+        "md" | "mdx" => "markdown",
+        "sql" => "sql",
+        "vue" => "vue",
+        "svelte" => "svelte",
+        "dart" => "dart",
+        "zig" => "zig",
+        _ => "",
+    }
+    .to_string()
+}
+
+/// The prompt a selection action pre-fills into the composer.
+pub fn selection_prompt(req: &SelectionRequest) -> String {
+    let loc = match (req.action, req.path.as_deref()) {
+        (_, Some(path)) if req.start_line == req.end_line => {
+            format!("{path} (line {})", req.start_line)
+        }
+        (_, Some(path)) => format!("{path} (lines {}-{})", req.start_line, req.end_line),
+        (_, None) if req.start_line == req.end_line => {
+            format!("the untitled buffer (line {})", req.start_line)
+        }
+        (_, None) => format!(
+            "the untitled buffer (lines {}-{})",
+            req.start_line, req.end_line
+        ),
+    };
+    let fence = "```";
+    let lang = fence_language(req.path.as_deref());
+    let code = req.text.trim_end_matches('\n');
+    let block = format!("{fence}{lang}\n{code}\n{fence}");
+    match req.action {
+        SelectionAction::Ask => format!("Question about {loc}:\n\n{block}\n\n"),
+        SelectionAction::SendToChat => format!("From {loc}:\n\n{block}\n\n"),
+        SelectionAction::Explain => format!(
+            "Explain this selection from {loc}:\n\n{block}\n\nExplain what this code does and why."
+        ),
+        SelectionAction::Fix => format!(
+            "Fix this selection from {loc}:\n\n{block}\n\nFind and fix any bugs in this selection."
+        ),
+    }
+}
+
+/// Pre-fill the composer from an editor selection. Explain and Fix also ask
+/// the caller to send it straight away.
+pub fn apply_selection_action(ui: &mut AgentUi, req: &SelectionRequest) -> Option<AgentAction> {
+    ui.composer = selection_prompt(req);
+    ui.focus_composer = true;
+    req.action.sends_immediately().then_some(AgentAction::Send)
 }
 
 #[derive(Clone, Copy)]

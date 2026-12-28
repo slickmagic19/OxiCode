@@ -299,7 +299,24 @@ pub fn body(
                 bottom: card.bottom(),
             });
         } else if msg.is_assistant() {
-            assistant_turn(ui, msg, idx, &plans, state, theme, width, actions);
+            let head = data.messages[..idx]
+                .iter()
+                .rev()
+                .find(|m| m.is_user())
+                .map(|m| crate::checkpoints::prompt_head(&m.plain_text()))
+                .unwrap_or_default();
+            assistant_turn(
+                ui,
+                msg,
+                idx,
+                &plans,
+                &head,
+                data.run == RunStatus::Idle,
+                state,
+                theme,
+                width,
+                actions,
+            );
         }
         if visible {
             prev_visible = true;
@@ -658,11 +675,14 @@ fn flash_card(ui: &mut Ui, card: egui::Rect, idx: usize, state: &mut AgentUi, th
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn assistant_turn(
     ui: &mut Ui,
     msg: &Message,
     idx: usize,
     plans: &[Option<RunPlan>],
+    turn_head: &str,
+    revert_ready: bool,
     state: &mut AgentUi,
     theme: &Theme,
     width: f32,
@@ -794,7 +814,96 @@ fn assistant_turn(
             }
         }
     }
-    let _ = actions;
+    if revert_ready && !turn_head.is_empty() {
+        let ck = state
+            .turn_checkpoints
+            .iter()
+            .rev()
+            .find(|c| !c.files.is_empty() && c.prompt_head == turn_head)
+            .cloned();
+        if let Some(ck) = ck {
+            revert_turn_row(ui, &ck, state, theme, width, actions);
+        }
+    }
+}
+
+/// "Revert this turn" under a finished run, with a confirm step that lists
+/// the files it would restore.
+fn revert_turn_row(
+    ui: &mut Ui,
+    ck: &crate::checkpoints::TurnCheckpointView,
+    state: &mut AgentUi,
+    theme: &Theme,
+    width: f32,
+    actions: &mut Vec<AgentAction>,
+) {
+    ui.add_space(6.0);
+    if state.revert_confirm != Some(ck.id) {
+        let label = if ck.files.len() == 1 {
+            "Revert this turn · 1 file".to_string()
+        } else {
+            format!("Revert this turn · {} files", ck.files.len())
+        };
+        let hint = ck.files.join("\n");
+        let resp = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(14.0), Sense::hover());
+                icons::paint(
+                    ui.painter(),
+                    egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(12.0)),
+                    Icon::Undo,
+                    theme.text_faint,
+                    1.1,
+                );
+                super::style::small_button(ui, &label, theme, true)
+            })
+            .inner
+            .on_hover_text(
+                egui::RichText::new(format!("Restores:\n{hint}"))
+                    .size(11.0)
+                    .color(theme.text_dim),
+            );
+        if resp.clicked() {
+            state.revert_confirm = Some(ck.id);
+        }
+        return;
+    }
+    let count = ck.files.len();
+    egui::Frame::new()
+        .fill(bubble_fill(theme))
+        .stroke(Stroke::new(1.0, bubble_stroke(theme)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width((width - 20.0).max(60.0));
+            let text = if count == 1 {
+                "Restore 1 file to its content before this turn?".to_string()
+            } else {
+                format!("Restore {count} files to their content before this turn?")
+            };
+            ui.label(egui::RichText::new(text).size(12.0).color(theme.text));
+            let mut list: Vec<String> = ck.files.iter().take(4).cloned().collect();
+            if count > 4 {
+                list.push(format!("+{} more", count - 4));
+            }
+            ui.label(
+                egui::RichText::new(list.join("  ·  "))
+                    .size(11.0)
+                    .color(theme.text_dim),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if super::style::small_button(ui, "Revert", theme, true).clicked() {
+                    state.revert_confirm = None;
+                    actions.push(AgentAction::RevertTurn(ck.id));
+                }
+                if super::style::small_button(ui, "Cancel", theme, true).clicked() {
+                    state.revert_confirm = None;
+                }
+            });
+        });
 }
 
 /// Whether `assistant_turn` will paint anything for this message. Folded runs

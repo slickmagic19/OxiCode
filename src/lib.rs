@@ -2,6 +2,7 @@ pub mod agent;
 pub mod api;
 pub mod app;
 pub mod brand;
+pub mod checkpoints;
 pub mod clipboard;
 pub mod config;
 pub mod design;
