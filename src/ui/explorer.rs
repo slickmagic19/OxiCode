@@ -27,6 +27,8 @@ pub struct TreeState {
     pub refresh_token: u64,
     pub open_editors_open: bool,
     pub root_open: bool,
+    /// Whether each extra workspace root is expanded in the tree.
+    pub roots_open: HashMap<PathBuf, bool>,
     /// Last row the person clicked; new entries are created beside it.
     pub selected: Option<PathBuf>,
     /// Position, path and time of the last row click, for click-pair detection
@@ -44,6 +46,7 @@ impl Default for TreeState {
             refresh_token: 0,
             open_editors_open: true,
             root_open: true,
+            roots_open: HashMap::new(),
             selected: None,
             last_click: None,
             dragging: None,
@@ -82,6 +85,8 @@ pub enum FsAction {
     },
     Rename(PathBuf),
     Delete(PathBuf),
+    FileHistory(PathBuf),
+    OpenTrash,
     Duplicate(PathBuf),
     CompareWith(PathBuf),
     Move {
@@ -89,6 +94,10 @@ pub enum FsAction {
         to_dir: PathBuf,
     },
     Reveal(PathBuf),
+    /// Add another root folder to the workspace.
+    AddFolder,
+    /// Close one root folder of a multi-root workspace.
+    RemoveRoot(PathBuf),
     Refresh,
     CollapseAll,
     CloseEditor(PathBuf),
@@ -167,16 +176,44 @@ pub fn show_tree(
     editors: &[EditorRef<'_>],
     new: &mut Option<NewEntry>,
 ) -> TreeOutcome {
+    show_roots(
+        ui,
+        std::slice::from_ref(&root.to_path_buf()),
+        tree,
+        style,
+        editors,
+        new,
+    )
+}
+
+/// The explorer tree for one or more workspace root folders. Each root is its
+/// own collapsible section followed by an "Add Folder" control, and each root
+/// header offers a context menu to add or remove roots.
+pub fn show_roots(
+    ui: &mut Ui,
+    roots: &[PathBuf],
+    tree: &mut TreeState,
+    style: TreeStyle<'_>,
+    editors: &[EditorRef<'_>],
+    new: &mut Option<NewEntry>,
+) -> TreeOutcome {
     let gap = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
-    let out = show_tree_rows(ui, root, tree, style, editors, new);
+    let out = show_roots_rows(ui, roots, tree, style, editors, new);
     ui.spacing_mut().item_spacing.y = gap;
     out
 }
 
-fn show_tree_rows(
+fn root_title(root: &Path) -> String {
+    root.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| root.display().to_string())
+}
+
+fn show_roots_rows(
     ui: &mut Ui,
-    root: &Path,
+    roots: &[PathBuf],
     tree: &mut TreeState,
     style: TreeStyle<'_>,
     editors: &[EditorRef<'_>],
@@ -210,6 +247,10 @@ fn show_tree_rows(
         });
     }
 
+    if roots.is_empty() {
+        return out;
+    }
+    let single = roots.len() == 1;
     let pointer_released = ui.input(|i| i.pointer.any_released());
     let pointer_down = ui.input(|i| i.pointer.any_down());
     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
@@ -217,47 +258,6 @@ fn show_tree_rows(
         tree.dragging = None;
     }
 
-    let title = root
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| root.display().to_string());
-    let header_top = ui.cursor().min.y;
-    if sidebar::section_title(ui, &title, tree.root_open, true, theme) {
-        tree.root_open = !tree.root_open;
-    }
-    let header_bottom = ui.cursor().min.y;
-    let header_rect = egui::Rect::from_min_max(
-        pos2(ui.max_rect().left(), header_top),
-        pos2(ui.max_rect().right(), header_bottom.max(header_top + ROW_H)),
-    );
-    if let (Some(from), Some(pos)) = (tree.dragging.clone(), pointer_pos) {
-        if header_rect.contains(pos) && from != root {
-            ui.painter()
-                .rect_filled(header_rect, CornerRadius::ZERO, theme.accent_soft);
-            ui.painter().rect_stroke(
-                header_rect,
-                CornerRadius::ZERO,
-                Stroke::new(1.0, theme.accent),
-                egui::StrokeKind::Inside,
-            );
-            if pointer_released {
-                tree.dragging = None;
-                out.action = Some(FsAction::Move {
-                    from,
-                    to_dir: root.to_path_buf(),
-                });
-            }
-        }
-    }
-
-    if out.action.is_some() {
-        return out;
-    }
-
-    if !tree.root_open {
-        return out;
-    }
     let dirty: HashSet<&Path> = editors.iter().filter(|e| e.dirty).map(|e| e.path).collect();
     let look = Look {
         theme,
@@ -269,33 +269,161 @@ fn show_tree_rows(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            if let Some(entry) = new.as_mut() {
-                if entry.parent == root {
-                    if let Some(a) = create_row(ui, entry, 0, theme) {
-                        out.create = Some(a);
+            for root in roots {
+                let header_top = ui.cursor().min.y;
+                let open = if single {
+                    tree.root_open
+                } else {
+                    *tree.roots_open.get(root).unwrap_or(&true)
+                };
+                let clicked_section =
+                    sidebar::section_title(ui, &root_title(root), open, true, theme);
+                let header_bottom = ui.cursor().min.y;
+                let header_rect = egui::Rect::from_min_max(
+                    pos2(ui.max_rect().left(), header_top),
+                    pos2(ui.max_rect().right(), header_bottom.max(header_top + ROW_H)),
+                );
+                if let (Some(from), Some(pos)) = (tree.dragging.clone(), pointer_pos) {
+                    if header_rect.contains(pos) && from != *root {
+                        ui.painter().rect_filled(
+                            header_rect,
+                            CornerRadius::ZERO,
+                            theme.accent_soft,
+                        );
+                        ui.painter().rect_stroke(
+                            header_rect,
+                            CornerRadius::ZERO,
+                            Stroke::new(1.0, theme.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                        if pointer_released {
+                            tree.dragging = None;
+                            out.action = Some(FsAction::Move {
+                                from,
+                                to_dir: root.clone(),
+                            });
+                        }
+                    }
+                }
+                if out.action.is_some() {
+                    return;
+                }
+                let header_resp = ui.interact(
+                    header_rect,
+                    ui.scope_id().with(("root-header", root)),
+                    Sense::click(),
+                );
+                if clicked_section || header_resp.clicked() {
+                    if single {
+                        tree.root_open = !tree.root_open;
+                    } else {
+                        tree.roots_open.insert(root.clone(), !open);
+                    }
+                }
+                header_resp.context_menu(|ui| {
+                    ui.set_min_width(196.0);
+                    sidebar::style_menu(ui, theme);
+                    if ui.button("New File").clicked() {
+                        out.action = Some(FsAction::NewEntry {
+                            parent: root.clone(),
+                            is_dir: false,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("New Folder").clicked() {
+                        out.action = Some(FsAction::NewEntry {
+                            parent: root.clone(),
+                            is_dir: true,
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Add Folder…").clicked() {
+                        out.action = Some(FsAction::AddFolder);
+                        ui.close();
+                    }
+                    if !single && ui.button("Remove Root").clicked() {
+                        out.action = Some(FsAction::RemoveRoot(root.clone()));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Collapse Folders in Explorer").clicked() {
+                        out.action = Some(FsAction::CollapseAll);
+                        ui.close();
+                    }
+                    if ui.button("Refresh").clicked() {
+                        out.action = Some(FsAction::Refresh);
+                        ui.close();
+                    }
+                });
+                if out.action.is_some() {
+                    return;
+                }
+                let open_now = if single {
+                    tree.root_open
+                } else {
+                    *tree.roots_open.get(root).unwrap_or(&true)
+                };
+                if !open_now {
+                    continue;
+                }
+                if let Some(entry) = new.as_mut() {
+                    if entry.parent == *root {
+                        if let Some(a) = create_row(ui, entry, 0, theme) {
+                            out.create = Some(a);
+                        }
+                    }
+                }
+                let entries = tree.children_of(root).clone();
+                for entry in entries {
+                    if let Some(a) = show_entry(ui, &entry, 0, tree, look) {
+                        out.action = Some(a);
+                    }
+                    if out.action.is_some() {
+                        return;
+                    }
+                    if entry.is_dir && tree.open.contains(&entry.path) {
+                        walk(ui, &entry.path, 1, tree, look, new, &mut out);
+                    }
+                    if out.action.is_some() {
+                        return;
                     }
                 }
             }
-            let entries = tree.children_of(root).clone();
-            for entry in entries {
-                if let Some(a) = show_entry(ui, &entry, 0, tree, look) {
-                    out.action = Some(a);
+            if out.action.is_none() && out.create.is_none() {
+                let (rect, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+                if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::ZERO, theme.wash(10));
                 }
-                if out.action.is_some() {
-                    return;
-                }
-                if entry.is_dir && tree.open.contains(&entry.path) {
-                    walk(ui, &entry.path, 1, tree, look, new, &mut out);
-                }
-                if out.action.is_some() {
-                    return;
+                icons::paint(
+                    ui.painter(),
+                    egui::Rect::from_center_size(
+                        pos2(rect.left() + sidebar::PAD + 10.0, rect.center().y),
+                        vec2(12.0, 12.0),
+                    ),
+                    Icon::FolderPlus,
+                    theme.text_faint,
+                    1.1,
+                );
+                ui.painter().text(
+                    pos2(rect.left() + sidebar::PAD + 24.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Add Folder",
+                    theme::ui_font(12.0),
+                    theme.text_dim,
+                );
+                if resp.clicked() {
+                    out.action = Some(FsAction::AddFolder);
                 }
             }
             // Context menu for the empty area below the tree.
             let rest = ui.available_rect_before_wrap();
+            let first_root = &roots[0];
             if rest.height() > 8.0 {
                 if let (Some(from), Some(pos)) = (tree.dragging.clone(), pointer_pos) {
-                    if rest.contains(pos) && from != root {
+                    if rest.contains(pos) && from != *first_root {
                         crate::icons::paint(
                             ui.painter(),
                             egui::Rect::from_center_size(rest.center(), vec2(16.0, 16.0)),
@@ -307,7 +435,7 @@ fn show_tree_rows(
                             tree.dragging = None;
                             out.action = Some(FsAction::Move {
                                 from,
-                                to_dir: root.to_path_buf(),
+                                to_dir: first_root.clone(),
                             });
                         }
                     }
@@ -317,19 +445,23 @@ fn show_tree_rows(
                     sidebar::style_menu(ui, theme);
                     if ui.button("New File").clicked() {
                         out.action = Some(FsAction::NewEntry {
-                            parent: root.to_path_buf(),
+                            parent: first_root.clone(),
                             is_dir: false,
                         });
                         ui.close();
                     }
                     if ui.button("New Folder").clicked() {
                         out.action = Some(FsAction::NewEntry {
-                            parent: root.to_path_buf(),
+                            parent: first_root.clone(),
                             is_dir: true,
                         });
                         ui.close();
                     }
                     ui.separator();
+                    if ui.button("Add Folder…").clicked() {
+                        out.action = Some(FsAction::AddFolder);
+                        ui.close();
+                    }
                     if ui.button("Collapse Folders in Explorer").clicked() {
                         out.action = Some(FsAction::CollapseAll);
                         ui.close();
@@ -662,7 +794,11 @@ fn show_entry(
             out = Some(FsAction::CompareWith(entry.path.clone()));
             ui.close();
         }
-        if ui.button("Delete").clicked() {
+        if !entry.is_dir && ui.button("File History…").clicked() {
+            out = Some(FsAction::FileHistory(entry.path.clone()));
+            ui.close();
+        }
+        if ui.button("Move to Trash").clicked() {
             out = Some(FsAction::Delete(entry.path.clone()));
             ui.close();
         }
@@ -682,6 +818,10 @@ fn show_entry(
         }
         if ui.button("Refresh").clicked() {
             out = Some(FsAction::Refresh);
+            ui.close();
+        }
+        if ui.button("Open Trash…").clicked() {
+            out = Some(FsAction::OpenTrash);
             ui.close();
         }
     });
@@ -868,6 +1008,17 @@ pub fn show_search(
     root: Option<&Path>,
     theme: &Theme,
 ) -> SearchOutcome {
+    let roots: Vec<PathBuf> = root.map(|r| vec![r.to_path_buf()]).unwrap_or_default();
+    show_search_roots(ui, state, &roots, theme)
+}
+
+/// Workspace search view for one or more root folders.
+pub fn show_search_roots(
+    ui: &mut Ui,
+    state: &mut SearchState,
+    roots: &[PathBuf],
+    theme: &Theme,
+) -> SearchOutcome {
     let mut out = SearchOutcome {
         run: false,
         open: None,
@@ -875,7 +1026,7 @@ pub fn show_search(
         apply: false,
     };
 
-    let edit = search_field(ui, state, root.is_some(), theme);
+    let edit = search_field(ui, state, !roots.is_empty(), theme);
     if edit.run {
         out.run = true;
     }
@@ -910,7 +1061,7 @@ pub fn show_search(
     if !state.searched {
         sidebar::empty_near(
             ui,
-            if root.is_some() {
+            if !roots.is_empty() {
                 "Search across the workspace"
             } else {
                 "Open a folder to search"

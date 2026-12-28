@@ -101,8 +101,92 @@ pub fn write_text(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-/// Flatten a workspace into relative file paths for quick-open.
-pub fn index_files(root: &Path, max: usize) -> Vec<String> {
+/// Case-insensitive glob match where `*` matches any run of characters
+/// (including path separators) and `?` matches one character.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn clean_pattern(pattern: &str) -> String {
+    let mut p = pattern.trim().replace('\\', "/");
+    while p.starts_with("./") {
+        p = p[2..].to_string();
+    }
+    if let Some(rest) = p.strip_prefix('/') {
+        p = rest.to_string();
+    }
+    if p.ends_with('/') {
+        p.pop();
+    }
+    p
+}
+
+/// Whether a workspace-relative path is hidden by the exclude patterns.
+/// Patterns without a slash match any single path component (`node_modules`,
+/// `*.min.js`); patterns with a slash match the whole relative path
+/// (`dist/*`), and a trailing `/*` also hides the folder itself.
+pub fn is_excluded(rel_path: &str, is_dir: bool, patterns: &[String]) -> bool {
+    let rel = rel_path.replace('\\', "/");
+    let rel = rel.trim_start_matches("./").trim_end_matches('/');
+    if rel.is_empty() {
+        return false;
+    }
+    for raw in patterns {
+        let pat = clean_pattern(raw);
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.contains('/') {
+            if glob_match(&pat, rel) {
+                return true;
+            }
+            if is_dir {
+                if let Some(prefix) = pat.strip_suffix('*') {
+                    let dir_only = prefix.trim_end_matches('/');
+                    if !dir_only.is_empty() && glob_match(dir_only, rel) {
+                        return true;
+                    }
+                }
+                if let Some(prefix) = pat.strip_suffix("/*") {
+                    if glob_match(prefix, rel) {
+                        return true;
+                    }
+                }
+            }
+        } else if rel.split('/').any(|part| glob_match(&pat, part)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Flatten a workspace into relative file paths for quick-open, skipping
+/// anything matched by the exclude patterns.
+pub fn index_files_with(root: &Path, max: usize, excludes: &[String]) -> Vec<String> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -117,16 +201,54 @@ pub fn index_files(root: &Path, max: usize) -> Vec<String> {
             let name = item.file_name().to_string_lossy().to_string();
             let Ok(meta) = item.metadata() else { continue };
             if meta.is_dir() {
-                if !is_ignored_dir(&name) && !name.starts_with(".git") {
+                let rel = path
+                    .strip_prefix(root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if !is_ignored_dir(&name)
+                    && !name.starts_with(".git")
+                    && !is_excluded(&rel, true, excludes)
+                {
                     stack.push(path);
                 }
             } else if meta.is_file() {
                 if let Ok(rel) = path.strip_prefix(root) {
-                    files.push(rel.to_string_lossy().replace('\\', "/"));
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    if !is_excluded(&rel, false, excludes) {
+                        files.push(rel);
+                    }
                 }
                 if files.len() >= max {
                     break;
                 }
+            }
+        }
+    }
+    files.sort_by_key(|a| a.to_lowercase());
+    files
+}
+
+/// Flatten a workspace into relative file paths for quick-open.
+pub fn index_files(root: &Path, max: usize) -> Vec<String> {
+    index_files_with(root, max, &[])
+}
+
+/// Flatten several workspace roots into one quick-open list. Entries under the
+/// first root stay relative; later roots contribute absolute paths, which
+/// `Path::join` accepts as-is.
+pub fn index_roots(roots: &[PathBuf], max: usize, excludes: &[String]) -> Vec<String> {
+    let mut files = Vec::new();
+    for (i, root) in roots.iter().enumerate() {
+        if files.len() >= max {
+            break;
+        }
+        let rels = index_files_with(root, max - files.len(), excludes);
+        for rel in rels {
+            if i == 0 {
+                files.push(rel);
+            } else {
+                let abs = root.join(&rel);
+                files.push(abs.to_string_lossy().replace('\\', "/"));
             }
         }
     }
@@ -153,8 +275,31 @@ pub fn search_files(
     regex: bool,
     max_hits: usize,
 ) -> Vec<SearchHit> {
+    search_files_in(
+        std::slice::from_ref(&root.to_path_buf()),
+        query,
+        case_sensitive,
+        whole_word,
+        regex,
+        max_hits,
+        &[],
+    )
+}
+
+/// Search one or more workspace roots, skipping files and folders matched by
+/// the exclude patterns. Each hit's `rel` is relative to its own root, prefixed
+/// with the root folder name when several roots are searched.
+pub fn search_files_in(
+    roots: &[PathBuf],
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+    max_hits: usize,
+    excludes: &[String],
+) -> Vec<SearchHit> {
     let mut hits = Vec::new();
-    if query.is_empty() {
+    if query.is_empty() || roots.is_empty() {
         return hits;
     }
     let re = if regex {
@@ -168,12 +313,41 @@ pub fn search_files(
     } else {
         None
     };
-    let index = index_files(root, MAX_INDEX_FILES);
-    for rel in index {
+    let multi = roots.len() > 1;
+    let index = index_roots(roots, MAX_INDEX_FILES, excludes);
+    let first = &roots[0];
+    for entry in index {
         if hits.len() >= max_hits {
             break;
         }
-        let path = root.join(&rel);
+        let (path, rel) = if Path::new(&entry).is_absolute() {
+            let abs = PathBuf::from(&entry);
+            let rel = roots
+                .iter()
+                .find_map(|root| abs.strip_prefix(root).ok().map(|r| (root, r)))
+                .map(|(root, r)| {
+                    let base = r.to_string_lossy().replace('\\', "/");
+                    if multi {
+                        let label = root
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        format!("{label}/{base}")
+                    } else {
+                        base
+                    }
+                })
+                .unwrap_or_else(|| entry.replace('\\', "/"));
+            (abs, rel)
+        } else if multi {
+            let label = first
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            (first.join(&entry), format!("{label}/{entry}"))
+        } else {
+            (first.join(&entry), entry.clone())
+        };
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
@@ -537,11 +711,12 @@ struct PlannedEdit {
     count: usize,
 }
 
-fn plan_replacements(
+fn plan_replacements_with(
     root: &Path,
     query: &str,
     replacement: &str,
     opts: ReplaceOptions,
+    excludes: &[String],
 ) -> (Vec<PlannedEdit>, Vec<String>) {
     let mut edits = Vec::new();
     let mut errors = Vec::new();
@@ -559,7 +734,7 @@ fn plan_replacements(
     } else {
         None
     };
-    for rel in index_files(root, MAX_INDEX_FILES) {
+    for rel in index_files_with(root, MAX_INDEX_FILES, excludes) {
         let path = root.join(&rel);
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
@@ -601,7 +776,17 @@ pub fn preview_replace(
     replacement: &str,
     opts: ReplaceOptions,
 ) -> ReplacePreview {
-    let (edits, errors) = plan_replacements(root, query, replacement, opts);
+    preview_replace_with(root, query, replacement, opts, &[])
+}
+
+fn preview_replace_with(
+    root: &Path,
+    query: &str,
+    replacement: &str,
+    opts: ReplaceOptions,
+    excludes: &[String],
+) -> ReplacePreview {
+    let (edits, errors) = plan_replacements_with(root, query, replacement, opts, excludes);
     let mut files = Vec::with_capacity(edits.len());
     let mut replacements = 0usize;
     for edit in edits {
@@ -620,6 +805,24 @@ pub fn preview_replace(
     }
 }
 
+/// Confirmation preview across every workspace root, honouring excludes.
+pub fn preview_replace_in(
+    roots: &[PathBuf],
+    query: &str,
+    replacement: &str,
+    opts: ReplaceOptions,
+    excludes: &[String],
+) -> ReplacePreview {
+    let mut out = ReplacePreview::default();
+    for root in roots {
+        let preview = preview_replace_with(root, query, replacement, opts, excludes);
+        out.files.extend(preview.files);
+        out.replacements += preview.replacements;
+        out.errors.extend(preview.errors);
+    }
+    out
+}
+
 /// Replace every match across the workspace's text files. Skips ignored
 /// directories, binary files and files over [`MAX_SEARCH_BYTES`], and writes
 /// each changed file back as UTF-8 with its original line endings.
@@ -629,7 +832,17 @@ pub fn replace_in_files(
     replacement: &str,
     opts: ReplaceOptions,
 ) -> ReplaceReport {
-    let (edits, mut errors) = plan_replacements(root, query, replacement, opts);
+    replace_in_files_with(root, query, replacement, opts, &[])
+}
+
+fn replace_in_files_with(
+    root: &Path,
+    query: &str,
+    replacement: &str,
+    opts: ReplaceOptions,
+    excludes: &[String],
+) -> ReplaceReport {
+    let (edits, mut errors) = plan_replacements_with(root, query, replacement, opts, excludes);
     let mut per_file = Vec::with_capacity(edits.len());
     let mut replacements = 0usize;
     for edit in edits {
@@ -647,6 +860,25 @@ pub fn replace_in_files(
         per_file,
         errors,
     }
+}
+
+/// Replace every match across every workspace root, honouring excludes.
+pub fn replace_in_files_in(
+    roots: &[PathBuf],
+    query: &str,
+    replacement: &str,
+    opts: ReplaceOptions,
+    excludes: &[String],
+) -> ReplaceReport {
+    let mut out = ReplaceReport::default();
+    for root in roots {
+        let report = replace_in_files_with(root, query, replacement, opts, excludes);
+        out.files_changed += report.files_changed;
+        out.replacements += report.replacements;
+        out.per_file.extend(report.per_file);
+        out.errors.extend(report.errors);
+    }
+    out
 }
 
 /// Create an empty file or folder, refusing to overwrite.
@@ -691,6 +923,13 @@ pub fn delete_entry(root: &Path, path: &Path) -> Result<(), String> {
     } else {
         std::fs::remove_file(path).map_err(|e| format!("Delete failed: {e}"))
     }
+}
+
+/// Move a file or folder inside the workspace to the local trash, where it can
+/// be restored from the Trash view.
+pub fn trash_entry(root: &Path, path: &Path) -> Result<crate::trash::TrashItem, String> {
+    guard_inside(root, path)?;
+    crate::trash::move_to_trash(path)
 }
 
 /// Where `from` lands when moved into `to_dir`, refusing moves outside the

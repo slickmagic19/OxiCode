@@ -6,7 +6,7 @@
 use crate::lang::{self, Lang};
 use crate::ui::palette::{self, OutlineSymbol, SymbolKind};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Files larger than this are treated as data, not source.
 pub const MAX_FILE_BYTES: u64 = 400_000;
@@ -96,6 +96,35 @@ impl SymbolIndex {
                 continue;
             };
             index.insert_text(&rel, &text);
+        }
+        index
+    }
+
+    /// Build the cache across several workspace roots, skipping paths matched
+    /// by the exclude patterns. Files under the first root keep relative keys;
+    /// later roots use their absolute path as the key.
+    pub fn build_roots(roots: &[PathBuf], excludes: &[String]) -> Self {
+        let mut index = SymbolIndex::default();
+        for (i, root) in roots.iter().enumerate() {
+            for rel in walk_source_files(root, MAX_FILES) {
+                if index.total >= MAX_SYMBOLS {
+                    break;
+                }
+                if crate::fs_ops::is_excluded(&rel, false, excludes) {
+                    continue;
+                }
+                let path = root.join(&rel);
+                let Some(text) = read_source_text(&path) else {
+                    index.skipped += 1;
+                    continue;
+                };
+                let key = if i == 0 {
+                    rel
+                } else {
+                    path.to_string_lossy().replace('\\', "/")
+                };
+                index.insert_text(&key, &text);
+            }
         }
         index
     }

@@ -415,6 +415,12 @@ pub struct ViewState {
     pub want_focus: bool,
     /// Whether this editor held the keyboard on the last frame it drew.
     pub keyboard: bool,
+    /// Live snippet being filled in with Tab stops, while the caret is inside it.
+    pub snippet: Option<crate::snippets::Session>,
+    /// Inline picker for a typed prefix that matches more than one snippet.
+    pub snippet_picker: Option<crate::snippets::Picker>,
+    /// Inline AI suggestion painted after the caret, not yet in the buffer.
+    pub ghost: crate::completion::GhostText,
 }
 
 impl Default for ViewState {
@@ -455,11 +461,23 @@ impl Default for ViewState {
             wrap_affinity: false,
             want_focus: false,
             keyboard: false,
+            snippet: None,
+            snippet_picker: None,
+            ghost: crate::completion::GhostText::default(),
         }
     }
 }
 
 impl ViewState {
+    /// Insert a snippet at the caret (or over the selection), indented to its
+    /// line, and start filling in its first placeholder. Used by the Insert
+    /// Snippet palette; Tab expansion goes through the same path.
+    pub fn insert_snippet(&mut self, buffer: &mut Buffer, snippet: &crate::snippets::Snippet) {
+        let (start, end) = buffer.selection().unwrap_or((buffer.cursor, buffer.cursor));
+        expand_snippet(buffer, self, snippet, start, end);
+        self.want_focus = true;
+    }
+
     /// Forget the column a vertical move was aiming at, and the row side the
     /// caret was drawn on at a wrap break.
     fn drop_goal(&mut self) {
@@ -896,6 +914,9 @@ pub struct EditorOutput {
     pub selection_action: Option<crate::ui::agent_panel::SelectionAction>,
     /// 0-based line of the test whose gutter play marker was clicked.
     pub run_test: Option<usize>,
+    /// The ghost suggestion was accepted, dismissed or invalidated this frame;
+    /// the app cancels any in-flight completion request.
+    pub ghost_done: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -909,6 +930,8 @@ pub enum EditorCommand {
     ToggleTerminal,
     /// Ctrl+click on a name: jump to where it is defined.
     GotoDefinition,
+    /// Open the Insert Snippet palette for this file's language.
+    InsertSnippet,
 }
 
 pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle) -> EditorOutput {
@@ -920,6 +943,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         command: None,
         selection_action: None,
         run_test: None,
+        ghost_done: false,
     };
     let font = theme::mono_font(style.font_size);
     let (row_h, char_w) = ui
@@ -1419,6 +1443,11 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 ui.close();
             }
             crate::ui::menu_gap(ui);
+            if crate::ui::menu_item(ui, theme, "Insert Snippet…", "", true) {
+                out.command = Some(EditorCommand::InsertSnippet);
+                ui.close();
+            }
+            crate::ui::menu_gap(ui);
             if crate::ui::menu_item(ui, theme, "Toggle Terminal", "Ctrl+J", true) {
                 out.command = Some(EditorCommand::ToggleTerminal);
                 ui.close();
@@ -1430,6 +1459,51 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         });
 
         view.folds.ensure(buffer);
+
+        // Ghost-text suggestion: Tab accepts it, Esc dismisses it, and any
+        // other typing or caret movement discards it before normal handling.
+        {
+            let caret = crate::completion::Caret::of(buffer);
+            if view.ghost.visible() && !view.ghost.matches(caret) {
+                view.ghost.clear();
+                out.ghost_done = true;
+            }
+            if focused && view.ghost.matches(caret) {
+                // Snippet Tab work (advancing a live snippet, expanding a typed
+                // prefix) comes ahead of accepting the ghost suggestion.
+                let snippet_tab = tab_has_snippet_work(buffer, view);
+                let accept = !snippet_tab
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
+                if accept {
+                    view.drop_goal();
+                    view.ghost.accept(buffer);
+                    view.last_input = now;
+                    view.wrap_affinity = false;
+                    out.ghost_done = true;
+                } else {
+                    let escape =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+                    if escape {
+                        view.ghost.clear();
+                        out.ghost_done = true;
+                    } else {
+                        let other = ui.input(|i| {
+                            i.events.iter().any(|e| match e {
+                                egui::Event::Text(t) => !t.is_empty(),
+                                egui::Event::Key {
+                                    pressed: true, key, ..
+                                } => !matches!(key, Key::Tab | Key::Escape),
+                                _ => false,
+                            })
+                        });
+                        if other {
+                            view.ghost.clear();
+                            out.ghost_done = true;
+                        }
+                    }
+                }
+            }
+        }
 
         if focused {
             handle_keys(
@@ -1450,6 +1524,8 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 },
             );
         }
+        // A click or a jump outside a live snippet's current stop ends it.
+        sync_snippet_state(buffer, view);
 
         // A folded block that holds the caret or a find match opens itself, the
         // way VS Code reveals what you are working on.
@@ -1544,6 +1620,10 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         find_matches(buffer, view);
         view.ensure_depths(buffer);
 
+        let ghost_paint = view
+            .ghost
+            .matches(crate::completion::Caret::of(buffer))
+            .then_some((view.ghost.text.as_str(), view.ghost.anchor));
         paint_editor(
             ui,
             rect,
@@ -1561,6 +1641,17 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             wrap.as_ref(),
             wrap_w,
             &test_fns,
+            ghost_paint.map(|(t, c)| (t, Pos::new(c.line, c.col))),
+        );
+        snippet_picker_popup(
+            ui,
+            buffer,
+            view,
+            theme,
+            text_rect,
+            char_w,
+            row_h,
+            wrap.as_ref(),
         );
         view.wrap_layout = wrap;
 
@@ -1664,11 +1755,12 @@ fn paint_editor(
     wrap: Option<&WrapLayout>,
     wrap_w: f32,
     test_fns: &[crate::test_runner::TestFn],
+    ghost: Option<(&str, Pos)>,
 ) {
     if let Some(wrap) = wrap {
         paint_wrapped(
             ui, rect, text_rect, buffer, spans, view, theme, style, font, wrap, wrap_w, char_w,
-            focused, now, &test_fns,
+            focused, now, &test_fns, ghost,
         );
         return;
     }
@@ -2099,6 +2191,29 @@ fn paint_editor(
         );
     }
 
+    // Ghost-text suggestion in faint grey after the caret, on successive rows
+    // for a multi-line continuation.
+    if let Some((ghost_text, at)) = ghost {
+        let base_row = folds.row_of(at.line.min(buffer.line_count().saturating_sub(1)));
+        let chars = buffer.line_chars(at.line.min(buffer.line_count().saturating_sub(1)));
+        let map = char_map(&chars, 4);
+        let x0 = text_rect.left() + map[at.col.min(chars.len())] as f32 * char_w - view.scroll_x;
+        for (i, gl) in ghost_text.split('\n').enumerate() {
+            let cy = row_y(base_row + i);
+            if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
+                continue;
+            }
+            let x = if i == 0 {
+                x0
+            } else {
+                text_rect.left() - view.scroll_x
+            };
+            let galley =
+                text_painter.layout_no_wrap(gl.to_string(), font.clone(), theme.text_faint);
+            text_painter.galley(pos2(x, cy), galley, theme.text_faint);
+        }
+    }
+
     // Caret.
     if focused {
         let blink = caret_visible(now, view.last_input);
@@ -2224,6 +2339,7 @@ fn paint_wrapped(
     focused: bool,
     now: f64,
     test_fns: &[crate::test_runner::TestFn],
+    ghost: Option<(&str, Pos)>,
 ) {
     if wrap.tops.is_empty() {
         return;
@@ -2542,6 +2658,39 @@ fn paint_wrapped(
                     pos2(text_rect.left(), rect.bottom()),
                 ))
                 .galley(pos, galley, color);
+        }
+    }
+
+    // Ghost-text suggestion on the wrapped geometry, after the caret.
+    if let Some((ghost_text, at)) = ghost {
+        let line = at.line.min(buffer.line_count().saturating_sub(1));
+        if !view.folds.hidden(line) {
+            let galley = line_galley(
+                ui.ctx(),
+                buffer,
+                spans,
+                line,
+                theme,
+                font,
+                row_h,
+                wrap_w,
+                char_w,
+            );
+            let chars = buffer.line_chars(line);
+            let map = char_map(&chars, 4);
+            let idx = map[at.col.min(chars.len())];
+            let r = galley.pos_from_cursor(egui::text::CCursor {
+                index: idx.into(),
+                prefer_next_row: view.wrap_affinity,
+            });
+            let base_y = top_of(line) + r.min.y;
+            let base_x = text_rect.left() + r.min.x;
+            for (i, gl) in ghost_text.split('\n').enumerate() {
+                let y = base_y + i as f32 * row_h;
+                let x = if i == 0 { base_x } else { text_rect.left() };
+                let g = text_painter.layout_no_wrap(gl.to_string(), font.clone(), theme.text_faint);
+                text_painter.galley(pos2(x, y), g, theme.text_faint);
+            }
         }
     }
 
@@ -3091,9 +3240,13 @@ fn handle_keys(
     let page = ((view_h / row_h) as usize).saturating_sub(1).max(1);
     let mut touched = false;
     for ev in events {
+        // While a snippet is being filled in, keep the text as it was so the
+        // edit this event makes can carry the snippet's Tab stops along.
+        let snippet_before = view.snippet.as_ref().map(|_| buffer.text());
         match ev {
             Event::Text(text) => {
                 if !text.is_empty() {
+                    view.snippet_picker = None;
                     view.drop_goal();
                     if buffer.has_box_sel() {
                         buffer.box_insert(&text);
@@ -3112,6 +3265,7 @@ fn handle_keys(
                 }
             }
             Event::Paste(text) => {
+                view.snippet_picker = None;
                 view.drop_goal();
                 if buffer.has_box_sel() {
                     buffer.box_insert(&text);
@@ -3155,6 +3309,57 @@ fn handle_keys(
                     buffer.clear_extras();
                 }
                 match key {
+                    Key::ArrowDown if view.snippet_picker.is_some() => {
+                        if let Some(picker) = view.snippet_picker.as_mut() {
+                            picker.cycle(true);
+                        }
+                        touched = true;
+                    }
+                    Key::ArrowUp if view.snippet_picker.is_some() => {
+                        if let Some(picker) = view.snippet_picker.as_mut() {
+                            picker.cycle(false);
+                        }
+                        touched = true;
+                    }
+                    Key::Enter | Key::Tab if view.snippet_picker.is_some() && !shift => {
+                        accept_snippet_picker(buffer, view);
+                        touched = true;
+                    }
+                    Key::Escape if view.snippet_picker.is_some() => {
+                        view.snippet_picker = None;
+                        touched = true;
+                    }
+                    Key::Tab if view.snippet.is_some() => {
+                        if shift {
+                            if let Some(session) = view.snippet.as_mut() {
+                                if session.retreat() {
+                                    select_snippet_stop(buffer, session);
+                                }
+                            }
+                        } else {
+                            let moved = if let Some(session) = view.snippet.as_mut() {
+                                if session.advance() {
+                                    select_snippet_stop(buffer, session);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if !moved {
+                                // Tab on the final stop leaves snippet mode.
+                                view.snippet = None;
+                                buffer.anchor = None;
+                            }
+                        }
+                        touched = true;
+                    }
+                    Key::Escape if view.snippet.is_some() => {
+                        view.snippet = None;
+                        buffer.anchor = None;
+                        touched = true;
+                    }
                     Key::ArrowUp if cmd && alt => {
                         buffer.add_caret_line(false);
                         touched = true;
@@ -3226,7 +3431,7 @@ fn handle_keys(
                     Key::Tab => {
                         if shift {
                             buffer.outdent();
-                        } else {
+                        } else if !tab_expand_snippet(buffer, view) {
                             buffer.indent();
                         }
                         touched = true;
@@ -3473,9 +3678,281 @@ fn handle_keys(
             }
             _ => {}
         }
+        if let Some(before) = snippet_before {
+            sync_snippet_after(buffer, view, &before);
+        }
     }
     if touched {
         view.last_input = ui.input(|i| i.time);
+    }
+}
+
+/// The identifier right before the caret, with where it starts on its line.
+fn word_before_caret(buffer: &Buffer) -> (Pos, String) {
+    let cursor = buffer.cursor;
+    let chars = buffer.line_chars(cursor.line);
+    let end = cursor.col.min(chars.len());
+    let mut start = end;
+    while start > 0 && (chars[start - 1].is_alphanumeric() || chars[start - 1] == '_') {
+        start -= 1;
+    }
+    let word: String = chars[start..end].iter().collect();
+    (Pos::new(cursor.line, start), word)
+}
+
+/// Whether Tab has snippet work to do: a live snippet, an open picker, or a
+/// typed prefix that matches one. Keeps snippet Tab ahead of ghost accept.
+fn tab_has_snippet_work(buffer: &Buffer, view: &ViewState) -> bool {
+    if view.snippet.is_some() || view.snippet_picker.is_some() {
+        return true;
+    }
+    if buffer.has_selection() || buffer.multi() || buffer.has_box_sel() {
+        return false;
+    }
+    let (_, word) = word_before_caret(buffer);
+    if word.is_empty() {
+        return false;
+    }
+    let all = crate::snippets::active_for(buffer.lang);
+    all.iter().any(|s| {
+        s.prefix == word || (word.chars().count() >= 2 && s.prefix.starts_with(&word))
+    })
+}
+
+/// Tab with no plain indentation to do: expand the snippet whose prefix was
+/// just typed, or open the picker when more than one matches. False keeps the
+/// usual indentation.
+fn tab_expand_snippet(buffer: &mut Buffer, view: &mut ViewState) -> bool {
+    if buffer.has_selection() || buffer.multi() || buffer.has_box_sel() {
+        return false;
+    }
+    let cursor = buffer.cursor;
+    let (start, word) = word_before_caret(buffer);
+    if word.is_empty() {
+        return false;
+    }
+    let all = crate::snippets::active_for(buffer.lang);
+    let exact: Vec<crate::snippets::Snippet> =
+        all.iter().filter(|s| s.prefix == word).cloned().collect();
+    let candidates = if !exact.is_empty() {
+        exact
+    } else if word.chars().count() >= 2 {
+        all.iter()
+            .filter(|s| s.prefix.starts_with(&word))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    match candidates.len() {
+        0 => false,
+        1 => {
+            expand_snippet(buffer, view, &candidates[0], start, cursor);
+            true
+        }
+        _ => {
+            view.snippet_picker = Some(crate::snippets::Picker {
+                line: cursor.line,
+                start: start.col,
+                end: cursor.col,
+                items: candidates,
+                selected: 0,
+            });
+            true
+        }
+    }
+}
+
+/// Replace the text between `start` and `end` with `snippet`'s body, indented
+/// to the line's leading whitespace, and land the caret on its first stop.
+fn expand_snippet(
+    buffer: &mut Buffer,
+    view: &mut ViewState,
+    snippet: &crate::snippets::Snippet,
+    start: Pos,
+    end: Pos,
+) {
+    let base = crate::snippets::flat_offset(buffer, start);
+    let indent: String = buffer
+        .line(start.line)
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let unit = buffer.indent_unit.clone();
+    let expansion = crate::snippets::expand(&snippet.body, &indent, &unit);
+    buffer.anchor = Some(start);
+    buffer.cursor = end;
+    buffer.insert_text(&expansion.text);
+    let stops = expansion
+        .stops
+        .iter()
+        .map(|(s, e)| (base + s, base + e))
+        .collect();
+    let session = crate::snippets::Session::new(snippet.prefix.clone(), stops);
+    select_snippet_stop(buffer, &session);
+    view.snippet = Some(session);
+    view.snippet_picker = None;
+}
+
+/// Put the caret (and the selection) on the session's current placeholder so
+/// typing replaces its default text.
+fn select_snippet_stop(buffer: &mut Buffer, session: &crate::snippets::Session) {
+    let (s, e) = session.active();
+    let sp = crate::snippets::pos_of_offset(buffer, s);
+    let ep = crate::snippets::pos_of_offset(buffer, e);
+    buffer.cursor = ep;
+    buffer.anchor = if sp == ep { None } else { Some(sp) };
+}
+
+fn accept_snippet_picker(buffer: &mut Buffer, view: &mut ViewState) {
+    let Some(picker) = view.snippet_picker.take() else {
+        return;
+    };
+    if buffer.cursor != Pos::new(picker.line, picker.end) {
+        return;
+    }
+    let Some(item) = picker.chosen().cloned() else {
+        return;
+    };
+    expand_snippet(
+        buffer,
+        view,
+        &item,
+        Pos::new(picker.line, picker.start),
+        Pos::new(picker.line, picker.end),
+    );
+}
+
+/// Follow an edit the key handler just made so the snippet's stops stay on
+/// their text, and leave snippet mode once the caret wanders off its stop.
+fn sync_snippet_after(buffer: &Buffer, view: &mut ViewState, before: &str) {
+    if let Some(session) = view.snippet.as_mut() {
+        let after = buffer.text();
+        if after != before {
+            let (at, del, ins) = crate::snippets::diff(before, &after);
+            session.apply_edit(at, del, ins);
+        }
+    }
+    sync_snippet_state(buffer, view);
+}
+
+fn sync_snippet_state(buffer: &Buffer, view: &mut ViewState) {
+    if let Some(picker) = &view.snippet_picker {
+        if buffer.cursor != Pos::new(picker.line, picker.end) {
+            view.snippet_picker = None;
+        }
+    }
+    let keep = match &view.snippet {
+        Some(session) => {
+            let cur = crate::snippets::flat_offset(buffer, buffer.cursor);
+            let anchor = buffer
+                .anchor
+                .map(|a| crate::snippets::flat_offset(buffer, a));
+            session.contains(cur, anchor)
+        }
+        None => true,
+    };
+    if !keep {
+        view.snippet = None;
+    }
+}
+
+/// The small list of matching snippets shown under the caret when a typed
+/// prefix is ambiguous.
+#[allow(clippy::too_many_arguments)]
+fn snippet_picker_popup(
+    ui: &Ui,
+    buffer: &mut Buffer,
+    view: &mut ViewState,
+    theme: &Theme,
+    text_rect: Rect,
+    char_w: f32,
+    row_h: f32,
+    wrap: Option<&WrapLayout>,
+) {
+    let Some(mut picker) = view.snippet_picker.clone() else {
+        return;
+    };
+    if picker.items.is_empty() {
+        return;
+    }
+    let cursor = buffer.cursor;
+    let y = match wrap {
+        Some(w) => {
+            let top = w.tops.get(cursor.line).copied().unwrap_or(0.0);
+            text_rect.top() + top + row_h - view.scroll_y
+        }
+        None => {
+            text_rect.top() + (view.folds.row_of(cursor.line) + 1) as f32 * row_h - view.scroll_y
+        }
+    };
+    let x = text_rect.left() + (cursor.col as f32 * char_w - view.scroll_x).max(0.0);
+    let x = x.clamp(
+        text_rect.left(),
+        (text_rect.right() - 280.0).max(text_rect.left()),
+    );
+    let y = y.clamp(
+        text_rect.top(),
+        (text_rect.bottom() - 30.0).max(text_rect.top()),
+    );
+    let mut accept = false;
+    egui::Area::new(egui::Id::unique("snippet-picker"))
+        .order(crate::ui::MODAL_ORDER)
+        .fixed_pos(pos2(x, y))
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(theme.surface)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(theme::space::RADIUS_S))
+                .inner_margin(Margin::symmetric(4, 4))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 8],
+                    blur: 24,
+                    spread: 0,
+                    color: Color32::from_black_alpha(160),
+                })
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+                    for (idx, item) in picker.items.iter().enumerate() {
+                        let selected = idx == picker.selected;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(248.0, 24.0), Sense::click());
+                        if selected || resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(theme::space::RADIUS_S),
+                                theme.surface_hi,
+                            );
+                        }
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect.shrink2(vec2(8.0, 2.0)))
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        );
+                        child.label(
+                            RichText::new(&item.prefix)
+                                .monospace()
+                                .size(11.5)
+                                .color(if selected { theme.accent } else { theme.text }),
+                        );
+                        child.add_space(6.0);
+                        let label = if item.description.is_empty() {
+                            item.name.as_str()
+                        } else {
+                            item.description.as_str()
+                        };
+                        child.label(RichText::new(label).size(11.0).color(theme.text_faint));
+                        if resp.clicked() {
+                            picker.selected = idx;
+                            accept = true;
+                        }
+                    }
+                });
+        });
+    if accept {
+        view.snippet_picker = Some(picker);
+        accept_snippet_picker(buffer, view);
     }
 }
 
@@ -4177,6 +4654,7 @@ target column",
             command: None,
             selection_action: None,
             run_test: None,
+            ghost_done: false,
         };
         let mut frame = ctx.run_ui(raw(events), |ui| {
             handle_keys(
@@ -4347,6 +4825,172 @@ target column",
             file.view.keyboard,
             "Tab moved the focus out of the editor instead of indenting"
         );
+    }
+
+    #[test]
+    fn typing_fn_and_tab_inserts_a_rust_fn_snippet() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("main.rs")),
+            "",
+        ));
+        file.view.want_focus = true;
+        draw(&ctx, &mut file, Vec::new());
+        draw(&ctx, &mut file, vec![egui::Event::Text("fn".into())]);
+        assert_eq!(file.buffer.line(0), "fn");
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Tab, false)]);
+        let text = file.buffer.text();
+        assert_eq!(text, "fn name(args) {\n    \n}");
+        assert!(file.view.snippet.is_some(), "snippet mode is live");
+        assert_eq!(file.buffer.selected_text(), "name");
+        assert_eq!(file.buffer.cursor, Pos::new(0, 7));
+
+        // Typing replaces the selected placeholder.
+        draw(&ctx, &mut file, vec![egui::Event::Text("run".into())]);
+        assert_eq!(file.buffer.line(0), "fn run(args) {");
+
+        // Tab walks to the next placeholder, then to the final caret, then out.
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Tab, false)]);
+        assert_eq!(file.buffer.selected_text(), "args");
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Tab, false)]);
+        assert_eq!(file.buffer.selected_text(), "");
+        assert_eq!(file.buffer.cursor, Pos::new(1, 4));
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Tab, false)]);
+        assert!(file.view.snippet.is_none(), "Tab on $0 leaves snippet mode");
+    }
+
+    #[test]
+    fn snippet_expansion_indents_to_the_current_line() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("main.rs")),
+            "    ",
+        ));
+        file.buffer.cursor = Pos::new(0, 4);
+        file.view.want_focus = true;
+        draw(&ctx, &mut file, Vec::new());
+        draw(&ctx, &mut file, vec![egui::Event::Text("for".into())]);
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Tab, false)]);
+        assert_eq!(
+            file.buffer.text(),
+            "    for item in iter {\n        \n    }"
+        );
+        assert_eq!(file.buffer.selected_text(), "item");
+    }
+
+    #[test]
+    fn escape_and_caret_moves_exit_snippet_mode() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("main.rs")),
+            "",
+        ));
+        file.view.want_focus = true;
+        draw(&ctx, &mut file, Vec::new());
+        draw(&ctx, &mut file, vec![egui::Event::Text("if".into())]);
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Tab, false)]);
+        assert!(file.view.snippet.is_some());
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Escape, false)]);
+        assert!(file.view.snippet.is_none(), "Esc leaves snippet mode");
+
+        // A fresh file: expand, then move the caret out of the placeholder.
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("main.rs")),
+            "",
+        ));
+        file.view.want_focus = true;
+        draw(&ctx, &mut file, Vec::new());
+        draw(&ctx, &mut file, vec![egui::Event::Text("fn".into())]);
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Tab, false)]);
+        assert!(file.view.snippet.is_some());
+        // The first Left collapses the placeholder selection onto its start.
+        draw(
+            &ctx,
+            &mut file,
+            vec![key_event(egui::Key::ArrowLeft, false)],
+        );
+        assert!(file.view.snippet.is_some());
+        // The next one steps off the placeholder, which ends snippet mode.
+        draw(
+            &ctx,
+            &mut file,
+            vec![key_event(egui::Key::ArrowLeft, false)],
+        );
+        draw(&ctx, &mut file, Vec::new());
+        assert!(file.view.snippet.is_none(), "moving off the stop exits");
+    }
+
+    #[test]
+    fn shift_tab_walks_back_through_the_stops() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("main.rs")),
+            "",
+        ));
+        file.view.want_focus = true;
+        draw(&ctx, &mut file, Vec::new());
+        draw(&ctx, &mut file, vec![egui::Event::Text("fn".into())]);
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Tab, false)]);
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Tab, false)]);
+        assert_eq!(file.buffer.selected_text(), "args");
+        let back = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        };
+        draw(&ctx, &mut file, vec![back]);
+        assert_eq!(file.buffer.selected_text(), "name");
+    }
+
+    #[test]
+    fn tab_without_a_snippet_prefix_still_indents() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("main.rs")),
+            "zed",
+        ));
+        file.buffer.cursor = Pos::new(0, 3);
+        file.view.want_focus = true;
+        draw(&ctx, &mut file, Vec::new());
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Tab, false)]);
+        assert_eq!(file.buffer.line(0), "    zed");
+        assert!(file.view.snippet.is_none());
+        assert!(file.view.snippet_picker.is_none());
+    }
+
+    #[test]
+    fn ambiguous_prefix_opens_the_inline_picker_and_enter_inserts() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("app.js")),
+            "",
+        ));
+        file.view.want_focus = true;
+        draw(&ctx, &mut file, Vec::new());
+        draw(&ctx, &mut file, vec![egui::Event::Text("fo".into())]);
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Tab, false)]);
+        let picker = file.view.snippet_picker.as_ref().expect("picker opened");
+        let prefixes: Vec<&str> = picker.items.iter().map(|s| s.prefix.as_str()).collect();
+        assert_eq!(prefixes, vec!["for", "foreach"]);
+        // Down picks the second match, Enter expands it over the typed prefix.
+        draw(
+            &ctx,
+            &mut file,
+            vec![key_event(egui::Key::ArrowDown, false)],
+        );
+        let picker = file.view.snippet_picker.as_ref().unwrap();
+        let picked = picker.items[picker.selected].prefix.clone();
+        assert_eq!(picked, "foreach");
+        draw(&ctx, &mut file, vec![key_event(egui::Key::Enter, false)]);
+        assert!(file.view.snippet_picker.is_none());
+        assert_eq!(file.buffer.text(), "items.forEach((item) => {\n    \n});");
+        assert_eq!(file.buffer.selected_text(), "items");
+        assert!(file.view.snippet.is_some());
     }
 
     #[test]

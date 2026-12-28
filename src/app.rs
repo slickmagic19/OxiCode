@@ -16,9 +16,28 @@ use egui::{
     pos2, vec2, Align, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Order, RichText,
     Sense, Stroke, Ui, Vec2, ViewportCommand,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
+
+struct LspRenamePrompt {
+    word: String,
+    value: String,
+    focus: bool,
+    path: PathBuf,
+    line: usize,
+    col: usize,
+    line_text: String,
+}
+
+/// The last test command launched, so watch mode can run it again.
+#[derive(Clone)]
+struct TestTarget {
+    spec: crate::test_runner::CommandSpec,
+    label: String,
+    file: Option<PathBuf>,
+    line: Option<usize>,
+}
 
 pub struct OxiApp {
     /// The settings the app runs with: the user's file, overridden by the
@@ -34,6 +53,9 @@ pub struct OxiApp {
     /// Which settings file the settings view is editing.
     settings_scope: settings_view::Scope,
     workspace: Option<PathBuf>,
+    /// Extra root folders of a multi-root workspace; the first root is
+    /// `workspace`.
+    extra_roots: Vec<PathBuf>,
     index: Vec<String>,
     index_pending: bool,
     /// Symbols across the workspace, filled by the index job for Ctrl+T.
@@ -78,8 +100,18 @@ pub struct OxiApp {
     palette: PaletteState,
     /// Run Task picker: Cargo, npm and Make tasks from the workspace root.
     task_palette: crate::ui::task_palette::TaskPaletteState,
+    /// Local trash of deleted workspace files, with restore.
+    trash: crate::ui::trash_view::TrashState,
+    /// Per-file local save history of the active file.
+    file_history: crate::ui::history_view::HistoryState,
+    /// Insert Snippet picker: built-in and user snippets for the active file.
+    snippet_palette: crate::snippets::SnippetPaletteState,
     /// Side-by-side Markdown preview beside the focused editor (Ctrl+K V).
     preview: crate::ui::preview_view::PreviewState,
+    /// Inline AI ghost-text completion: debounce, worker and cancellation.
+    ghost: crate::completion::GhostController,
+    /// Set by Suggest Completion so the next editor frame asks manually.
+    ghost_manual: bool,
     settings_open: bool,
     settings_page: settings_view::Page,
     /// The HTTP client, open over the editor area like Thunder Client's panel.
@@ -91,11 +123,30 @@ pub struct OxiApp {
     diag_running: bool,
     diag_rx: Option<std::sync::mpsc::Receiver<Vec<crate::diagnostics::Diagnostic>>>,
     diag_pending: bool,
+    /// Language server client, its merged problems and popup state.
+    lsp: crate::lsp::LspManager,
+    lsp_problems: Vec<crate::diagnostics::Diagnostic>,
+    lsp_hover: Option<crate::lsp::HoverUi>,
+    lsp_signature: Option<crate::lsp::SignatureUi>,
+    lsp_quick_fix: Option<crate::lsp::QuickFixUi>,
+    lsp_rename_prompt: Option<LspRenamePrompt>,
+    lsp_rename_pending: Option<(String, String)>,
+    lsp_rename_preview: Option<crate::lsp::RenamePreviewUi>,
+    lsp_def_fallback: bool,
+    lsp_ref_fallback: bool,
+    lsp_toasted: Vec<String>,
     /// Tests panel: visible, the running or most recent run, and whether its
     /// gutter marks have been settled.
     tests_open: bool,
     test_run: Option<crate::test_runner::TestRun>,
     test_settled: bool,
+    test_tree: Option<crate::test_runner::TestTree>,
+    test_tree_root: Option<PathBuf>,
+    test_filter: String,
+    test_collapsed: std::collections::HashSet<PathBuf>,
+    test_watch: bool,
+    test_watch_ctl: crate::test_runner::WatchController,
+    test_last_target: Option<TestTarget>,
     window_focused: bool,
     attention: bool,
     closed_tabs: Vec<(std::path::PathBuf, crate::editor::Pos)>,
@@ -175,6 +226,11 @@ pub struct OxiApp {
     want_fullscreen: Option<bool>,
     /// First frame a buffer was seen dirty, for Auto Save.
     autosave_at: Option<Instant>,
+    /// The split pane a New Chat request belongs to.
+    pending_new_pane: usize,
+    /// The session store changed and should be flushed to disk.
+    agent_store_dirty: bool,
+    agent_store_saved_at: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,6 +247,13 @@ enum JobResult {
 }
 
 use crate::ui::sidebar::{self, View as SidebarView};
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// The files walked by the header's back and forward arrows.
 ///
@@ -457,6 +520,12 @@ impl OxiApp {
         let (ev_tx, agent_rx) = channel();
         let notifier = crate::notify::Notifier::spawn();
         let agent_cmd = agent::spawn(ev_tx, notifier.sender());
+        let app_dir = settings.initial_folder().map(|p| p.display().to_string());
+        let agent_store = {
+            let mut store = crate::agent::sessions::SessionStore::load();
+            store.merge_titles(&settings.session_titles, &settings.pinned_sessions);
+            store
+        };
         let mut app = Self {
             settings_page: settings_view::Page::EditorFonts,
             updater: {
@@ -485,6 +554,9 @@ impl OxiApp {
             fullscreen: false,
             want_fullscreen: None,
             autosave_at: None,
+            pending_new_pane: 0,
+            agent_store_dirty: false,
+            agent_store_saved_at: Instant::now(),
             applied_font: settings.mono_size,
             applied_scale: settings.ui_scale,
             applied_font_family: settings.font_family_key().to_string(),
@@ -498,6 +570,7 @@ impl OxiApp {
             workspace_settings,
             settings_scope: settings_view::Scope::default(),
             workspace: None,
+            extra_roots: Vec::new(),
             index: Vec::new(),
             index_pending: false,
             ws_symbols: Vec::new(),
@@ -523,7 +596,10 @@ impl OxiApp {
             creating: None,
             fs_prompt: None,
             add_model: None,
-            agent: AgentData::default(),
+            agent: AgentData {
+                store: agent_store,
+                ..AgentData::default()
+            },
             agent_ui: AgentUi {
                 templates: crate::config::load_templates(),
                 ..AgentUi::new()
@@ -533,7 +609,12 @@ impl OxiApp {
             checkpoints: crate::checkpoints::Checkpoints::new(),
             palette: PaletteState::default(),
             task_palette: crate::ui::task_palette::TaskPaletteState::default(),
+            trash: crate::ui::trash_view::TrashState::default(),
+            file_history: crate::ui::history_view::HistoryState::default(),
+            snippet_palette: crate::snippets::SnippetPaletteState::default(),
             preview: crate::ui::preview_view::PreviewState::default(),
+            ghost: crate::completion::GhostController::new(app_dir.clone()),
+            ghost_manual: false,
             settings_open: false,
             api_open: false,
             api: crate::api::Api::new(crate::api::store_path(None)),
@@ -542,9 +623,27 @@ impl OxiApp {
             diag_running: false,
             diag_rx: None,
             diag_pending: false,
+            lsp: crate::lsp::LspManager::new(),
+            lsp_problems: Vec::new(),
+            lsp_hover: None,
+            lsp_signature: None,
+            lsp_quick_fix: None,
+            lsp_rename_prompt: None,
+            lsp_rename_pending: None,
+            lsp_rename_preview: None,
+            lsp_def_fallback: false,
+            lsp_ref_fallback: false,
+            lsp_toasted: Vec::new(),
             tests_open: false,
             test_run: None,
             test_settled: true,
+            test_tree: None,
+            test_tree_root: None,
+            test_filter: String::new(),
+            test_collapsed: std::collections::HashSet::new(),
+            test_watch: false,
+            test_watch_ctl: crate::test_runner::WatchController::default(),
+            test_last_target: None,
             window_focused: true,
             attention: false,
             closed_tabs: Vec::new(),
@@ -578,36 +677,60 @@ impl OxiApp {
             last_terminal_rect: egui::Rect::NOTHING,
         };
 
-        let session = if app.settings.restore_session {
+        // A path on the command line (`oxicode .`, `oxicode folder`,
+        // `oxicode file:line`) replaces whatever the last session had open;
+        // `--new` starts clean without a path. A file association launch lands
+        // here too, so the associated file opens even if a session exists.
+        let launch = match crate::cli::parse_args(std::env::args().skip(1)) {
+            crate::cli::Launch::Editor(opts) => opts,
+            _ => crate::cli::LaunchOptions::default(),
+        };
+        crate::config::set_file_associations(&app.settings.file_associations);
+        let from_cli = launch.target.is_some();
+        let fresh = launch.new_window || from_cli;
+        let session = if !fresh && app.settings.restore_session {
             crate::config::Session::load()
         } else {
             crate::config::Session::default()
         };
-        let restore_root = session
-            .folder
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .or_else(|| app.settings.initial_folder());
+        let mut restore_roots = match &launch.target {
+            Some(target) => target.workspace_root().into_iter().collect(),
+            None => session.root_paths(),
+        };
+        if restore_roots.is_empty() {
+            if let Some(folder) = app.settings.initial_folder() {
+                restore_roots.push(folder);
+            }
+        }
         if terminal_visible {
-            let cwd = restore_root
-                .clone()
+            let cwd = restore_roots
+                .first()
+                .cloned()
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default();
             app.terminal.open(&cwd);
         }
-        if let Some(root) = restore_root {
-            app.set_workspace(root, false);
+        if !restore_roots.is_empty() {
+            let restore_keys: Vec<String> = restore_roots
+                .iter()
+                .map(|r| r.to_string_lossy().to_string())
+                .collect();
+            app.set_workspace_roots(restore_roots, false);
             if let Some(ws) = app.workspace.clone() {
                 // The session file is written on every exit; older installs
                 // only have the tab list the settings file used to keep.
-                let session_matches = app.settings.restore_session
-                    && session
-                        .folder
-                        .as_deref()
-                        .is_some_and(|folder| std::path::Path::new(folder) == ws.as_path());
+                let session_matches = !fresh
+                    && app.settings.restore_session
+                    && if !session.roots.is_empty() {
+                        session.roots == restore_keys
+                    } else {
+                        session
+                            .folder
+                            .as_deref()
+                            .is_some_and(|folder| std::path::Path::new(folder) == ws.as_path())
+                    };
                 let (files, active, cursor, split_open, split_file) =
-                    if !app.settings.restore_session {
+                    if fresh || !app.settings.restore_session {
                         (Vec::new(), None, None, false, None)
                     } else if session_matches {
                         (
@@ -627,39 +750,47 @@ impl OxiApp {
                         )
                     };
                 for rel in files {
-                    let path = ws.join(&rel);
-                    if path.is_file() {
-                        app.open_file(path, None, None);
+                    if let Some(path) = app.resolve_workspace_path(&rel) {
+                        if path.is_file() {
+                            app.open_file(path, None, None);
+                        }
                     }
                 }
                 if let Some(rel) = active {
-                    let path = ws.join(&rel);
-                    if let Some(i) = app
-                        .open
-                        .iter()
-                        .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
-                    {
-                        app.active = Some(i);
-                        if let Some(cursor) = cursor {
-                            if cursor.line > 0 {
-                                app.goto(i, cursor.line, cursor.col.max(1));
+                    if let Some(path) = app.resolve_workspace_path(&rel) {
+                        if let Some(i) = app
+                            .open
+                            .iter()
+                            .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+                        {
+                            app.active = Some(i);
+                            if let Some(cursor) = cursor {
+                                if cursor.line > 0 {
+                                    app.goto(i, cursor.line, cursor.col.max(1));
+                                }
                             }
                         }
                     }
                 }
                 if split_open {
                     if let Some(rel) = split_file {
-                        let path = ws.join(&rel);
-                        if path.is_file()
-                            && app
-                                .open
-                                .iter()
-                                .all(|f| f.buffer.path.as_deref() != Some(path.as_path()))
-                        {
-                            app.open_file_second(path);
+                        if let Some(path) = app.resolve_workspace_path(&rel) {
+                            if path.is_file()
+                                && app
+                                    .open
+                                    .iter()
+                                    .all(|f| f.buffer.path.as_deref() != Some(path.as_path()))
+                            {
+                                app.open_file_second(path);
+                            }
                         }
                     }
                 }
+            }
+        }
+        if let Some(crate::cli::OpenTarget::File { path, line, col }) = &launch.target {
+            if path.is_file() {
+                app.open_file(path.clone(), *line, *col);
             }
         }
         app
@@ -712,12 +843,141 @@ impl OxiApp {
 
     fn toggle_tests(&mut self) {
         self.tests_open = !self.tests_open;
+        if self.tests_open {
+            self.refresh_test_tree();
+        }
+    }
+
+    /// Rebuild the cached workspace test tree from the current folder.
+    fn refresh_test_tree(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            self.test_tree = None;
+            self.test_tree_root = None;
+            return;
+        };
+        self.test_tree = Some(crate::test_runner::discover_tree(&root));
+        self.test_tree_root = Some(root);
     }
 
     fn stop_tests(&mut self) {
+        self.test_watch = false;
+        self.test_watch_ctl.clear();
         if let Some(run) = &self.test_run {
             if !run.is_done() {
                 run.stop();
+            }
+        }
+    }
+
+    /// Spawn a test command with a fresh run snapshot; `file`/`line` let the
+    /// settled run paint the gutter marks.
+    fn launch_test(
+        &mut self,
+        ctx: &egui::Context,
+        spec: crate::test_runner::CommandSpec,
+        label: String,
+        file: Option<PathBuf>,
+        line: Option<usize>,
+    ) {
+        if let Some(prev) = &self.test_run {
+            if !prev.is_done() {
+                prev.stop();
+            }
+        }
+        let repaint_ctx = ctx.clone();
+        let repaint: std::sync::Arc<dyn Fn() + Send + Sync> =
+            std::sync::Arc::new(move || repaint_ctx.request_repaint());
+        self.test_run = Some(crate::test_runner::TestRun::start(
+            spec,
+            label,
+            file,
+            line,
+            Some(repaint),
+        ));
+        self.test_settled = false;
+        self.tests_open = true;
+    }
+
+    /// Run a test, a file's tests or the whole workspace from the explorer.
+    fn start_test_request(
+        &mut self,
+        ctx: &egui::Context,
+        request: crate::ui::tests_view::TestRequest,
+    ) {
+        use crate::ui::tests_view::TestRequest;
+        match request {
+            TestRequest::Test { path, name, line } => {
+                let Some((root, framework)) = crate::test_runner::detect_for_file(&path) else {
+                    self.toast("No test runner found for this file", true);
+                    return;
+                };
+                let spec =
+                    crate::test_runner::build_command(framework, &root, Some(&path), Some(&name));
+                crate::test_runner::set_mark(&path, line, crate::test_runner::MarkState::Running);
+                self.test_last_target = Some(TestTarget {
+                    spec: spec.clone(),
+                    label: name.clone(),
+                    file: Some(path.clone()),
+                    line: Some(line),
+                });
+                self.launch_test(ctx, spec, name, Some(path), Some(line));
+            }
+            TestRequest::File { path } => {
+                let Some((root, framework)) = crate::test_runner::detect_for_file(&path) else {
+                    self.toast("No test runner found for this file", true);
+                    return;
+                };
+                let spec = crate::test_runner::build_file_command(framework, &root, &path);
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let lines: Vec<&str> = text.lines().collect();
+                for tf in crate::test_runner::test_functions(&lines) {
+                    crate::test_runner::set_mark(
+                        &path,
+                        tf.line,
+                        crate::test_runner::MarkState::Running,
+                    );
+                }
+                let rel = self
+                    .test_tree
+                    .as_ref()
+                    .and_then(|tree| tree.files.iter().find(|f| f.path == path))
+                    .map(|f| f.rel.clone())
+                    .unwrap_or_else(|| {
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Tests".to_string())
+                    });
+                self.test_last_target = Some(TestTarget {
+                    spec: spec.clone(),
+                    label: rel.clone(),
+                    file: Some(path.clone()),
+                    line: None,
+                });
+                self.launch_test(ctx, spec, rel, Some(path), None);
+            }
+            TestRequest::All => {
+                let Some(root) = self.workspace.clone() else {
+                    self.toast("Open a folder to run tests", true);
+                    return;
+                };
+                let framework = self
+                    .test_tree
+                    .as_ref()
+                    .and_then(|tree| tree.framework())
+                    .or_else(|| crate::test_runner::detect_root_framework(&root));
+                let Some(framework) = framework else {
+                    self.toast("No test runner found in this workspace", true);
+                    return;
+                };
+                let spec = crate::test_runner::build_workspace_command(framework, &root);
+                let label = "All tests".to_string();
+                self.test_last_target = Some(TestTarget {
+                    spec: spec.clone(),
+                    label: label.clone(),
+                    file: None,
+                    line: None,
+                });
+                self.launch_test(ctx, spec, label, None, None);
             }
         }
     }
@@ -763,28 +1023,18 @@ impl OxiApp {
             .map(|t| t.name.clone())
             .unwrap_or_else(|| "All tests".to_string());
         let mark_line = test.as_ref().map(|t| t.line);
-        if let Some(prev) = &self.test_run {
-            if !prev.is_done() {
-                prev.stop();
-            }
-        }
         if let Some(mark) = mark_line {
             crate::test_runner::set_mark(&path, mark, crate::test_runner::MarkState::Running);
         } else {
             crate::test_runner::clear_marks(&path);
         }
-        let repaint_ctx = ctx.clone();
-        let repaint: std::sync::Arc<dyn Fn() + Send + Sync> =
-            std::sync::Arc::new(move || repaint_ctx.request_repaint());
-        self.test_run = Some(crate::test_runner::TestRun::start(
-            spec,
-            label,
-            Some(path),
-            mark_line,
-            Some(repaint),
-        ));
-        self.test_settled = false;
-        self.tests_open = true;
+        self.test_last_target = Some(TestTarget {
+            spec: spec.clone(),
+            label: label.clone(),
+            file: Some(path.clone()),
+            line: mark_line,
+        });
+        self.launch_test(ctx, spec, label, Some(path), mark_line);
     }
 
     fn run_test_at_cursor(&mut self, ctx: &egui::Context) {
@@ -876,6 +1126,16 @@ impl OxiApp {
     fn open_task_palette(&mut self) {
         let root = self.workspace.clone();
         self.task_palette.open_for(root.as_deref());
+    }
+
+    /// Open the Insert Snippet palette for the active file's language.
+    fn open_snippet_palette(&mut self) {
+        let lang = self
+            .active
+            .and_then(|idx| self.open.get(idx))
+            .map(|file| file.buffer.lang)
+            .unwrap_or(crate::lang::Lang::Plain);
+        self.snippet_palette.open_for(lang);
     }
 
     /// Run a detected task in a fresh terminal tab at the workspace root.
@@ -1182,7 +1442,99 @@ _Exported from OxiCode_
             .unwrap_or_else(|| "No folder".to_string())
     }
 
+    /// Every root folder of the open workspace, first root first.
+    fn roots(&self) -> Vec<PathBuf> {
+        self.workspace
+            .iter()
+            .cloned()
+            .chain(self.extra_roots.iter().cloned())
+            .collect()
+    }
+
+    /// Resolve a session, quick-open or symbol path: absolute paths as-is,
+    /// relative ones against the first root that holds the file.
+    fn resolve_workspace_path(&self, rel: &str) -> Option<PathBuf> {
+        let path = PathBuf::from(rel);
+        if path.is_absolute() {
+            return Some(path);
+        }
+        let roots = self.roots();
+        for root in &roots {
+            let candidate = root.join(rel);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        roots.first().map(|root| root.join(rel))
+    }
+
+    /// The workspace root that contains `path`, for fs operations that need
+    /// one (create, duplicate, move, compare).
+    fn root_of(&self, path: &std::path::Path) -> Option<PathBuf> {
+        self.roots()
+            .into_iter()
+            .find(|root| path.starts_with(root))
+            .or_else(|| self.workspace.clone())
+    }
+
+    fn current_tab_keys(&self) -> (Vec<String>, Option<String>) {
+        let files = self
+            .open
+            .iter()
+            .filter_map(|f| f.buffer.path.as_ref())
+            .map(|p| self.rel_key(p))
+            .collect();
+        let active = self
+            .active
+            .and_then(|i| self.open.get(i))
+            .and_then(|f| f.buffer.path.as_ref())
+            .map(|p| self.rel_key(p));
+        (files, active)
+    }
+
+    /// Keep the open tabs with the current workspace's recent entry before
+    /// switching away from it.
+    fn stash_current_workspace_tabs(&mut self) {
+        let roots = self.roots();
+        if roots.is_empty() {
+            return;
+        }
+        let (files, active) = self.current_tab_keys();
+        self.settings.stash_workspace_tabs(&roots, files, active);
+    }
+
+    /// Put the current workspace (roots + open tabs) at the front of the MRU.
+    fn remember_current_workspace(&mut self) {
+        let roots = self.roots();
+        if roots.is_empty() {
+            return;
+        }
+        let (files, active) = self.current_tab_keys();
+        let mut entry = crate::config::RecentWorkspace::from_roots(&roots);
+        entry.open_files = files;
+        entry.active_file = active;
+        self.settings.remember_workspace(entry);
+        self.save_user_settings();
+    }
+
     fn set_workspace(&mut self, root: PathBuf, remember: bool) {
+        self.set_workspace_roots(vec![root], remember);
+    }
+
+    fn set_workspace_roots(&mut self, roots: Vec<PathBuf>, remember: bool) {
+        let mut dedup: Vec<PathBuf> = Vec::new();
+        for root in roots {
+            if root.is_dir() && !dedup.iter().any(|r| r == &root) {
+                dedup.push(root);
+            }
+        }
+        let Some(root) = dedup.first().cloned() else {
+            return;
+        };
+        if remember {
+            self.stash_current_workspace_tabs();
+        }
+        self.extra_roots = dedup.iter().skip(1).cloned().collect();
         self.workspace = Some(root.clone());
         self.open.clear();
         self.active = None;
@@ -1200,6 +1552,23 @@ _Exported from OxiCode_
         self.blame_key = None;
         self.blame_lines.clear();
         self.blame = None;
+        self.lsp.shutdown();
+        self.lsp.set_root(&root);
+        self.lsp_problems.clear();
+        self.lsp_hover = None;
+        self.lsp_signature = None;
+        self.lsp_quick_fix = None;
+        self.lsp_rename_prompt = None;
+        self.lsp_rename_pending = None;
+        self.lsp_rename_preview = None;
+        self.lsp_toasted.clear();
+        self.test_tree = None;
+        self.test_tree_root = None;
+        self.test_filter.clear();
+        self.test_collapsed.clear();
+        self.test_watch = false;
+        self.test_watch_ctl.clear();
+        self.test_last_target = None;
         if self.terminal.visible {
             self.terminal.restart(&root);
         }
@@ -1208,15 +1577,19 @@ _Exported from OxiCode_
             self.settings.remember_folder(&root);
             self.settings.open_files.clear();
             self.settings.active_file = None;
+            self.remember_current_workspace();
             self.save_user_settings();
         }
         self.settings.sidebar_open = self.sidebar_open;
         self.index_pending = false;
-        let session = self
-            .settings
-            .session_by_folder
-            .get(&folder_key(&root))
-            .cloned();
+        let session = if self.extra_roots.is_empty() {
+            self.settings
+                .session_by_folder
+                .get(&folder_key(&root))
+                .cloned()
+        } else {
+            None
+        };
         self.agent_cmd.send(Cmd::Init {
             root: root.clone(),
             kilo_bin: self.settings.kilo_bin.clone(),
@@ -1229,15 +1602,135 @@ _Exported from OxiCode_
         self.agent.active = session;
         // Warm the symbol index so F12 and Ctrl+T answer on the first press.
         self.ensure_workspace_symbols();
+        if self.tests_open {
+            self.refresh_test_tree();
+        }
         if remember {
             self.toast(format!("Opened {}", root.display()), false);
+        }
+    }
+
+    fn choose_add_folder(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Add folder to workspace")
+            .pick_folder()
+        {
+            self.add_root(dir);
+        }
+    }
+
+    /// Add another root folder to the open workspace, re-indexing quick open,
+    /// search and symbols across every root.
+    fn add_root(&mut self, path: PathBuf) {
+        if !path.is_dir() {
+            return;
+        }
+        if self.workspace.is_none() {
+            self.set_workspace(path, true);
+            return;
+        }
+        if self.roots().iter().any(|r| r == &path) {
+            return;
+        }
+        self.stash_current_workspace_tabs();
+        self.extra_roots.push(path.clone());
+        self.tree.invalidate();
+        self.tree.roots_open.insert(path.clone(), true);
+        self.index.clear();
+        self.index_pending = false;
+        self.ws_symbols.clear();
+        self.ws_symbols_pending = false;
+        self.symbol_index = crate::symbols::SymbolIndex::default();
+        self.symbol_index_root = None;
+        self.ensure_index();
+        self.ensure_workspace_symbols();
+        self.remember_current_workspace();
+        self.save_session_snapshot();
+        self.toast(format!("Added folder {}", path.display()), false);
+    }
+
+    /// Drop one root folder from a multi-root workspace. Removing the last
+    /// root closes the workspace.
+    fn remove_root(&mut self, path: &std::path::Path) {
+        let roots: Vec<PathBuf> = self.roots().into_iter().filter(|r| r != path).collect();
+        if roots.is_empty() {
+            self.close_folder();
+            return;
+        }
+        self.stash_current_workspace_tabs();
+        let first = roots[0].clone();
+        self.workspace = Some(first.clone());
+        self.extra_roots = roots.iter().skip(1).cloned().collect();
+        self.tree.invalidate();
+        self.index.clear();
+        self.index_pending = false;
+        self.ws_symbols.clear();
+        self.ws_symbols_pending = false;
+        self.symbol_index = crate::symbols::SymbolIndex::default();
+        self.symbol_index_root = None;
+        if self.terminal.visible {
+            self.terminal.restart(&first);
+        }
+        self.load_workspace_settings(Some(first.as_path()));
+        self.ensure_index();
+        self.ensure_workspace_symbols();
+        self.remember_current_workspace();
+        self.save_session_snapshot();
+        self.toast(format!("Removed root {}", path.display()), false);
+    }
+
+    /// Switch to a recent workspace: load its roots and restore its tabs.
+    fn switch_to_recent_workspace(&mut self, index: usize) {
+        let Some(entry) = self.settings.recent_workspaces.get(index).cloned() else {
+            return;
+        };
+        let pruned = entry.prune_missing();
+        if pruned.roots.is_empty() {
+            self.settings.remove_recent_workspace(index);
+            self.save_user_settings();
+            self.toast("That workspace folder no longer exists", true);
+            return;
+        }
+        self.stash_current_workspace_tabs();
+        self.set_workspace_roots(pruned.paths(), false);
+        for rel in &entry.open_files {
+            if let Some(path) = self.resolve_workspace_path(rel) {
+                if path.is_file() {
+                    self.open_file(path, None, None);
+                }
+            }
+        }
+        if let Some(rel) = &entry.active_file {
+            if let Some(path) = self.resolve_workspace_path(rel) {
+                if let Some(i) = self
+                    .open
+                    .iter()
+                    .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+                {
+                    self.active = Some(i);
+                }
+            }
+        }
+        let mut refreshed = crate::config::RecentWorkspace::from_roots(&self.roots());
+        refreshed.open_files = entry.open_files.clone();
+        refreshed.active_file = entry.active_file.clone();
+        self.settings.remember_workspace(refreshed);
+        self.save_user_settings();
+        self.save_session_snapshot();
+        self.toast(format!("Opened workspace {}", entry.name()), false);
+    }
+
+    fn remove_recent_workspace(&mut self, index: usize) {
+        if self.settings.remove_recent_workspace(index).is_some() {
+            self.save_user_settings();
         }
     }
 
     /// Build the workspace symbol cache once per folder: every source file
     /// under the root gets its outline extracted off the UI thread.
     fn ensure_workspace_symbols(&mut self) {
-        let Some(root) = self.workspace.clone() else {
+        let roots = self.roots();
+        let Some(root) = roots.first().cloned() else {
             return;
         };
         if self.ws_symbols_pending || self.symbol_index_root.as_deref() == Some(root.as_path()) {
@@ -1245,9 +1738,10 @@ _Exported from OxiCode_
         }
         self.ws_symbols_pending = true;
         self.symbol_index_root = Some(root.clone());
+        let excludes = self.settings.excludes();
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
-            let index = crate::symbols::SymbolIndex::build(&root);
+            let index = crate::symbols::SymbolIndex::build_roots(&roots, &excludes);
             let _ = tx.send(JobResult::Symbols(root, index));
         });
     }
@@ -1295,11 +1789,13 @@ _Exported from OxiCode_
         if !self.index.is_empty() || self.index_pending {
             return;
         }
-        if let Some(root) = self.workspace.clone() {
+        let roots = self.roots();
+        if !roots.is_empty() {
+            let excludes = self.settings.excludes();
             self.index_pending = true;
             let tx = self.jobs_tx.clone();
             std::thread::spawn(move || {
-                let files = fs_ops::index_files(&root, fs_ops::MAX_INDEX_FILES);
+                let files = fs_ops::index_roots(&roots, fs_ops::MAX_INDEX_FILES, &excludes);
                 let _ = tx.send(JobResult::Index(files));
             });
         }
@@ -1316,6 +1812,22 @@ _Exported from OxiCode_
 
     fn open_file(&mut self, path: PathBuf, line: Option<usize>, col: Option<usize>) {
         self.open_file_mode(path, line, col, false);
+    }
+
+    /// Follow a clicked link: URLs go to the browser, files open in the editor
+    /// at the referenced line.
+    fn open_link_target(&mut self, target: &crate::links::LinkTarget, bases: &[PathBuf]) {
+        let refs: Vec<&std::path::Path> = bases.iter().map(|p| p.as_path()).collect();
+        match crate::links::resolve_target(target, &refs) {
+            crate::links::LinkAction::OpenUrl(url) => crate::update::open_url(&url),
+            crate::links::LinkAction::OpenFile { path, line, col } => {
+                if path.is_file() {
+                    self.open_file(path, line, col);
+                } else {
+                    self.toast(format!("File not found: {}", path.display()), true);
+                }
+            }
+        }
     }
 
     /// Single-click open: reuse the one preview tab, as VS Code does.
@@ -1437,14 +1949,12 @@ _Exported from OxiCode_
 
     /// Workspace-relative key for a tab's path, matching the ones settings use.
     fn rel_key(&self, path: &std::path::Path) -> String {
-        match self
-            .workspace
-            .as_ref()
-            .and_then(|r| path.strip_prefix(r).ok())
-        {
-            Some(rel) => rel.to_string_lossy().replace('\\', "/"),
-            None => path.to_string_lossy().replace('\\', "/"),
+        for root in self.roots() {
+            if let Ok(rel) = path.strip_prefix(&root) {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
         }
+        path.to_string_lossy().replace('\\', "/")
     }
 
     /// Put back the collapsed regions and caret saved for this file, if any.
@@ -1579,28 +2089,12 @@ _Exported from OxiCode_
     }
 
     fn remember_open_files(&mut self) {
-        let Some(root) = self.workspace.clone() else {
+        if self.workspace.is_none() {
             return;
-        };
-        self.settings.open_files = self
-            .open
-            .iter()
-            .filter_map(|f| f.buffer.path.as_ref())
-            .map(|p| {
-                p.strip_prefix(&root)
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| p.to_string_lossy().to_string())
-            })
-            .collect();
-        self.settings.active_file = self
-            .active
-            .and_then(|i| self.open.get(i))
-            .and_then(|f| f.buffer.path.as_ref())
-            .map(|p| {
-                p.strip_prefix(&root)
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| p.to_string_lossy().to_string())
-            });
+        }
+        let (files, active) = self.current_tab_keys();
+        self.settings.open_files = files;
+        self.settings.active_file = active;
         self.save_user_settings();
         self.save_session_snapshot();
     }
@@ -1611,11 +2105,13 @@ _Exported from OxiCode_
     }
 
     fn session_snapshot(&self) -> crate::config::Session {
+        let roots = self.roots();
         let mut session = crate::config::Session {
-            folder: self
-                .workspace
-                .as_ref()
-                .map(|root| root.to_string_lossy().to_string()),
+            folder: roots.first().map(|root| root.to_string_lossy().to_string()),
+            roots: roots
+                .iter()
+                .map(|root| root.to_string_lossy().to_string())
+                .collect(),
             ..Default::default()
         };
         session.open_files = self
@@ -1666,7 +2162,9 @@ _Exported from OxiCode_
                 file.buffer.replace_all_text(&text);
             }
         }
-        match fs_ops::write_text(&path, &file.buffer.text()) {
+        let text = file.buffer.text();
+        crate::history::snapshot_before_save(&path, &text);
+        match fs_ops::write_text(&path, &text) {
             Ok(()) => {
                 file.buffer.mark_saved();
                 file.disk_mtime = std::fs::metadata(&path)
@@ -1676,12 +2174,10 @@ _Exported from OxiCode_
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
-                if let Some(rel) = self
-                    .workspace
-                    .as_ref()
-                    .and_then(|root| path.strip_prefix(root).ok())
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-                {
+                let saved_text = file.buffer.text();
+                self.lsp.did_save(&path, &saved_text);
+                if self.workspace.is_some() {
+                    let rel = self.rel_key(&path);
                     if let Some(saved) = self.open.get(idx) {
                         self.symbol_index
                             .update_file_text(&rel, &saved.buffer.text());
@@ -1722,6 +2218,91 @@ _Exported from OxiCode_
             }
             Err(e) => self.toast(format!("Revert failed: {e}"), true),
         }
+    }
+
+    fn open_file_history(&mut self) {
+        let Some(path) = self
+            .active
+            .and_then(|idx| self.open.get(idx))
+            .and_then(|file| file.buffer.path.clone())
+        else {
+            self.toast("Open a file to see its local history", true);
+            return;
+        };
+        self.file_history.open(path);
+    }
+
+    /// Reload every open buffer pointing at `path` from `content` and mark it
+    /// saved, so a restored version matches disk without a dirty flag.
+    fn reload_tabs_from_content(&mut self, path: &Path, content: &str) {
+        let mut reloaded = false;
+        let pane_files = self
+            .second
+            .as_mut()
+            .map(|pane| pane.open.iter_mut())
+            .into_iter()
+            .flatten();
+        for file in self.open.iter_mut().chain(pane_files) {
+            if file.buffer.path.as_deref() == Some(path) {
+                file.buffer.reload(content);
+                file.buffer.mark_saved();
+                file.disk_mtime = std::fs::metadata(path)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                file.preview = false;
+                reloaded = true;
+            }
+        }
+        if reloaded {
+            self.refresh_recovery();
+            self.diag_pending = true;
+        }
+    }
+
+    fn trash_modal(&mut self, ctx: &egui::Context) {
+        use crate::ui::trash_view::TrashOutcome;
+        let Some(outcome) =
+            crate::ui::trash_view::show(ctx, &mut self.trash, theme::active())
+        else {
+            return;
+        };
+        if let TrashOutcome::Restored { path, .. } = outcome {
+            let open_paths: Vec<PathBuf> = self
+                .open
+                .iter()
+                .chain(
+                    self.second
+                        .iter()
+                        .flat_map(|pane| pane.open.iter()),
+                )
+                .filter_map(|file| file.buffer.path.clone())
+                .filter(|p| p == &path || p.starts_with(&path))
+                .collect();
+            for open_path in open_paths {
+                if let Ok(text) = std::fs::read_to_string(&open_path) {
+                    self.reload_tabs_from_content(&open_path, &text);
+                }
+            }
+            self.tree.invalidate();
+            self.reindex_workspace();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            self.toast(format!("Restored {name}"), false);
+        }
+    }
+
+    fn history_modal(&mut self, ctx: &egui::Context) {
+        use crate::ui::history_view::HistoryOutcome;
+        let Some(HistoryOutcome::Restored { path, content, .. }) =
+            crate::ui::history_view::show(ctx, &mut self.file_history, theme::active())
+        else {
+            return;
+        };
+        self.reload_tabs_from_content(&path, &content);
+        self.tree.invalidate();
+        self.toast("Restored file version", false);
     }
 
     /// Run the command a live Ctrl+K chord resolved to.
@@ -1868,9 +2449,12 @@ _Exported from OxiCode_
     fn run_search(&mut self) {
         self.search.running = true;
         self.search.searched = true;
-        let (Some(root), q) = (self.workspace.clone(), self.search.query.clone()) else {
+        let roots = self.roots();
+        let q = self.search.query.clone();
+        if roots.is_empty() {
+            self.search.running = false;
             return;
-        };
+        }
         if q.trim().is_empty() {
             self.search.results.clear();
             self.search.running = false;
@@ -1889,8 +2473,9 @@ _Exported from OxiCode_
                 return;
             }
         }
+        let excludes = self.settings.excludes();
         std::thread::spawn(move || {
-            let hits = fs_ops::search_files(&root, &q, case, whole, regex, 400);
+            let hits = fs_ops::search_files_in(&roots, &q, case, whole, regex, 400, &excludes);
             let _ = tx.send(JobResult::Search(hits));
         });
     }
@@ -1904,24 +2489,38 @@ _Exported from OxiCode_
     }
 
     fn preview_replace(&mut self) {
-        let Some(root) = self.workspace.clone() else {
+        let roots = self.roots();
+        if roots.is_empty() {
             return;
-        };
+        }
         let opts = self.replace_opts();
-        let preview =
-            fs_ops::preview_replace(&root, &self.search.query, &self.search.replacement, opts);
+        let excludes = self.settings.excludes();
+        let preview = fs_ops::preview_replace_in(
+            &roots,
+            &self.search.query,
+            &self.search.replacement,
+            opts,
+            &excludes,
+        );
         self.search.regex_error = preview.errors.first().cloned();
         self.search.preview = Some(preview);
     }
 
     fn apply_replace(&mut self) {
         self.search.preview = None;
-        let Some(root) = self.workspace.clone() else {
+        let roots = self.roots();
+        if roots.is_empty() {
             return;
-        };
+        }
         let opts = self.replace_opts();
-        let report =
-            fs_ops::replace_in_files(&root, &self.search.query, &self.search.replacement, opts);
+        let excludes = self.settings.excludes();
+        let report = fs_ops::replace_in_files_in(
+            &roots,
+            &self.search.query,
+            &self.search.replacement,
+            opts,
+            &excludes,
+        );
         if report.files_changed > 0 {
             for (rel, _) in &report.per_file {
                 self.reload_panel_file(rel);
@@ -1998,6 +2597,98 @@ _Exported from OxiCode_
                 }
             }
         }
+    }
+
+    /// Collect a finished completion request and paint it into the active
+    /// editor when it still lines up with the caret.
+    fn poll_ghost(&mut self, now: f64) {
+        if let Some((caret, text)) = self.ghost.poll(now) {
+            if let Some(idx) = self.active {
+                if let Some(file) = self.open.get_mut(idx) {
+                    if crate::completion::Caret::of(&file.buffer) == caret {
+                        file.view.ghost.show(text, caret);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Per-frame ghost-text policy for the focused editor: track edits, ask
+    /// for a suggestion after a typing pause, and keep a wake-up scheduled so
+    /// the debounce fires without waiting for a mouse move.
+    fn ghost_frame(&mut self, ctx: &egui::Context, idx: usize, now: f64, manual: bool) {
+        self.ghost.sync(
+            self.settings.ghost_text_enabled,
+            self.settings.ghost_text_disabled_languages.clone(),
+        );
+        let (caret, lang, focused, context) = {
+            let Some(file) = self.open.get(idx) else {
+                return;
+            };
+            (
+                crate::completion::Caret::of(&file.buffer),
+                file.buffer.lang,
+                file.view.keyboard,
+                crate::completion::context_at(&file.buffer),
+            )
+        };
+        let changed = self.ghost.gate.observe(now, caret);
+        if !focused {
+            return;
+        }
+        let gate = &self.ghost.gate;
+        if !gate.allowed(lang) {
+            return;
+        }
+        let empty = self
+            .open
+            .get(idx)
+            .is_none_or(|f| f.buffer.text().trim().is_empty());
+        if empty {
+            return;
+        }
+        let model = self.settings.model.clone();
+        if manual {
+            self.ghost
+                .maybe_request(now, caret, lang, context, model, true);
+        } else if !changed {
+            self.ghost
+                .maybe_request(now, caret, lang, context, model, false);
+        }
+        if self.ghost.gate.in_flight.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else if !manual
+            && self.ghost.gate.shown.is_none()
+            && self.ghost.gate.dismissed_at != Some(caret)
+        {
+            let wait = self.ghost.gate.debounce - (now - self.ghost.gate.last_edit_at);
+            if wait > -0.5 {
+                ctx.request_repaint_after(Duration::from_secs_f64(wait.max(0.0) + 0.02));
+            }
+        }
+    }
+
+    fn toggle_ghost_text(&mut self) {
+        self.settings.ghost_text_enabled = !self.settings.ghost_text_enabled;
+        if !self.settings.ghost_text_enabled {
+            if let Some(idx) = self.active {
+                let caret = crate::completion::Caret::of(&self.open[idx].buffer);
+                self.ghost.dismiss(caret);
+                self.open[idx].view.ghost.clear();
+            }
+        }
+        self.save_user_settings();
+        self.toast(
+            format!(
+                "Ghost-text completion {}",
+                if self.settings.ghost_text_enabled {
+                    "on"
+                } else {
+                    "off"
+                }
+            ),
+            false,
+        );
     }
 
     fn poll_agent(&mut self) {
@@ -2086,6 +2777,15 @@ _Exported from OxiCode_
                 Ev::Sessions(sessions) => {
                     self.agent.sessions_loading = false;
                     self.agent.sessions = sessions;
+                    let folder = self
+                        .workspace
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    self.agent
+                        .store
+                        .upsert_server(&self.agent.sessions, &folder, now_ms());
+                    self.agent_store_dirty = true;
                     let keep = self
                         .agent
                         .active
@@ -2123,6 +2823,15 @@ _Exported from OxiCode_
                     status,
                 } => {
                     trim_messages(&mut messages);
+                    let model = self
+                        .settings
+                        .model
+                        .as_ref()
+                        .map(|m| format!("{} {}", m.provider_id, m.model_id));
+                    self.agent
+                        .store
+                        .sync_messages(&session, &messages, model.as_deref(), now_ms());
+                    self.agent_store_dirty = true;
                     if self.agent.active.as_deref() == Some(session.as_str())
                         || self.agent.active.is_none()
                     {
@@ -2137,14 +2846,22 @@ _Exported from OxiCode_
                     }
                 }
                 Ev::SessionCreated(id) => {
+                    let pane = self.pending_new_pane.min(1);
+                    self.pending_new_pane = 0;
                     self.agent.active = Some(id.clone());
+                    self.agent.store.ensure_record(&id, now_ms());
+                    self.agent_store_dirty = true;
+                    self.agent_ui.pane_sessions[pane] = Some(id.clone());
+                    if pane == 0 && !self.agent_ui.split {
+                        self.agent_ui.pane_sessions[0] = Some(id.clone());
+                    }
                     self.agent.messages.clear();
                     self.agent.todos.clear();
                     self.agent.run_error = None;
                     self.agent.run = crate::agent::RunStatus::Idle;
                     self.agent.messages_loading = true;
                     self.agent_cmd.send(Cmd::SelectSession(id));
-                    self.pending_session_focus = true;
+                    self.pending_session_focus = pane == 0;
                     self.remember_session();
                 }
                 Ev::SessionGone(id) => {
@@ -2230,9 +2947,7 @@ _Exported from OxiCode_
     /// reverted (or freshly written) content instead of a stale buffer.
     fn reload_panel_file(&mut self, rel: &str) {
         let abs = self
-            .workspace
-            .clone()
-            .map(|root| root.join(rel))
+            .resolve_workspace_path(rel)
             .unwrap_or_else(|| std::path::PathBuf::from(rel));
         let Ok(text) = std::fs::read_to_string(&abs) else {
             return;
@@ -2246,13 +2961,187 @@ _Exported from OxiCode_
         }
     }
 
+    /// Send the draft from one split pane to that pane's conversation without
+    /// touching the other pane's draft, transcript or session.
+    fn submit_pane_send(&mut self, pane: usize) {
+        let pane = if self.agent_ui.split { pane.min(1) } else { 0 };
+        let target = if self.agent_ui.split {
+            self.agent_ui.pane_sessions[pane]
+                .clone()
+                .or_else(|| (pane == 0).then(|| self.agent.active.clone()).flatten())
+        } else {
+            self.agent.active.clone()
+        };
+        let (mut text, mut atts) = {
+            let ui_state = if pane == 0 {
+                &mut self.agent_ui
+            } else {
+                match self.agent_ui.second.as_deref_mut() {
+                    Some(second) => second,
+                    None => return,
+                }
+            };
+            let text = ui_state.composer.trim().to_string();
+            let atts = std::mem::take(&mut ui_state.attachments);
+            (text, atts)
+        };
+        let (mention_atts, mention_notices) =
+            crate::ui::agent_panel::mention_attachments(&text, self.workspace.as_deref());
+        atts.extend(mention_atts);
+        for notice in mention_notices {
+            self.toast(notice, true);
+        }
+        let mut images: Vec<(String, Vec<u8>)> = Vec::new();
+        let vision = self.model_reads_images();
+        for a in &atts {
+            if let Some(image) = &a.image {
+                if vision && !image.png.is_empty() {
+                    images.push((a.name.clone(), image.png.to_vec()));
+                    continue;
+                }
+                text.push_str(&format!(
+                    "\n\nAttached image: {} ({}x{})",
+                    a.name, image.width, image.height
+                ));
+                continue;
+            }
+            text.push_str(&format!(
+                "\n\nAttached file: {}\n```\n{}\n```",
+                a.name, a.content
+            ));
+        }
+        if !atts.is_empty() {
+            let ui_state = if pane == 0 {
+                &mut self.agent_ui
+            } else {
+                self.agent_ui.second.as_deref_mut().unwrap()
+            };
+            ui_state.next_att_id += 1;
+            let id = format!("a{}", ui_state.next_att_id);
+            text.push_str(&format!("\n[[oxi:att:{id}]]"));
+            ui_state.sent.push((id, atts));
+            if ui_state.sent.len() > 24 {
+                ui_state.sent.remove(0);
+            }
+        }
+        if text.is_empty() {
+            return;
+        }
+        // Route the worker to this pane's conversation before sending.
+        if let Some(session) = &target {
+            if self.agent.active.as_deref() != Some(session.as_str()) {
+                self.agent_cmd.send(Cmd::SelectSession(session.clone()));
+                self.agent.active = Some(session.clone());
+            }
+        }
+        let open_paths: Vec<std::path::PathBuf> = self
+            .open
+            .iter()
+            .filter_map(|f| f.buffer.path.clone())
+            .collect();
+        let index: &[String] = if self.index.is_empty() {
+            &self.agent_ui.mention_files
+        } else {
+            &self.index
+        };
+        let message_count = self.agent.session_message_count(target.as_deref());
+        self.checkpoints.begin_turn(
+            self.agent.active.clone(),
+            &text,
+            self.workspace.as_deref(),
+            index,
+            &open_paths,
+            message_count,
+        );
+        {
+            let ui_state = if pane == 0 {
+                &mut self.agent_ui
+            } else {
+                self.agent_ui.second.as_deref_mut().unwrap()
+            };
+            ui_state.revert_confirm = None;
+            ui_state.composer.clear();
+            ui_state.stick_bottom = true;
+        }
+        self.agent.error = None;
+        self.agent.run_error = None;
+        self.agent_cmd.send(Cmd::Send {
+            text,
+            model: self.settings.model.clone(),
+            agent: self.settings.agent.clone(),
+            variant: self.reasoning_variant(),
+            images,
+        });
+    }
+
+    /// Route an action that came from split pane B. Sends and session picks
+    /// stay inside that pane; everything else falls through to the shared
+    /// handler.
+    fn handle_pane_action(&mut self, pane: usize, action: AgentAction) {
+        if pane == 0 {
+            self.handle_agent_actions(vec![action]);
+            return;
+        }
+        match action {
+            AgentAction::Send => self.submit_pane_send(1),
+            AgentAction::SelectSession(id) => {
+                self.handle_agent_actions(vec![AgentAction::SelectInPane { pane: 1, id }]);
+            }
+            AgentAction::NewSession => {
+                self.agent_ui.focused_pane = 1;
+                self.pending_new_pane = 1;
+                self.agent_cmd.send(Cmd::NewSession);
+            }
+            AgentAction::Suggest(text) => {
+                if let Some(second) = self.agent_ui.second.as_deref_mut() {
+                    second.composer = text;
+                    second.focus_composer = true;
+                }
+            }
+            AgentAction::EditPrompt(idx) => {
+                let id = self.agent_ui.pane_sessions[1].clone();
+                let msg = id.as_deref().and_then(|id| {
+                    self.agent
+                        .store
+                        .messages_for(id)
+                        .into_iter()
+                        .nth(idx)
+                        .or_else(|| {
+                            (self.agent.active.as_deref() == Some(id))
+                                .then(|| self.agent.messages.get(idx).cloned())
+                                .flatten()
+                        })
+                });
+                if let Some(msg) = msg {
+                    if let Some(second) = self.agent_ui.second.as_deref_mut() {
+                        second.composer = msg.plain_text();
+                        second.focus_composer = true;
+                    }
+                }
+            }
+            other => self.handle_agent_actions(vec![other]),
+        }
+    }
+
+    fn save_agent_store(&mut self) {
+        self.agent.store.save();
+        self.agent_store_dirty = false;
+        self.agent_store_saved_at = Instant::now();
+    }
+
     fn handle_agent_actions(&mut self, actions: Vec<AgentAction>) {
         for action in actions {
             match action {
                 AgentAction::NewSession => {
+                    if self.agent_ui.split && self.agent_ui.focused_pane == 1 {
+                        self.pending_new_pane = 1;
+                    } else {
+                        self.pending_new_pane = 0;
+                    }
                     self.agent_cmd.send(Cmd::NewSession);
                 }
                 AgentAction::SelectSession(id) => {
+                    self.agent_ui.pane_sessions[0] = Some(id.clone());
                     if self.agent.active.as_deref() != Some(id.as_str()) {
                         self.agent.messages.clear();
                         self.agent.todos.clear();
@@ -2264,7 +3153,76 @@ _Exported from OxiCode_
                     self.agent_cmd.send(Cmd::SelectSession(id));
                     self.remember_session();
                 }
-                AgentAction::DeleteSession(id) => self.agent_cmd.send(Cmd::DeleteSession(id)),
+                AgentAction::DeleteSession(id) => {
+                    if let Some(rec) = self.agent.store.remove(&id) {
+                        let _ = rec;
+                    }
+                    if self.agent_ui.pane_sessions[0].as_deref() == Some(id.as_str()) {
+                        self.agent_ui.pane_sessions[0] = None;
+                    }
+                    if self.agent_ui.pane_sessions[1].as_deref() == Some(id.as_str()) {
+                        self.agent_ui.pane_sessions[1] = None;
+                    }
+                    self.save_agent_store();
+                    self.agent_cmd.send(Cmd::DeleteSession(id));
+                }
+                AgentAction::ToggleSessionSidebar => {
+                    self.agent_ui.sidebar_open = !self.agent_ui.sidebar_open;
+                }
+                AgentAction::ToggleSplit => {
+                    if !self.agent_ui.split {
+                        let active = self.agent.active.clone();
+                        let other = self
+                            .agent
+                            .store
+                            .filtered("")
+                            .iter()
+                            .map(|r| r.id.clone())
+                            .find(|id| Some(id) != active.as_ref());
+                        let templates = self.agent_ui.templates.clone();
+                        let mention_files = self.agent_ui.mention_files.clone();
+                        self.agent_ui
+                            .toggle_split(active.as_deref(), other.as_deref());
+                        if let Some(second) = self.agent_ui.second.as_deref_mut() {
+                            second.templates = templates;
+                            second.mention_files = mention_files;
+                            second.sidebar_open = false;
+                        }
+                    } else {
+                        self.agent_ui.toggle_split(None, None);
+                    }
+                }
+                AgentAction::RenameSessionTo { id, title } => {
+                    self.agent.store.rename(&id, &title);
+                    self.settings
+                        .session_titles
+                        .insert(id.clone(), title.clone());
+                    self.save_user_settings();
+                    self.agent.titles = self.settings.session_titles.clone();
+                    self.save_agent_store();
+                }
+                AgentAction::RestoreSession(record) => {
+                    self.agent.store.restore(*record);
+                    self.save_agent_store();
+                    self.agent_cmd.send(Cmd::Refresh);
+                }
+                AgentAction::SelectInPane { pane, id } => {
+                    let pane = pane.min(1);
+                    self.agent_ui.select_in_pane(pane, &id);
+                    if self.agent.active.as_deref() != Some(id.as_str()) {
+                        self.agent.messages.clear();
+                        self.agent.todos.clear();
+                        self.agent.messages_loading = true;
+                        self.agent.run_error = None;
+                    }
+                    self.agent.active = Some(id.clone());
+                    self.agent.run = crate::agent::RunStatus::Idle;
+                    self.agent_cmd.send(Cmd::SelectSession(id));
+                    self.remember_session();
+                }
+                AgentAction::Pane { pane, action } => {
+                    self.handle_pane_action(pane, *action);
+                }
                 AgentAction::Refresh => self.agent_cmd.send(Cmd::Refresh),
                 AgentAction::Restart => {
                     self.agent.status = crate::agent::AgentStatus::Starting;
@@ -2327,80 +3285,7 @@ _Exported from OxiCode_
                         self.agent_ui.attachments.remove(idx);
                     }
                 }
-                AgentAction::Send => {
-                    let mut text = self.agent_ui.composer.trim().to_string();
-                    let mut atts = std::mem::take(&mut self.agent_ui.attachments);
-                    let (mention_atts, mention_notices) =
-                        crate::ui::agent_panel::mention_attachments(
-                            &text,
-                            self.workspace.as_deref(),
-                        );
-                    atts.extend(mention_atts);
-                    for notice in mention_notices {
-                        self.toast(notice, true);
-                    }
-                    let mut images: Vec<(String, Vec<u8>)> = Vec::new();
-                    let vision = self.model_reads_images();
-                    for a in &atts {
-                        if let Some(image) = &a.image {
-                            if vision && !image.png.is_empty() {
-                                images.push((a.name.clone(), image.png.to_vec()));
-                                continue;
-                            }
-                            text.push_str(&format!(
-                                "\n\nAttached image: {} ({}x{})",
-                                a.name, image.width, image.height
-                            ));
-                            continue;
-                        }
-                        text.push_str(&format!(
-                            "\n\nAttached file: {}\n```\n{}\n```",
-                            a.name, a.content
-                        ));
-                    }
-                    if !atts.is_empty() {
-                        self.agent_ui.next_att_id += 1;
-                        let id = format!("a{}", self.agent_ui.next_att_id);
-                        text.push_str(&format!("\n[[oxi:att:{id}]]"));
-                        self.agent_ui.sent.push((id, atts));
-                        if self.agent_ui.sent.len() > 24 {
-                            self.agent_ui.sent.remove(0);
-                        }
-                    }
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let open_paths: Vec<std::path::PathBuf> = self
-                        .open
-                        .iter()
-                        .filter_map(|f| f.buffer.path.clone())
-                        .collect();
-                    let index: &[String] = if self.index.is_empty() {
-                        &self.agent_ui.mention_files
-                    } else {
-                        &self.index
-                    };
-                    self.checkpoints.begin_turn(
-                        self.agent.active.clone(),
-                        &text,
-                        self.workspace.as_deref(),
-                        index,
-                        &open_paths,
-                        self.agent.messages.len(),
-                    );
-                    self.agent_ui.revert_confirm = None;
-                    self.agent_ui.composer.clear();
-                    self.agent_ui.stick_bottom = true;
-                    self.agent.error = None;
-                    self.agent.run_error = None;
-                    self.agent_cmd.send(Cmd::Send {
-                        text,
-                        model: self.settings.model.clone(),
-                        agent: self.settings.agent.clone(),
-                        variant: self.reasoning_variant(),
-                        images,
-                    });
-                }
+                AgentAction::Send => self.submit_pane_send(0),
                 AgentAction::KeepChange { path, fp } => {
                     let session = self.agent.active.clone().unwrap_or_default();
                     self.agent_ui
@@ -2469,14 +3354,25 @@ _Exported from OxiCode_
                         self.open_file(abs, None, None);
                     }
                 }
+                AgentAction::OpenLink(target) => {
+                    let mut bases = Vec::new();
+                    if let Some(ws) = self.workspace.clone() {
+                        bases.push(ws);
+                    }
+                    bases.push(self.workspace_cwd());
+                    self.open_link_target(&target, &bases);
+                }
                 AgentAction::ExportChat => self.export_chat(),
                 AgentAction::TogglePin(id) => {
                     if let Some(pos) = self.settings.pinned_sessions.iter().position(|p| p == &id) {
                         self.settings.pinned_sessions.remove(pos);
+                        self.agent.store.set_pinned(&id, false);
                     } else {
-                        self.settings.pinned_sessions.push(id);
+                        self.settings.pinned_sessions.push(id.clone());
+                        self.agent.store.set_pinned(&id, true);
                     }
                     self.save_user_settings();
+                    self.agent_store_dirty = true;
                 }
                 AgentAction::RenameSession(id) => {
                     let current = self
@@ -2949,6 +3845,21 @@ _Exported from OxiCode_
         if hit("goto_definition") {
             self.goto_definition();
         }
+        if !cmd && !shift && !alt && pressed(egui::Key::F2) {
+            self.rename_symbol();
+        }
+        if cmd && !shift && !alt && pressed(egui::Key::I) {
+            Self::consume_key_press(ctx, egui::Key::I);
+            self.show_hover();
+        }
+        if cmd && !shift && !alt && pressed(egui::Key::Period) {
+            Self::consume_key_press(ctx, egui::Key::Period);
+            self.quick_fix();
+        }
+        if cmd && shift && !alt && pressed(egui::Key::Space) {
+            Self::consume_key_press(ctx, egui::Key::Space);
+            self.signature_help();
+        }
         if self.api_open
             && !ctx.egui_wants_keyboard_input()
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
@@ -2957,6 +3868,18 @@ _Exported from OxiCode_
         }
         if consume("format_document") {
             self.format_active();
+        }
+        if Self::consume_shortcut(ctx, egui::Key::Backslash, false, false, true) {
+            if let Some(idx) = self.active {
+                if let Some(file) = self.open.get_mut(idx) {
+                    file.view.ghost.clear();
+                }
+                let caret = crate::completion::Caret::of(&self.open[idx].buffer);
+                self.ghost.dismiss(caret);
+                self.ghost.gate.dismissed_at = None;
+                self.ghost.gate.last_caret = None;
+                self.ghost_manual = true;
+            }
         }
         if hit("workspace_symbols") {
             self.open_palette(PaletteMode::Workspace);
@@ -3196,6 +4119,14 @@ _Exported from OxiCode_
                     if let Some(idx) = self.active {
                         self.revert_tab(idx);
                     }
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "File History…", "", self.active.is_some()) {
+                    self.open_file_history();
+                    ui.close();
+                }
+                if crate::ui::menu_item(ui, theme, "Open Trash…", "", true) {
+                    self.trash.open();
                     ui.close();
                 }
                 crate::ui::menu_gap(ui);
@@ -3757,6 +4688,7 @@ _Exported from OxiCode_
             pane.active = None;
         }
         self.workspace = None;
+        self.extra_roots.clear();
         self.index.clear();
         self.symbol_index = crate::symbols::SymbolIndex::default();
         self.symbol_index_root = None;
@@ -3790,10 +4722,19 @@ _Exported from OxiCode_
         Some(word)
     }
 
-    /// F12: jump to the definition of the word under the caret. The open
-    /// buffer's own outline wins, then the workspace symbol index ranked by
-    /// same language and nearest path.
+    /// F12: ask the language server first, falling back to the built-in
+    /// symbol index when no server answers.
     fn goto_definition(&mut self) {
+        if self.try_lsp_definition() {
+            return;
+        }
+        self.goto_definition_builtin();
+    }
+
+    /// Jump to the definition of the word under the caret. The open buffer's
+    /// own outline wins, then the workspace symbol index ranked by same
+    /// language and nearest path.
+    fn goto_definition_builtin(&mut self) {
         let Some(word) = self.word_at_caret() else {
             return;
         };
@@ -3838,9 +4779,18 @@ _Exported from OxiCode_
         self.toast(format!("No definition found for {word}"), true);
     }
 
-    /// Shift+F12: collect word-boundary usages across the workspace and show
-    /// them in a palette-style list.
+    /// Shift+F12: ask the language server first, then fall back to the
+    /// project-wide word scan.
     fn find_references(&mut self) {
+        if self.try_lsp_references() {
+            return;
+        }
+        self.find_references_builtin();
+    }
+
+    /// Collect word-boundary usages across the workspace and show them in a
+    /// palette-style list.
+    fn find_references_builtin(&mut self) {
         let Some(word) = self.word_at_caret() else {
             return;
         };
@@ -3986,6 +4936,47 @@ _Exported from OxiCode_
             self.open_task_palette();
             return;
         }
+        // "Insert Snippet…" in the command palette opens the snippet picker.
+        if self.palette.open
+            && self.palette.mode == PaletteMode::Commands
+            && self
+                .palette
+                .query
+                .trim()
+                .to_lowercase()
+                .contains("snippet")
+        {
+            self.palette.open = false;
+            self.palette.query.clear();
+            self.open_snippet_palette();
+            return;
+        }
+        if self.palette.open && self.palette.mode == PaletteMode::Recent {
+            let items: Vec<palette::RecentWorkspaceItem> = self
+                .settings
+                .recent_workspaces
+                .iter()
+                .map(|w| palette::RecentWorkspaceItem {
+                    name: w.name(),
+                    path: w.path_label(),
+                    detail: if w.open_files.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} tabs", w.open_files.len())
+                    },
+                })
+                .collect();
+            if let Some(action) =
+                palette::show_recent(ctx, &mut self.palette, &items, theme::active())
+            {
+                match action {
+                    palette::RecentAction::Open(i) => self.switch_to_recent_workspace(i),
+                    palette::RecentAction::Remove(i) => self.remove_recent_workspace(i),
+                    palette::RecentAction::Close => {}
+                }
+            }
+            return;
+        }
         let symbols = self.active_symbols();
         if let Some(action) = palette::show(
             ctx,
@@ -3998,8 +4989,8 @@ _Exported from OxiCode_
         ) {
             match action {
                 PaletteAction::OpenFile(rel) => {
-                    if let Some(root) = self.workspace.clone() {
-                        self.open_file(root.join(rel), None, None);
+                    if let Some(path) = self.resolve_workspace_path(&rel) {
+                        self.open_file(path, None, None);
                     }
                 }
                 PaletteAction::Command(palette::Command::RunTestAtCursor) => {
@@ -4013,8 +5004,8 @@ _Exported from OxiCode_
                     }
                 }
                 PaletteAction::GotoInFile(path, line) => {
-                    if let Some(root) = self.workspace.clone() {
-                        self.open_file(root.join(path), Some(line), Some(1));
+                    if let Some(full) = self.resolve_workspace_path(&path) {
+                        self.open_file(full, Some(line), Some(1));
                     }
                 }
             }
@@ -4031,11 +5022,10 @@ _Exported from OxiCode_
             &self.reference_items,
             theme::active(),
         ) {
-            if let (Some(item), Some(root)) = (
-                self.reference_items.get(hit).cloned(),
-                self.workspace.clone(),
-            ) {
-                self.open_file(root.join(&item.rel), Some(item.line), Some(item.col + 1));
+            if let Some(item) = self.reference_items.get(hit).cloned() {
+                if let Some(path) = self.resolve_workspace_path(&item.rel) {
+                    self.open_file(path, Some(item.line), Some(item.col + 1));
+                }
             }
         }
     }
@@ -4062,6 +5052,7 @@ _Exported from OxiCode_
         use palette::Command as C;
         match cmd {
             C::OpenFolder => self.choose_folder(),
+            C::OpenRecentWorkspace => self.open_palette(PaletteMode::Recent),
             C::RunTestAtCursor | C::RunAllTests => {}
             C::Save => self.save_active(),
             C::SaveAll => self.save_all(),
@@ -4070,6 +5061,10 @@ _Exported from OxiCode_
             C::GotoSymbol => self.open_palette(PaletteMode::Symbols),
             C::GotoDefinition => self.goto_definition(),
             C::FindReferences => self.find_references(),
+            C::ShowHover => self.show_hover(),
+            C::RenameSymbol => self.rename_symbol(),
+            C::QuickFix => self.quick_fix(),
+            C::SignatureHelp => self.signature_help(),
             C::FormatDocument => self.format_active(),
             C::FindInFile => {
                 if let Some(idx) = self.active {
@@ -4132,6 +5127,19 @@ _Exported from OxiCode_
                 self.sidebar_view = SidebarView::Git;
                 self.refresh_git();
             }
+            C::ToggleGhostText => self.toggle_ghost_text(),
+            C::SuggestCompletion => {
+                if let Some(idx) = self.active {
+                    if let Some(file) = self.open.get_mut(idx) {
+                        file.view.ghost.clear();
+                    }
+                    let caret = crate::completion::Caret::of(&self.open[idx].buffer);
+                    self.ghost.dismiss(caret);
+                    self.ghost.gate.dismissed_at = None;
+                    self.ghost.gate.last_caret = None;
+                    self.ghost_manual = true;
+                }
+            }
             C::ToggleFullAuto => {
                 self.settings.full_auto = !self.settings.full_auto;
                 self.save_user_settings();
@@ -4144,6 +5152,8 @@ _Exported from OxiCode_
                 );
             }
             C::Settings => self.settings_open = !self.settings_open,
+            C::OpenTrash => self.trash.open(),
+            C::FileHistory => self.open_file_history(),
             C::NewSession => {
                 self.agent_open = true;
                 self.agent_cmd.send(Cmd::NewSession);
@@ -4648,6 +5658,9 @@ _Exported from OxiCode_
                     self.index.clear();
                     self.index_pending = false;
                     self.ensure_index();
+                    if self.tests_open {
+                        self.refresh_test_tree();
+                    }
                 }
                 if sidebar::action(&mut actions, Icon::FolderPlus, "New folder", theme).clicked() {
                     self.start_creation(true);
@@ -4693,6 +5706,88 @@ _Exported from OxiCode_
                     self.choose_folder();
                 }
             });
+            let recents: Vec<(usize, String, String)> = self
+                .settings
+                .recent_workspaces
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (i, w.name(), w.path_label()))
+                .collect();
+            if !recents.is_empty() {
+                ui.add_space(space::L);
+                ui.horizontal(|ui| {
+                    ui.add_space(sidebar::PAD);
+                    ui.label(
+                        RichText::new("RECENT WORKSPACES")
+                            .size(9.5)
+                            .color(theme.text_disabled),
+                    );
+                });
+                ui.add_space(2.0);
+                let mut switch: Option<usize> = None;
+                let mut remove: Option<usize> = None;
+                for (idx, name, path) in &recents {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(
+                            rect.shrink2(vec2(4.0, 0.0)),
+                            CornerRadius::same(4),
+                            theme.wash(10),
+                        );
+                    }
+                    let text_w = (rect.width() - sidebar::PAD * 2.0 - 22.0).max(40.0);
+                    ui.painter().text(
+                        pos2(rect.left() + sidebar::PAD, rect.top() + 11.0),
+                        egui::Align2::LEFT_CENTER,
+                        design::ellipsize(name, text_w, 6.2),
+                        theme::ui_font(12.0),
+                        theme.text,
+                    );
+                    ui.painter().text(
+                        pos2(rect.left() + sidebar::PAD, rect.top() + 25.0),
+                        egui::Align2::LEFT_CENTER,
+                        design::ellipsize(path, text_w, 5.4),
+                        theme::ui_font(10.0),
+                        theme.text_faint,
+                    );
+                    let x_rect = egui::Rect::from_center_size(
+                        pos2(rect.right() - 15.0, rect.center().y),
+                        vec2(18.0, 18.0),
+                    );
+                    let x_resp = ui.interact(
+                        x_rect,
+                        ui.scope_id().with(("welcome-recent-remove", idx)),
+                        Sense::click(),
+                    );
+                    if x_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(x_rect, CornerRadius::same(3), theme.wash(14));
+                    }
+                    ui.painter().text(
+                        x_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "×",
+                        theme::ui_font(12.0),
+                        if x_resp.hovered() {
+                            theme.text
+                        } else {
+                            theme.text_faint
+                        },
+                    );
+                    if x_resp.clicked() {
+                        remove = Some(*idx);
+                    } else if resp.clicked() {
+                        switch = Some(*idx);
+                    }
+                }
+                if let Some(i) = switch {
+                    self.switch_to_recent_workspace(i);
+                }
+                if let Some(i) = remove {
+                    self.remove_recent_workspace(i);
+                }
+            }
             return;
         }
 
@@ -4726,11 +5821,12 @@ _Exported from OxiCode_
                         })
                     })
                     .collect();
-                if let Some(root) = self.workspace.clone() {
+                let roots = self.roots();
+                if !roots.is_empty() {
                     let mut creating = self.creating.take();
-                    let outcome = explorer::show_tree(
+                    let outcome = explorer::show_roots(
                         ui,
-                        &root,
+                        &roots,
                         &mut self.tree,
                         explorer::TreeStyle {
                             theme: theme::active(),
@@ -4759,9 +5855,9 @@ _Exported from OxiCode_
                 );
             }
             SidebarView::Search => {
-                let root = self.workspace.clone();
+                let roots = self.roots();
                 let outcome =
-                    explorer::show_search(ui, &mut self.search, root.as_deref(), theme::active());
+                    explorer::show_search_roots(ui, &mut self.search, &roots, theme::active());
                 if outcome.run {
                     self.run_search();
                 }
@@ -4883,7 +5979,8 @@ _Exported from OxiCode_
             return;
         };
         let parent = self.creation_parent();
-        let parent = if parent.starts_with(&root) {
+        let roots = self.roots();
+        let parent = if roots.iter().any(|r| parent.starts_with(r)) {
             parent
         } else {
             root
@@ -4918,7 +6015,8 @@ _Exported from OxiCode_
             reject(self, entry, "Use a name without slashes".into());
             return;
         }
-        if !entry.parent.starts_with(&root) {
+        if !self.roots().iter().any(|r| entry.parent.starts_with(r)) {
+            let _ = root;
             reject(self, entry, "That folder is outside the workspace".into());
             return;
         }
@@ -5373,8 +6471,8 @@ _Exported from OxiCode_
                 },
                 indent: self.settings.indent_width,
                 problems: self
-                    .problems
-                    .iter()
+                    .merged_problems()
+                    .into_iter()
                     .filter(|p| editor_path.as_deref() == Some(p.path.as_path()))
                     .map(|p| (p.line, p.col, p.is_error()))
                     .collect(),
@@ -5457,10 +6555,20 @@ _Exported from OxiCode_
                     }
                     EditorCommand::ToggleTerminal => self.toggle_terminal(),
                     EditorCommand::GotoDefinition => self.goto_definition(),
+                    EditorCommand::InsertSnippet => self.open_snippet_palette(),
                 }
             }
             if let Some(action) = out.selection_action {
                 self.selection_agent_action(idx, action);
+            }
+            if focused {
+                if out.ghost_done {
+                    let caret = crate::completion::Caret::of(&self.open[idx].buffer);
+                    self.ghost.dismiss(caret);
+                }
+                let now = ui.input(|i| i.time);
+                let manual = std::mem::take(&mut self.ghost_manual);
+                self.ghost_frame(ui.ctx(), idx, now, manual);
             }
             if out.zoom != 0.0 {
                 let next = if out.zoom <= -1000.0 {
@@ -5622,11 +6730,7 @@ _Exported from OxiCode_
     /// Open a tab dragged onto a split edge in the other pane, splitting when
     /// the editor is not split yet.
     fn drop_tab_to_split(&mut self, idx: usize, side: palette::SplitSide) {
-        let Some(path) = self
-            .open
-            .get(idx)
-            .and_then(|f| f.buffer.path.clone())
-        else {
+        let Some(path) = self.open.get(idx).and_then(|f| f.buffer.path.clone()) else {
             return;
         };
         self.move_tab_to_other(idx);
@@ -5718,12 +6822,14 @@ _Exported from OxiCode_
         if self.index.is_empty() && !self.index_pending {
             return;
         }
-        if let Some(root) = self.workspace.clone() {
+        let roots = self.roots();
+        if !roots.is_empty() {
+            let excludes = self.settings.excludes();
             self.index.clear();
             self.index_pending = true;
             let tx = self.jobs_tx.clone();
             std::thread::spawn(move || {
-                let files = fs_ops::index_files(&root, fs_ops::MAX_INDEX_FILES);
+                let files = fs_ops::index_roots(&roots, fs_ops::MAX_INDEX_FILES, &excludes);
                 let _ = tx.send(JobResult::Index(files));
             });
         }
@@ -5731,6 +6837,8 @@ _Exported from OxiCode_
 
     fn handle_fs_action(&mut self, ctx: &egui::Context, action: FsAction) {
         match action {
+            FsAction::AddFolder => self.choose_add_folder(),
+            FsAction::RemoveRoot(path) => self.remove_root(&path),
             FsAction::OpenFile(path) => {
                 if ctx.input(|i| i.modifiers.command) {
                     self.open_file_second(path);
@@ -5764,6 +6872,8 @@ _Exported from OxiCode_
                     value: String::new(),
                 });
             }
+            FsAction::FileHistory(path) => self.file_history.open(path),
+            FsAction::OpenTrash => self.trash.open(),
             FsAction::Reveal(path) => {
                 #[cfg(target_os = "windows")]
                 {
@@ -5782,6 +6892,9 @@ _Exported from OxiCode_
                 self.tree.invalidate();
                 self.index.clear();
                 self.reindex_workspace();
+                if self.tests_open {
+                    self.refresh_test_tree();
+                }
             }
             FsAction::CollapseAll => self.tree.collapse_all(),
             FsAction::CloseEditor(path) => self.close_path(&path),
@@ -5804,7 +6917,7 @@ _Exported from OxiCode_
                 self.toast("Path copied", false);
             }
             FsAction::Duplicate(path) => {
-                let Some(root) = self.workspace.clone() else {
+                let Some(root) = self.root_of(&path) else {
                     return;
                 };
                 match fs_ops::duplicate_entry(&root, &path) {
@@ -5822,12 +6935,13 @@ _Exported from OxiCode_
                 }
             }
             FsAction::CompareWith(path) => {
-                let Some(root) = self.workspace.clone() else {
+                let Some(root) = self.root_of(&path) else {
                     return;
                 };
                 let mut files = self.index.clone();
                 if files.is_empty() {
-                    files = fs_ops::index_files(&root, 2000);
+                    let roots = self.roots();
+                    files = fs_ops::index_roots(&roots, 2000, &self.settings.excludes());
                 }
                 files.retain(|f| root.join(f) != path);
                 self.compare_pick = Some(ComparePick {
@@ -5838,7 +6952,7 @@ _Exported from OxiCode_
                 });
             }
             FsAction::Move { from, to_dir } => {
-                let Some(root) = self.workspace.clone() else {
+                let Some(root) = self.root_of(&from) else {
                     return;
                 };
                 match fs_ops::move_target(&root, &from, &to_dir) {
@@ -5856,7 +6970,7 @@ _Exported from OxiCode_
     /// Move `from` into `to_dir`, rewriting every open tab and the tree state
     /// that pointed into the old location.
     fn apply_move(&mut self, from: PathBuf, to_dir: PathBuf, replace: bool) {
-        let Some(root) = self.workspace.clone() else {
+        let Some(root) = self.root_of(&from) else {
             return;
         };
         let result = if replace {
@@ -6110,7 +7224,7 @@ _Exported from OxiCode_
             ui.add_space(space::M);
             if crate::ui::problems_view::badge(
                 ui,
-                &self.problems,
+                &self.merged_problems(),
                 self.diag_running,
                 theme::active(),
             ) {
@@ -6432,6 +7546,9 @@ _Exported from OxiCode_
             self.pending_session_focus = false;
             self.agent_ui.focus_composer = true;
         }
+        if self.agent_store_dirty && self.agent_store_saved_at.elapsed().as_millis() >= 1200 {
+            self.save_agent_store();
+        }
     }
 
     fn open_add_model(&mut self, provider_mode: bool) {
@@ -6505,6 +7622,595 @@ _Exported from OxiCode_
             }
         }
         self.add_model = Some(form);
+    }
+
+    // ---------------------------------------------------------------------
+    // Language server client
+    // ---------------------------------------------------------------------
+
+    fn lsp_root_for(&self, path: &std::path::Path) -> PathBuf {
+        self.workspace.clone().unwrap_or_else(|| {
+            path.parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."))
+        })
+    }
+
+    fn lsp_active_context(&self) -> Option<(PathBuf, usize, usize, String)> {
+        let idx = self.active?;
+        let file = self.open.get(idx)?;
+        let path = file.buffer.path.clone()?;
+        let line = file.buffer.cursor.line;
+        let col = file.buffer.cursor.col;
+        let line_text = file.buffer.line(line).to_string();
+        Some((path, line, col, line_text))
+    }
+
+    fn lsp_prepare(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let root = self.lsp_root_for(path);
+        let result = self.lsp.ensure(&root, path);
+        self.sync_lsp_documents();
+        result.map(|_| ())
+    }
+
+    fn lsp_ensure_active(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let Some(path) = self
+            .open
+            .get(idx)
+            .and_then(|f| f.buffer.path.clone())
+        else {
+            return;
+        };
+        let root = self.lsp_root_for(&path);
+        if let Err(message) = self.lsp.ensure(&root, &path) {
+            if crate::lsp::language_for_path(&path).is_some()
+                && !self.lsp_toasted.contains(&message)
+            {
+                self.lsp_toasted.push(message.clone());
+                self.toast(message, true);
+            }
+        }
+    }
+
+    fn sync_lsp_documents(&mut self) {
+        let files: Vec<(PathBuf, String)> = self
+            .open
+            .iter()
+            .filter_map(|f| {
+                f.buffer
+                    .path
+                    .as_ref()
+                    .map(|p| (p.clone(), f.buffer.text()))
+            })
+            .collect();
+        for (path, text) in files {
+            if crate::lsp::language_for_path(&path)
+                .is_some_and(|(_, kind)| self.lsp.is_running(kind))
+            {
+                self.lsp.sync(&path, &text);
+            }
+        }
+    }
+
+    fn merged_problems(&self) -> Vec<crate::diagnostics::Diagnostic> {
+        let mut out = self.problems.clone();
+        out.extend(self.lsp_problems.iter().cloned());
+        out
+    }
+
+    fn lsp_anchor(&self, ctx: &egui::Context) -> egui::Pos2 {
+        let screen = ctx.content_rect();
+        match ctx.input(|i| i.pointer.hover_pos()) {
+            Some(p) if screen.contains(p) => pos2(p.x + 16.0, p.y + 18.0),
+            _ => pos2(screen.center().x - 200.0, screen.top() + 110.0),
+        }
+    }
+
+    fn lsp_preview(&self, edit: &crate::lsp::WorkspaceEdit) -> Vec<crate::lsp::FilePreview> {
+        let root = self.workspace.clone();
+        let open = &self.open;
+        crate::lsp::preview_workspace_edit(edit, root.as_deref(), &|path| {
+            if let Some(f) = open
+                .iter()
+                .find(|f| f.buffer.path.as_deref() == Some(path))
+            {
+                return Some(f.buffer.text());
+            }
+            std::fs::read_to_string(path).ok()
+        })
+    }
+
+    fn apply_file_previews(&mut self, files: &[crate::lsp::FilePreview], label: &str) {
+        let root = self.workspace.clone();
+        let mut updated = 0usize;
+        for file in files {
+            let mut handled = false;
+            for tab in self.open.iter_mut() {
+                if tab.buffer.path.as_deref() == Some(file.path.as_path()) {
+                    tab.buffer.replace_all_text(&file.new);
+                    tab.preview = false;
+                    handled = true;
+                    updated += 1;
+                    break;
+                }
+            }
+            if !handled {
+                if let Some(second) = self.second.as_mut() {
+                    for tab in second.open.iter_mut() {
+                        if tab.buffer.path.as_deref() == Some(file.path.as_path()) {
+                            tab.buffer.replace_all_text(&file.new);
+                            tab.preview = false;
+                            handled = true;
+                            updated += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !handled {
+                match std::fs::write(&file.path, &file.new) {
+                    Ok(()) => updated += 1,
+                    Err(e) => self.toast(format!("Could not write {}: {e}", file.rel), true),
+                }
+            }
+            if let Some(root) = root.as_ref() {
+                if let Ok(rel) = file.path.strip_prefix(root) {
+                    self.symbol_index.update_file_text(
+                        &rel.to_string_lossy().replace('\\', "/"),
+                        &file.new,
+                    );
+                }
+            }
+            let is_open = self
+                .open
+                .iter()
+                .any(|f| f.buffer.path.as_deref() == Some(file.path.as_path()));
+            if is_open {
+                self.lsp.sync(&file.path, &file.new);
+            }
+        }
+        self.ws_symbols = self.symbol_index.workspace_symbols();
+        self.toast(format!("{label}: {updated} files updated"), false);
+    }
+
+    fn try_lsp_definition(&mut self) -> bool {
+        let Some((path, line, col, line_text)) = self.lsp_active_context() else {
+            return false;
+        };
+        if self.lsp_prepare(&path).is_err() {
+            return false;
+        }
+        match self.lsp.definition(&path, line, col, &line_text) {
+            Ok(()) => {
+                self.lsp_def_fallback = true;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn try_lsp_references(&mut self) -> bool {
+        let Some((path, line, col, line_text)) = self.lsp_active_context() else {
+            return false;
+        };
+        if self.lsp_prepare(&path).is_err() {
+            return false;
+        }
+        match self.lsp.references(&path, line, col, &line_text) {
+            Ok(()) => {
+                self.lsp_ref_fallback = true;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn show_hover(&mut self) {
+        let Some((path, line, col, line_text)) = self.lsp_active_context() else {
+            return;
+        };
+        if let Err(message) = self.lsp_prepare(&path) {
+            self.toast(message, true);
+            return;
+        }
+        if let Err(message) = self.lsp.hover(&path, line, col, &line_text) {
+            self.toast(message, true);
+        }
+    }
+
+    fn signature_help(&mut self) {
+        let Some((path, line, col, line_text)) = self.lsp_active_context() else {
+            return;
+        };
+        if let Err(message) = self.lsp_prepare(&path) {
+            self.toast(message, true);
+            return;
+        }
+        if let Err(message) = self.lsp.signature_help(&path, line, col, &line_text) {
+            self.toast(message, true);
+        }
+    }
+
+    fn quick_fix(&mut self) {
+        let Some((path, line, _, line_text)) = self.lsp_active_context() else {
+            return;
+        };
+        let len = line_text.chars().count();
+        if let Err(message) = self.lsp_prepare(&path) {
+            self.toast(message, true);
+            return;
+        }
+        if let Err(message) = self.lsp.code_actions(&path, line, len, &line_text) {
+            self.toast(message, true);
+        }
+    }
+
+    fn rename_symbol(&mut self) {
+        let Some((path, line, col, line_text)) = self.lsp_active_context() else {
+            return;
+        };
+        let Some(word) = self.word_at_caret() else {
+            self.toast("Place the caret on a symbol to rename", true);
+            return;
+        };
+        self.lsp_rename_prompt = Some(LspRenamePrompt {
+            word: word.clone(),
+            value: word,
+            focus: true,
+            path,
+            line,
+            col,
+            line_text,
+        });
+    }
+
+    fn submit_rename_symbol(&mut self, prompt: LspRenamePrompt) {
+        let new_name = prompt.value.trim().to_string();
+        if new_name.is_empty() || new_name == prompt.word {
+            return;
+        }
+        if let Some((_, kind)) = crate::lsp::language_for_path(&prompt.path) {
+            if crate::lsp::find_on_path(kind.command()).is_some() {
+                if let Err(message) = self.lsp_prepare(&prompt.path) {
+                    self.toast(message, true);
+                    return;
+                }
+                match self.lsp.rename(
+                    &prompt.path,
+                    prompt.line,
+                    prompt.col,
+                    &prompt.line_text,
+                    &new_name,
+                ) {
+                    Ok(()) => {
+                        self.lsp_rename_pending = Some((prompt.word, new_name));
+                        return;
+                    }
+                    Err(message) => {
+                        self.toast(message, true);
+                        return;
+                    }
+                }
+            }
+        }
+        self.preview_fallback_rename(&prompt.word, &new_name);
+    }
+
+    fn preview_fallback_rename(&mut self, word: &str, new_name: &str) {
+        let root = self.workspace.clone().or_else(|| {
+            self.active
+                .and_then(|i| self.open.get(i))
+                .and_then(|f| f.buffer.path.as_ref())
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf())
+        });
+        let Some(root) = root else {
+            self.toast("Open a folder to rename across the project", true);
+            return;
+        };
+        let open = &self.open;
+        let files = crate::lsp::fallback_rename_preview(&root, word, new_name, &|path| {
+            if let Some(f) = open
+                .iter()
+                .find(|f| f.buffer.path.as_deref() == Some(path))
+            {
+                return Some(f.buffer.text());
+            }
+            std::fs::read_to_string(path).ok()
+        });
+        if files.is_empty() {
+            self.toast(format!("No occurrences of {word} found"), true);
+            return;
+        }
+        self.lsp_rename_preview = Some(crate::lsp::RenamePreviewUi {
+            word: word.to_string(),
+            new_name: new_name.to_string(),
+            files,
+            from_lsp: false,
+        });
+    }
+
+    fn show_lsp_references(&mut self, locations: &[crate::lsp::Location]) {
+        let root = self.workspace.clone();
+        let mut items = Vec::new();
+        for loc in locations {
+            let rel = match root.as_deref().and_then(|r| loc.path.strip_prefix(r).ok()) {
+                Some(p) => p.to_string_lossy().replace('\\', "/"),
+                None => loc.path.to_string_lossy().replace('\\', "/"),
+            };
+            let text = self
+                .open
+                .iter()
+                .find(|f| f.buffer.path.as_deref() == Some(loc.path.as_path()))
+                .map(|f| f.buffer.text())
+                .or_else(|| std::fs::read_to_string(&loc.path).ok())
+                .unwrap_or_default();
+            let line_no = loc.range.start.line as usize + 1;
+            let line_text = text.split('\n').nth(line_no - 1).unwrap_or("").to_string();
+            let col = crate::lsp::char_col_from_utf16(&line_text, loc.range.start.character) + 1;
+            let snippet: String = line_text.trim().chars().take(140).collect();
+            items.push(palette::ReferenceItem {
+                rel,
+                line: line_no,
+                col,
+                snippet,
+            });
+        }
+        if items.is_empty() {
+            self.toast("No references found", true);
+            return;
+        }
+        let title = self.word_at_caret().unwrap_or_default();
+        self.reference_items = items;
+        self.references.open = true;
+        self.references.title = title;
+        self.references.selected = 0;
+        self.references.focus = true;
+    }
+
+    fn lsp_location_target(&self, loc: &crate::lsp::Location) -> (usize, usize) {
+        let line = loc.range.start.line as usize + 1;
+        let text = self
+            .open
+            .iter()
+            .find(|f| f.buffer.path.as_deref() == Some(loc.path.as_path()))
+            .map(|f| f.buffer.text())
+            .or_else(|| std::fs::read_to_string(&loc.path).ok())
+            .unwrap_or_default();
+        let line_text = text.split('\n').nth(line.saturating_sub(1)).unwrap_or("");
+        let col = crate::lsp::char_col_from_utf16(line_text, loc.range.start.character) + 1;
+        (line, col)
+    }
+
+    fn poll_lsp(&mut self, ctx: &egui::Context) {
+        self.lsp_ensure_active();
+        self.sync_lsp_documents();
+        let events = self.lsp.poll();
+        for event in events {
+            match event {
+                crate::lsp::LspEvent::Initialized { .. } => {
+                    self.sync_lsp_documents();
+                }
+                crate::lsp::LspEvent::Diagnostics { .. } => {}
+                crate::lsp::LspEvent::Hover { text, .. } => {
+                    let title = self.word_at_caret().unwrap_or_else(|| "Hover".into());
+                    let anchor = self.lsp_anchor(ctx);
+                    self.lsp_hover = Some(crate::lsp::HoverUi {
+                        title: format!("Hover · {title}"),
+                        text,
+                        anchor,
+                    });
+                }
+                crate::lsp::LspEvent::Definition { locations } => {
+                    if let Some(loc) = locations.first() {
+                        self.lsp_def_fallback = false;
+                        let (line, col) = self.lsp_location_target(loc);
+                        let path = loc.path.clone();
+                        self.open_file(path, Some(line), Some(col));
+                    } else if self.lsp_def_fallback {
+                        self.lsp_def_fallback = false;
+                        self.goto_definition_builtin();
+                    } else {
+                        self.toast("No definition found", true);
+                    }
+                }
+                crate::lsp::LspEvent::References { locations } => {
+                    if locations.is_empty() {
+                        if self.lsp_ref_fallback {
+                            self.lsp_ref_fallback = false;
+                            self.find_references_builtin();
+                        } else {
+                            self.toast("No references found", true);
+                        }
+                    } else {
+                        self.lsp_ref_fallback = false;
+                        self.show_lsp_references(&locations);
+                    }
+                }
+                crate::lsp::LspEvent::Rename { edit } => {
+                    if let Some((word, new_name)) = self.lsp_rename_pending.take() {
+                        let files = self.lsp_preview(&edit);
+                        if files.is_empty() {
+                            self.toast(format!("Rename '{word}' made no changes"), true);
+                        } else {
+                            self.lsp_rename_preview = Some(crate::lsp::RenamePreviewUi {
+                                word,
+                                new_name,
+                                files,
+                                from_lsp: true,
+                            });
+                        }
+                    }
+                }
+                crate::lsp::LspEvent::CodeActions { actions } => {
+                    let anchor = self.lsp_anchor(ctx);
+                    self.lsp_quick_fix = Some(crate::lsp::QuickFixUi {
+                        actions,
+                        selected: 0,
+                        anchor,
+                    });
+                }
+                crate::lsp::LspEvent::Signature { help } => {
+                    let title = self.word_at_caret().unwrap_or_else(|| "Signature".into());
+                    let anchor = self.lsp_anchor(ctx);
+                    self.lsp_signature = Some(crate::lsp::SignatureUi { title, help, anchor });
+                }
+                crate::lsp::LspEvent::RequestFailed { what, message } => {
+                    self.toast(format!("LSP {what} failed: {message}"), true);
+                }
+                crate::lsp::LspEvent::Error { message } => self.toast(message, true),
+            }
+        }
+        self.lsp_problems = self.lsp.diagnostics();
+        for kind in [
+            crate::lsp::ServerKind::RustAnalyzer,
+            crate::lsp::ServerKind::TypeScript,
+            crate::lsp::ServerKind::Pyright,
+            crate::lsp::ServerKind::Gopls,
+        ] {
+            if self.lsp.is_running(kind) {
+                ctx.request_repaint_after(Duration::from_millis(120));
+                break;
+            }
+        }
+    }
+
+    fn lsp_rename_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut prompt) = self.lsp_rename_prompt.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut submit = false;
+        let screen = ctx.content_rect();
+        let width = 360.0f32.min(screen.width() - 40.0);
+        egui::Area::new(Id::unique("lsp-rename-scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.left_top())
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        egui::Area::new(Id::unique("lsp-rename-prompt"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(
+                screen.center().x - width / 2.0,
+                (screen.top() + screen.height() * 0.25).max(screen.top() + 40.0),
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::active().surface)
+                    .stroke(Stroke::new(1.0, theme::active().border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
+                    .inner_margin(Margin::same(space::M as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(width - space::M * 2.0);
+                        ui.label(
+                            RichText::new(format!("Rename Symbol · {}", prompt.word))
+                                .font(crate::theme::ui_medium(12.5))
+                                .color(theme::active().text),
+                        );
+                        ui.add_space(space::S);
+                        let edit = crate::ui::field(
+                            ui,
+                            ui.available_width(),
+                            &mut prompt.value,
+                            crate::ui::Field::new("lsp-rename-input", 13.0, theme::active())
+                                .hint("New name"),
+                            theme::active(),
+                        );
+                        if prompt.focus {
+                            edit.request_focus();
+                            prompt.focus = false;
+                        }
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if enter && (edit.has_focus() || edit.lost_focus()) {
+                            submit = true;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close = true;
+                        }
+                    });
+            });
+        if submit && !close {
+            self.submit_rename_symbol(prompt);
+            return;
+        }
+        if !close {
+            self.lsp_rename_prompt = Some(prompt);
+        }
+    }
+
+    fn lsp_popups(&mut self, ctx: &egui::Context) {
+        let theme = *theme::active();
+        if let Some(hover) = &self.lsp_hover {
+            if crate::lsp::show_hover(ctx, hover, &theme)
+                || ctx.input(|i| i.pointer.any_click())
+            {
+                self.lsp_hover = None;
+            }
+        }
+        if let Some(sig) = &self.lsp_signature {
+            if crate::lsp::show_signature(ctx, sig, &theme) {
+                self.lsp_signature = None;
+            }
+        }
+        let quick_action = match self.lsp_quick_fix.as_mut() {
+            Some(state) => crate::lsp::show_quick_fix(ctx, state, &theme),
+            None => crate::lsp::QuickFixAction::None,
+        };
+        match quick_action {
+            crate::lsp::QuickFixAction::Pick(idx) => {
+                let action = self
+                    .lsp_quick_fix
+                    .take()
+                    .and_then(|ui_state| ui_state.actions.into_iter().nth(idx));
+                if let Some(action) = action {
+                    if let Some(edit) = action.edit.clone() {
+                        let files = self.lsp_preview(&edit);
+                        if files.is_empty() {
+                            self.toast("Quick fix made no changes", true);
+                        } else {
+                            let title = action.title.clone();
+                            self.apply_file_previews(&files, &title);
+                        }
+                    } else {
+                        self.toast(format!("{} needs no edit", action.title), false);
+                    }
+                }
+            }
+            crate::lsp::QuickFixAction::Cancel => self.lsp_quick_fix = None,
+            crate::lsp::QuickFixAction::None => {}
+        }
+        let rename_action = match self.lsp_rename_preview.as_ref() {
+            Some(preview) => crate::lsp::show_rename_preview(ctx, preview, &theme),
+            None => crate::lsp::RenamePreviewAction::None,
+        };
+        match rename_action {
+            crate::lsp::RenamePreviewAction::Apply => {
+                if let Some(preview) = self.lsp_rename_preview.take() {
+                    let label = format!(
+                        "Renamed '{}' to '{}'",
+                        preview.word, preview.new_name
+                    );
+                    self.apply_file_previews(&preview.files, &label);
+                }
+            }
+            crate::lsp::RenamePreviewAction::Cancel => self.lsp_rename_preview = None,
+            crate::lsp::RenamePreviewAction::None => {}
+        }
     }
 
     fn rename_modal(&mut self, ctx: &egui::Context) {
@@ -6584,6 +8290,8 @@ _Exported from OxiCode_
             }
             self.save_user_settings();
             self.agent.titles = self.settings.session_titles.clone();
+            self.agent.store.rename(&id, &name);
+            self.save_agent_store();
             self.toast(
                 format!(
                     "Renamed session to {}",
@@ -6971,7 +8679,10 @@ _Exported from OxiCode_
             });
         if let Some(rel) = chosen {
             if let Some(root) = root {
-                self.open_compare(pick.source.clone(), root.join(rel));
+                let path = self
+                    .resolve_workspace_path(&rel)
+                    .unwrap_or_else(|| root.join(rel));
+                self.open_compare(pick.source.clone(), path);
             }
             return;
         }
@@ -7126,7 +8837,7 @@ _Exported from OxiCode_
                         ui.set_width(width - 32.0);
                         let title = match prompt.kind {
                             PromptKind::Rename => "Rename",
-                            PromptKind::Delete => "Delete",
+                            PromptKind::Delete => "Move to Trash",
                         };
                         ui.label(
                             RichText::new(title)
@@ -7157,9 +8868,9 @@ _Exported from OxiCode_
                             ui.add_space(space::XS);
                             ui.label(
                                 RichText::new(if is_dir {
-                                    "The folder and everything inside it will be removed. This cannot be undone."
+                                    "The folder and everything inside it will be moved to the local Trash, where you can restore it."
                                 } else {
-                                    "This file will be removed. This cannot be undone."
+                                    "This file will be moved to the local Trash, where you can restore it."
                                 })
                                 .size(10.5)
                                 .color(theme::active().text_faint),
@@ -7173,7 +8884,7 @@ _Exported from OxiCode_
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let label = match prompt.kind {
                                     PromptKind::Rename => "Rename",
-                                    PromptKind::Delete => "Delete",
+                                    PromptKind::Delete => "Move to Trash",
                                 };
                                 let fill = if prompt.kind == PromptKind::Delete {
                                     theme::active().red
@@ -7233,8 +8944,8 @@ _Exported from OxiCode_
                             }
                         }
                     }
-                    PromptKind::Delete => match fs_ops::delete_entry(&root, &prompt.target) {
-                        Ok(()) => {
+                    PromptKind::Delete => match fs_ops::trash_entry(&root, &prompt.target) {
+                        Ok(_) => {
                             self.open.retain(|file| {
                                 file.buffer
                                     .path
@@ -7251,7 +8962,7 @@ _Exported from OxiCode_
                             }
                             self.tree.invalidate();
                             self.reindex_workspace();
-                            self.toast(format!("Deleted {name}"), false);
+                            self.toast(format!("Moved {name} to Trash"), false);
                             closed = true;
                         }
                         Err(e) => {
@@ -7303,6 +9014,7 @@ _Exported from OxiCode_
             }
         }
         self.settings = next;
+        crate::config::set_file_associations(&self.settings.file_associations);
     }
 
     /// Load the folder's overrides and apply them over the user's settings.
@@ -7314,6 +9026,7 @@ _Exported from OxiCode_
         self.refresh_settings();
         crate::theme::set_accent(self.settings.accent());
         crate::theme::set_mode(self.settings.mode());
+        crate::config::set_file_associations(&self.settings.file_associations);
     }
 
     /// Settings, drawn into the editor area: a settings tab in VS Code terms.
@@ -7380,6 +9093,16 @@ _Exported from OxiCode_
             if action.edited {
                 crate::theme::set_accent(self.settings.accent());
                 crate::theme::set_mode(self.settings.mode());
+                crate::config::set_file_associations(&self.settings.file_associations);
+                self.index.clear();
+                self.index_pending = false;
+                self.ws_symbols_pending = false;
+                self.symbol_index_root = None;
+                if self.workspace.is_some() {
+                    self.tree.invalidate();
+                    self.ensure_index();
+                    self.ensure_workspace_symbols();
+                }
                 if self.settings.font_family_key() != self.applied_font_family {
                     crate::theme::install_fonts_for(ctx, self.settings.font_family_key());
                     self.applied_font_family = self.settings.font_family_key().to_string();
@@ -7413,6 +9136,23 @@ _Exported from OxiCode_
                     .map(|r| r.page.clone())
                     .unwrap_or_else(|| crate::update::releases_page(crate::update::REPO));
                 crate::update::open_url(&url);
+            }
+            if action.install_shell || action.uninstall_shell {
+                let (result, done) = if action.install_shell {
+                    (
+                        crate::shell_integration::install(),
+                        "Shell integration installed",
+                    )
+                } else {
+                    (
+                        crate::shell_integration::uninstall(),
+                        "Shell integration removed",
+                    )
+                };
+                match result {
+                    Ok(()) => self.toast(done, false),
+                    Err(e) => self.toast(format!("Shell integration: {e}"), true),
+                }
             }
             if action.sign_in || action.sign_in_again {
                 if action.sign_in_again {
@@ -7764,6 +9504,11 @@ impl eframe::App for OxiApp {
             }
         }
         self.poll_jobs();
+        let ghost_now = ctx.input(|i| i.time);
+        self.poll_ghost(ghost_now);
+        if self.ghost.gate.in_flight.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         self.poll_disk();
         self.poll_recovery();
         self.apply_recovery();
@@ -7778,10 +9523,32 @@ impl eframe::App for OxiApp {
             self.poll_diagnostics();
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+        self.poll_lsp(&ctx);
+        if self.tests_open && self.workspace.is_some() && self.test_tree_root != self.workspace {
+            self.refresh_test_tree();
+        }
         if self.test_run.is_some() {
             self.poll_tests();
             if self.test_run.as_ref().is_some_and(|run| !run.is_done()) {
                 ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        if self.test_watch && self.test_last_target.is_some() {
+            let running = self.test_run.as_ref().is_some_and(|run| !run.is_done());
+            let active = running || !self.test_settled;
+            if self.test_watch_ctl.poll(Instant::now(), active) {
+                if let Some(target) = self.test_last_target.clone() {
+                    if let (Some(path), Some(line)) = (&target.file, target.line) {
+                        crate::test_runner::set_mark(
+                            path,
+                            line,
+                            crate::test_runner::MarkState::Running,
+                        );
+                    }
+                    self.launch_test(&ctx, target.spec, target.label, target.file, target.line);
+                }
+            } else if !active {
+                ctx.request_repaint_after(Duration::from_millis(80));
             }
         }
         if self.api_open && self.api.sync_from_disk() {
@@ -7928,6 +9695,16 @@ impl eframe::App for OxiApp {
                 if outcome.clear {
                     self.terminal.clear_active();
                 }
+                if let Some(target) = outcome.open_link {
+                    let mut bases = Vec::new();
+                    if let Some(term) = self.terminal.active_term() {
+                        bases.push(term.cwd.clone());
+                    }
+                    if let Some(ws) = self.workspace.clone() {
+                        bases.push(ws);
+                    }
+                    self.open_link_target(&target, &bases);
+                }
                 if let Some(idx) = outcome.select_tab {
                     self.terminal.select(idx);
                 }
@@ -7983,10 +9760,11 @@ impl eframe::App for OxiApp {
                         .inner_margin(Margin::ZERO),
                 );
             let workspace = self.workspace.clone();
+            let merged = self.merged_problems();
             panel.show(ui, |ui| {
                 let outcome = crate::ui::problems_view::show(
                     ui,
-                    &self.problems,
+                    &merged,
                     self.diag_running,
                     workspace.as_deref(),
                     theme::active(),
@@ -8004,7 +9782,7 @@ impl eframe::App for OxiApp {
         }
 
         if self.tests_open && !self.zen {
-            let height = 200.0;
+            let height = 240.0;
             let panel = egui::Panel::bottom("tests-shell")
                 .resizable(false)
                 .default_size(height)
@@ -8017,29 +9795,49 @@ impl eframe::App for OxiApp {
                 );
             let snap = self.test_run.as_ref().map(|run| run.snapshot());
             let empty = crate::test_runner::RunSnapshot::default();
+            let label = self
+                .test_run
+                .as_ref()
+                .map(|run| run.label.clone())
+                .unwrap_or_default();
+            let command = self
+                .test_run
+                .as_ref()
+                .map(|run| run.command.clone())
+                .unwrap_or_default();
+            let mut outcome = None;
             panel.show(ui, |ui| {
-                let outcome = {
-                    let settled = snap.as_ref().unwrap_or(&empty);
-                    let view = crate::ui::tests_view::TestsView {
-                        label: self
-                            .test_run
-                            .as_ref()
-                            .map(|run| run.label.as_str())
-                            .unwrap_or(""),
-                        command: self
-                            .test_run
-                            .as_ref()
-                            .map(|run| run.command.as_str())
-                            .unwrap_or(""),
-                        running: self.test_run.is_some() && !settled.done,
-                        stopped: settled.stopped,
-                        success: settled.success,
-                        exit_code: settled.exit_code,
-                        summary: settled.summary,
-                        output: &settled.output,
-                    };
-                    crate::ui::tests_view::show(ui, &view, theme::active())
+                let settled = snap.as_ref().unwrap_or(&empty);
+                let view = crate::ui::tests_view::TestsView {
+                    label: &label,
+                    command: &command,
+                    running: self.test_run.is_some() && !settled.done,
+                    stopped: settled.stopped,
+                    success: settled.success,
+                    exit_code: settled.exit_code,
+                    summary: settled.summary,
+                    output: &settled.output,
                 };
+                outcome = Some(match &self.test_tree {
+                    Some(tree) => {
+                        let mut explorer = crate::ui::tests_view::ExplorerState {
+                            tree,
+                            filter: &mut self.test_filter,
+                            collapsed: &mut self.test_collapsed,
+                            watch: self.test_watch,
+                            watch_waiting: self.test_watch_ctl.waiting(),
+                        };
+                        crate::ui::tests_view::show_explorer(
+                            ui,
+                            &view,
+                            &mut explorer,
+                            theme::active(),
+                        )
+                    }
+                    None => crate::ui::tests_view::show(ui, &view, theme::active()),
+                });
+            });
+            if let Some(outcome) = outcome {
                 if outcome.close {
                     self.tests_open = false;
                 }
@@ -8049,8 +9847,23 @@ impl eframe::App for OxiApp {
                 if outcome.clear {
                     self.test_run = None;
                     self.test_settled = true;
+                    self.test_watch = false;
+                    self.test_watch_ctl.clear();
                 }
-            });
+                if outcome.toggle_watch {
+                    self.test_watch = !self.test_watch;
+                    self.test_watch_ctl.clear();
+                }
+                if outcome.refresh {
+                    self.refresh_test_tree();
+                }
+                if let Some((path, line)) = outcome.jump {
+                    self.open_file(path, Some(line + 1), Some(1));
+                }
+                if let Some(req) = outcome.run {
+                    self.start_test_request(&ctx, req);
+                }
+            }
         }
 
         if self.sidebar_open {
@@ -8075,11 +9888,20 @@ impl eframe::App for OxiApp {
         }
 
         if self.agent_open {
+            // Split chat needs room for two transcripts and the sidebar; widen
+            // the panel for the split view without changing the saved width.
+            let panel_w = if self.agent_ui.split {
+                let avail = ui.available_width();
+                let want = (avail * 0.72).clamp(self.agent_width, 880.0);
+                want.min((avail - 220.0).max(self.agent_width))
+            } else {
+                self.agent_width
+            };
             let panel = egui::Panel::right("agent")
                 .resizable(false)
-                .default_size(self.agent_width)
-                .min_size(self.agent_width)
-                .max_size(self.agent_width)
+                .default_size(panel_w)
+                .min_size(panel_w)
+                .max_size(panel_w)
                 .frame(
                     Frame::new()
                         .fill(theme::active().panel)
@@ -8126,11 +9948,7 @@ impl eframe::App for OxiApp {
                     Order::Foreground,
                     Id::unique("tab-split-drop"),
                 ));
-                painter.rect_filled(
-                    rect,
-                    0.0,
-                    theme::active().accent.gamma_multiply(0.22),
-                );
+                painter.rect_filled(rect, 0.0, theme::active().accent.gamma_multiply(0.22));
                 painter.rect_stroke(
                     rect,
                     0.0,
@@ -8211,6 +10029,14 @@ impl eframe::App for OxiApp {
         {
             self.run_task(task);
         }
+        if let Some(snippet) =
+            crate::snippets::show_palette(&ctx, &mut self.snippet_palette, theme::active())
+        {
+            if let Some(idx) = self.active {
+                let file = &mut self.open[idx];
+                file.view.insert_snippet(&mut file.buffer, &snippet);
+            }
+        }
         self.modals(&ctx);
         if (self.pending_discard.is_some() || self.diff_view.is_some())
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
@@ -8221,9 +10047,13 @@ impl eframe::App for OxiApp {
         self.add_model_modal(&ctx);
         self.goto_modal(&ctx);
         self.rename_modal(&ctx);
+        self.lsp_rename_modal(&ctx);
+        self.lsp_popups(&ctx);
         self.discard_modal(&ctx);
         self.diff_modal(&ctx);
         self.fs_prompt(&ctx);
+        self.trash_modal(&ctx);
+        self.history_modal(&ctx);
         self.toasts(&ctx);
         if self.zen {
             self.zen_chrome(&ctx);
@@ -8250,6 +10080,7 @@ impl eframe::App for OxiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.lsp.shutdown();
         self.terminal.close();
         crate::recovery::clear();
         self.save_session_snapshot();

@@ -27,6 +27,8 @@ pub struct SettingsAction {
     pub check_updates: bool,
     pub install_update: bool,
     pub open_releases: bool,
+    pub install_shell: bool,
+    pub uninstall_shell: bool,
     pub close: bool,
 }
 
@@ -60,17 +62,22 @@ pub enum Page {
     Window,
     Features,
     Application,
+    SystemIntegration,
+    /// File associations and exclude patterns for search and indexing.
+    Workspace,
     Keybindings,
 }
 
 impl Page {
-    const ALL: [Page; 7] = [
+    const ALL: [Page; 9] = [
         Page::EditorFonts,
         Page::TextEditor,
         Page::Workbench,
         Page::Window,
         Page::Features,
         Page::Application,
+        Page::SystemIntegration,
+        Page::Workspace,
         Page::Keybindings,
     ];
 
@@ -82,6 +89,8 @@ impl Page {
             Page::Window => "Window",
             Page::Features => "Features",
             Page::Application => "Application",
+            Page::SystemIntegration => "System Integration",
+            Page::Workspace => "Workspace & Files",
             Page::Keybindings => "Keyboard Shortcuts",
         }
     }
@@ -126,7 +135,7 @@ struct State {
     offset: f32,
     sections: Vec<(Page, f32)>,
     jump: Option<Page>,
-    counts: [usize; 7],
+    counts: [usize; 9],
     total: usize,
     /// Action id whose shortcut is waiting for the next key chord.
     capture: Option<String>,
@@ -241,7 +250,7 @@ pub fn show(
 
     // Pass one while searching: count matches per category without painting
     // anything, so empty sections stay out of the rail and the list.
-    let mut counts = [0usize; 7];
+    let mut counts = [0usize; 9];
     if searching {
         let mut dry = Rows::counting(&st.query);
         let mut sink = SettingsAction::default();
@@ -276,6 +285,12 @@ pub fn show(
         );
         counts[5] = dry.total - mark;
         mark = dry.total;
+        system_integration(ui, theme, &mut dry, &mut sink);
+        counts[6] = dry.total - mark;
+        mark = dry.total;
+        workspace_files(ui, settings, defaults, theme, &mut dry, &mut sink);
+        counts[7] = dry.total - mark;
+        mark = dry.total;
         keybindings(
             ui,
             settings,
@@ -285,7 +300,7 @@ pub fn show(
             &mut sink,
             &mut st.capture,
         );
-        counts[6] = dry.total - mark;
+        counts[8] = dry.total - mark;
         st.counts = counts;
         st.total = dry.total;
     }
@@ -432,6 +447,14 @@ pub fn show(
             );
         }
         if shown(6) {
+            heading(ui, Page::SystemIntegration);
+            system_integration(ui, theme, &mut rows, &mut action);
+        }
+        if shown(7) {
+            heading(ui, Page::Workspace);
+            workspace_files(ui, settings, defaults, theme, &mut rows, &mut action);
+        }
+        if shown(8) {
             heading(ui, Page::Keybindings);
             keybindings(
                 ui,
@@ -1113,6 +1136,76 @@ fn text_editor(
     }
 }
 
+/// Wrapping set of on/off chips, one per language, for the ghost-text language
+/// allow list. Returns true when any language was toggled.
+fn ghost_language_picker(ui: &mut Ui, theme: &Theme, disabled: &mut Vec<String>) -> bool {
+    let langs = crate::completion::TOGGLE_LANGUAGES;
+    let width = ui.available_width().max(120.0);
+    let cols = (width / 96.0).floor().max(2.0) as usize;
+    let gap = 4.0;
+    let chip_w = ((width - gap * (cols as f32 - 1.0)) / cols as f32).max(48.0);
+    let chip_h = 18.0;
+    let rows = langs.len().div_ceil(cols);
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(width, rows as f32 * (chip_h + gap) - gap),
+        Sense::hover(),
+    );
+    let mut changed = false;
+    for (i, label) in langs.iter().enumerate() {
+        let col = i % cols;
+        let row = i / cols;
+        let chip = egui::Rect::from_min_size(
+            pos2(
+                rect.left() + col as f32 * (chip_w + gap),
+                rect.top() + row as f32 * (chip_h + gap),
+            ),
+            vec2(chip_w, chip_h),
+        );
+        let resp = ui.interact(
+            chip,
+            ui.scope_id().with(("ghost-lang", *label)),
+            Sense::click(),
+        );
+        let enabled = !disabled.iter().any(|l| l.eq_ignore_ascii_case(label));
+        let fill = if enabled {
+            theme
+                .accent
+                .gamma_multiply(if resp.hovered() { 0.32 } else { 0.22 })
+        } else if resp.hovered() {
+            theme.surface_hi
+        } else {
+            theme.bg
+        };
+        let stroke = if enabled { theme.accent } else { theme.border };
+        ui.painter().rect(
+            chip,
+            CornerRadius::same(4),
+            fill,
+            Stroke::new(1.0, stroke),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            chip.center(),
+            egui::Align2::CENTER_CENTER,
+            *label,
+            theme::ui_medium(10.0),
+            if enabled {
+                theme.text
+            } else {
+                theme.text_faint
+            },
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            crate::completion::set_language_enabled(disabled, label, !enabled);
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn workbench(
     ui: &mut Ui,
     s: &mut Settings,
@@ -1326,6 +1419,46 @@ fn features(
         );
         if out.reset {
             s.autosave = d.autosave;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Ghost-Text Completion",
+        "Show inline AI suggestions after the caret. Tab accepts, Esc dismisses. Requires the Kilo sign-in the agent panel uses.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Ghost-Text Completion",
+            "Show inline AI suggestions after the caret. Tab accepts, Esc dismisses. Requires the Kilo sign-in the agent panel uses.",
+            s.ghost_text_enabled != d.ghost_text_enabled,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.ghost_text_enabled),
+        );
+        if out.reset {
+            s.ghost_text_enabled = d.ghost_text_enabled;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Ghost-Text Languages",
+        "Choose which languages show inline AI suggestions. Plain text never does.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Ghost-Text Languages",
+            "Choose which languages show inline AI suggestions. Plain text never does.",
+            s.ghost_text_disabled_languages != d.ghost_text_disabled_languages,
+            420.0,
+            66.0,
+            |ui| ghost_language_picker(ui, theme, &mut s.ghost_text_disabled_languages),
+        );
+        if out.reset {
+            s.ghost_text_disabled_languages = d.ghost_text_disabled_languages.clone();
             action.edited = true;
         }
         action.edited |= out.changed;
@@ -1850,6 +1983,48 @@ fn application(
     }
 }
 
+/// Windows shell integration: registers OxiCode under HKCU so Explorer's
+/// "Open with" list and folder context menu offer it. Registry writes only
+/// happen when the user clicks Install or Uninstall.
+fn system_integration(
+    ui: &mut Ui,
+    theme: &Theme,
+    rows: &mut Rows<'_>,
+    action: &mut SettingsAction,
+) {
+    let installed = crate::shell_integration::cached_status();
+    let desc = format!(
+        "Adds \"Open with OxiCode\" to the Explorer context menu for folders and files, and lists OxiCode under Open with for common text and code files. Stored per user, no administrator rights needed. {}",
+        if installed {
+            "Installed for this Windows account."
+        } else {
+            "Not installed."
+        }
+    );
+    if rows.hit("System Integration: Open with OxiCode", &desc) {
+        let _ = setting(
+            ui,
+            theme,
+            "System Integration: Open with OxiCode",
+            &desc,
+            false,
+            200.0,
+            26.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if installed {
+                    if crate::ui::secondary_button(ui, "Uninstall", theme).clicked() {
+                        action.uninstall_shell = true;
+                    }
+                } else if crate::ui::primary_button(ui, "Install", None, theme).clicked() {
+                    action.install_shell = true;
+                }
+                false
+            },
+        );
+    }
+}
+
 fn update_status(update: &Updater, theme: &Theme) -> (Color32, String) {
     match update.phase {
         Phase::Idle => (theme.text_disabled, "Not checked yet".to_string()),
@@ -1994,6 +2169,213 @@ fn keybindings(
             },
         );
         action.edited |= out.changed;
+    }
+}
+
+/// File associations and exclude patterns: both are editable lists stored in
+/// the settings file and applied to language detection and workspace scans.
+fn workspace_files(
+    ui: &mut Ui,
+    s: &mut Settings,
+    d: &Settings,
+    theme: &Theme,
+    rows: &mut Rows<'_>,
+    action: &mut SettingsAction,
+) {
+    if rows.hit(
+        "Files: File Associations",
+        "Map a file extension to a language label, e.g. .foo -> Rust. Custom extensions highlight as that language.",
+    ) && !rows.counting
+    {
+        let mut changed = false;
+        let current: Vec<(String, String)> = s
+            .file_associations
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut next = std::collections::BTreeMap::new();
+        for (key, value) in &current {
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(egui::Rect::from_min_max(
+                        pos2(rect.left() + PAD, rect.top() + 4.0),
+                        pos2(rect.right() - EDGE, rect.bottom() - 4.0),
+                    ))
+                    .layout(Layout::left_to_right(egui::Align::Center)),
+            );
+            row_ui.spacing_mut().item_spacing.x = 8.0;
+            let mut edited_key = key.clone();
+            text_field(
+                &mut row_ui,
+                theme,
+                &format!("assoc-ext-{key}"),
+                &mut edited_key,
+                124.0,
+                ".ext",
+            );
+            let mut edited_lang = value.clone();
+            text_field(
+                &mut row_ui,
+                theme,
+                &format!("assoc-lang-{key}"),
+                &mut edited_lang,
+                150.0,
+                "Rust",
+            );
+            let known = crate::lang::Lang::from_label(&edited_lang).is_some();
+            if !known && !edited_lang.trim().is_empty() {
+                row_ui.label(
+                    RichText::new("unknown language")
+                        .size(10.5)
+                        .color(theme.yellow),
+                );
+            }
+            let remove = crate::ui::ghost_button(&mut row_ui, "Remove", theme).clicked();
+            if !remove {
+                let store_key = normalize_association_key(&edited_key);
+                if store_key.is_empty() {
+                    row_ui.label(
+                        RichText::new("missing extension")
+                            .size(10.5)
+                            .color(theme.red),
+                    );
+                } else {
+                    next.insert(store_key, edited_lang.trim().to_string());
+                }
+            }
+        }
+        if next != s.file_associations {
+            changed = true;
+        }
+        let (ext_id, lang_id) = (
+            egui::Id::unique("settings-new-assoc-ext"),
+            egui::Id::unique("settings-new-assoc-lang"),
+        );
+        let mut new_ext = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(ext_id))
+            .unwrap_or_default();
+        let mut new_lang = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(lang_id))
+            .unwrap_or_default();
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+        let mut row_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    pos2(rect.left() + PAD, rect.top() + 4.0),
+                    pos2(rect.right() - EDGE, rect.bottom() - 4.0),
+                ))
+                .layout(Layout::left_to_right(egui::Align::Center)),
+        );
+        row_ui.spacing_mut().item_spacing.x = 8.0;
+        text_field(&mut row_ui, theme, "settings-new-assoc-ext", &mut new_ext, 124.0, ".foo");
+        text_field(&mut row_ui, theme, "settings-new-assoc-lang", &mut new_lang, 150.0, "Rust");
+        let key = normalize_association_key(&new_ext);
+        let can_add = !key.is_empty() && crate::lang::Lang::from_label(&new_lang).is_some();
+        if crate::ui::secondary_button(&mut row_ui, "Add", theme).clicked() && can_add {
+            next.insert(key, new_lang.trim().to_string());
+            new_ext.clear();
+            new_lang.clear();
+            changed = true;
+        }
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(ext_id, new_ext));
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(lang_id, new_lang));
+        if changed {
+            s.file_associations = next;
+        }
+        action.edited |= changed;
+        ui.add_space(4.0);
+    }
+    if rows.hit(
+        "Files: Exclude Patterns",
+        "Glob patterns hidden from search, quick open and the symbol index, e.g. node_modules, *.min.js, dist/*.",
+    ) && !rows.counting
+    {
+        let mut changed = false;
+        let mut next: Vec<String> = Vec::new();
+        for (i, pattern) in s.exclude_patterns.clone().iter().enumerate() {
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(egui::Rect::from_min_max(
+                        pos2(rect.left() + PAD, rect.top() + 4.0),
+                        pos2(rect.right() - EDGE, rect.bottom() - 4.0),
+                    ))
+                    .layout(Layout::left_to_right(egui::Align::Center)),
+            );
+            row_ui.spacing_mut().item_spacing.x = 8.0;
+            let mut edited = pattern.clone();
+            text_field(
+                &mut row_ui,
+                theme,
+                &format!("exclude-pattern-{i}"),
+                &mut edited,
+                320.0,
+                "node_modules",
+            );
+            let remove = crate::ui::ghost_button(&mut row_ui, "Remove", theme).clicked();
+            if !remove && !edited.trim().is_empty() {
+                next.push(edited.trim().to_string());
+            }
+        }
+        let new_id = egui::Id::unique("settings-new-exclude");
+        let mut new_pattern = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(new_id))
+            .unwrap_or_default();
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+        let mut row_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(
+                    pos2(rect.left() + PAD, rect.top() + 4.0),
+                    pos2(rect.right() - EDGE, rect.bottom() - 4.0),
+                ))
+                .layout(Layout::left_to_right(egui::Align::Center)),
+        );
+        row_ui.spacing_mut().item_spacing.x = 8.0;
+        text_field(
+            &mut row_ui,
+            theme,
+            "settings-new-exclude",
+            &mut new_pattern,
+            320.0,
+            "dist/*",
+        );
+        if crate::ui::secondary_button(&mut row_ui, "Add", theme).clicked()
+            && !new_pattern.trim().is_empty()
+        {
+            next.push(new_pattern.trim().to_string());
+            new_pattern.clear();
+            changed = true;
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(new_id, new_pattern));
+        let cleaned: Vec<String> = next
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if cleaned != s.exclude_patterns {
+            s.exclude_patterns = cleaned;
+            changed = true;
+        }
+        let _ = d;
+        action.edited |= changed;
+        ui.add_space(4.0);
+    }
+}
+
+fn normalize_association_key(ext: &str) -> String {
+    let clean = crate::config::normalize_ext(ext);
+    if clean.is_empty() {
+        String::new()
+    } else {
+        format!(".{clean}")
     }
 }
 

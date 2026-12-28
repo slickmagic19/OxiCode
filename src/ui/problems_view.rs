@@ -165,8 +165,29 @@ pub fn show(
                     color,
                     1.2,
                 );
+                let mut text_x = rect.left() + 36.0;
+                if let Some(tag) = problem.source.as_deref() {
+                    let galley = ui.painter().layout_no_wrap(
+                        tag.to_string(),
+                        theme::ui_medium(9.5),
+                        theme.blue,
+                    );
+                    let tag_w = galley.size().x + 10.0;
+                    let tag_rect = Rect::from_min_size(
+                        pos2(text_x, rect.center().y - 8.0),
+                        vec2(tag_w, 16.0),
+                    );
+                    ui.painter()
+                        .rect_filled(tag_rect, CornerRadius::same(3), theme.wash(18));
+                    ui.painter().galley(
+                        pos2(tag_rect.left() + 5.0, tag_rect.center().y - galley.size().y * 0.5),
+                        galley,
+                        theme.blue,
+                    );
+                    text_x += tag_w + 6.0;
+                }
                 ui.painter().text(
-                    pos2(rect.left() + 36.0, rect.center().y),
+                    pos2(text_x, rect.center().y),
                     Align2::LEFT_CENTER,
                     problem.message.clone(),
                     theme::ui_font(12.0),

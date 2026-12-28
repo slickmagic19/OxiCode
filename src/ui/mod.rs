@@ -5,6 +5,7 @@ pub mod diff_view;
 pub mod editor_view;
 pub mod explorer;
 pub mod git_view;
+pub mod history_view;
 pub mod image_view;
 pub mod markdown;
 pub mod palette;
@@ -15,6 +16,7 @@ pub mod sidebar;
 pub mod task_palette;
 pub mod terminal_view;
 pub mod tests_view;
+pub mod trash_view;
 
 use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};

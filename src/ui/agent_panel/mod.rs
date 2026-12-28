@@ -5,6 +5,7 @@
 
 mod changes;
 pub mod composer;
+mod sessions;
 mod style;
 mod tabs;
 mod transcript;
@@ -202,6 +203,7 @@ impl Default for AgentStatus {
     }
 }
 
+#[derive(Clone)]
 pub struct AgentData {
     pub status: AgentStatus,
     pub connected: bool,
@@ -227,6 +229,9 @@ pub struct AgentData {
     pub sessions_loading: bool,
     /// The open session's transcript is on its way.
     pub messages_loading: bool,
+    /// Persisted conversation history: cached transcripts for search and
+    /// split panes, titles, and per-conversation token/cost totals.
+    pub store: crate::agent::sessions::SessionStore,
 }
 
 impl Default for AgentData {
@@ -251,6 +256,7 @@ impl Default for AgentData {
             titles: HashMap::new(),
             sessions_loading: false,
             messages_loading: false,
+            store: crate::agent::sessions::SessionStore::new(),
         }
     }
 }
@@ -265,6 +271,12 @@ impl AgentData {
                     .iter()
                     .find(|s| s.id == id)
                     .map(|s| s.title.as_str())
+            })
+            .or_else(|| {
+                self.store
+                    .find(id)
+                    .map(|s| s.title.as_str())
+                    .filter(|t| !t.is_empty())
             })
             .filter(|t| !t.is_empty())
     }
@@ -292,6 +304,68 @@ impl AgentData {
     pub fn is_busy(&self) -> bool {
         self.run != crate::agent::types::RunStatus::Idle
     }
+
+    /// Persisted token/cost totals for one conversation, preferring the live
+    /// transcript when the conversation is the worker's active one.
+    pub fn session_usage(&self, id: Option<&str>) -> crate::agent::sessions::SessionUsage {
+        let Some(id) = id else {
+            return crate::agent::sessions::SessionUsage::default();
+        };
+        let mut total = self.store.usage_for(id);
+        if self.active.as_deref() == Some(id) && !self.messages.is_empty() {
+            let live = self.usage();
+            if live.total() > 0 {
+                total.input = live.input;
+                total.output = live.output;
+                if live.cost > 0.0 {
+                    total.cost = live.cost;
+                    total.estimated = false;
+                }
+            }
+        }
+        total
+    }
+
+    pub fn session_message_count(&self, id: Option<&str>) -> usize {
+        let Some(id) = id else {
+            return 0;
+        };
+        if self.active.as_deref() == Some(id) && !self.messages.is_empty() {
+            self.messages.len()
+        } else {
+            self.store.find(id).map(|r| r.message_count).unwrap_or(0)
+        }
+    }
+
+    /// A pane's view of one conversation: the live transcript when it is the
+    /// active session, otherwise the cached transcript from the store.
+    pub fn for_session(&self, id: Option<&str>) -> AgentData {
+        let mut out = self.clone();
+        out.active = id.map(str::to_string);
+        let Some(id) = id else {
+            out.messages.clear();
+            out.todos.clear();
+            out.permissions.clear();
+            out.run = crate::agent::types::RunStatus::Idle;
+            return out;
+        };
+        if self.active.as_deref() == Some(id) {
+            out.permissions = self
+                .permissions
+                .iter()
+                .filter(|p| p.session_id == id)
+                .cloned()
+                .collect();
+        } else {
+            out.messages = self.store.messages_for(id);
+            out.todos.clear();
+            out.permissions.clear();
+            out.run = crate::agent::types::RunStatus::Idle;
+            out.run_error = None;
+            out.error = None;
+        }
+        out
+    }
 }
 
 /// Screen-space geometry of one rendered prompt card, refreshed every frame so
@@ -301,6 +375,21 @@ pub struct MsgGeo {
     pub idx: usize,
     pub top: f32,
     pub bottom: f32,
+}
+
+/// A deleted conversation the sidebar can put back.
+#[derive(Clone)]
+pub struct UndoDelete {
+    pub record: crate::agent::sessions::SessionRecord,
+    pub expires: f64,
+}
+
+/// What a send from one split pane asks the app to do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaneSend {
+    pub pane: usize,
+    pub session: Option<String>,
+    pub text: String,
 }
 
 #[derive(Default)]
@@ -340,6 +429,22 @@ pub struct AgentUi {
     pub turn_checkpoints: Vec<crate::checkpoints::TurnCheckpointView>,
     /// Checkpoint id awaiting the person's confirm click.
     pub revert_confirm: Option<u64>,
+    /// Collapsible conversation sidebar (left column of the panel).
+    pub sidebar_open: bool,
+    pub sidebar_search: String,
+    pub sidebar_renaming: Option<(String, String)>,
+    pub sidebar_confirm_delete: Option<String>,
+    pub sidebar_undo: Option<UndoDelete>,
+    /// Two independent conversations side by side.
+    pub split: bool,
+    /// The pane the sidebar's click goes to, and a badge click sets it.
+    pub focused_pane: usize,
+    /// Each split pane's own conversation id; pane 0 falls back to `active`.
+    pub pane_sessions: [Option<String>; 2],
+    /// Pane B's independent UI state (composer, attachments, scroll, folds).
+    pub second: Option<Box<AgentUi>>,
+    /// Whether the split view has initialised pane sessions once.
+    pub split_ready: bool,
 }
 
 impl AgentUi {
@@ -347,8 +452,92 @@ impl AgentUi {
         Self {
             changes_open: true,
             todos_open: true,
+            sidebar_open: true,
             ..Default::default()
         }
+    }
+
+    /// Pane B's state, created lazily so single-chat sessions pay nothing.
+    pub fn pane_ui_mut(&mut self, pane: usize) -> &mut AgentUi {
+        if pane == 0 {
+            return self;
+        }
+        if self.second.is_none() {
+            self.second = Some(Box::new(AgentUi::new()));
+        }
+        self.second.as_deref_mut().unwrap()
+    }
+
+    pub fn pane_ui(&self, pane: usize) -> Option<&AgentUi> {
+        if pane == 0 {
+            Some(self)
+        } else {
+            self.second.as_deref()
+        }
+    }
+
+    /// The conversation each pane shows: pane 0 falls back to the active one.
+    pub fn effective_pane_sessions(&self, active: Option<&str>) -> [Option<String>; 2] {
+        let a = self.pane_sessions[0]
+            .clone()
+            .or_else(|| active.map(str::to_string));
+        let b = self.pane_sessions[1].clone().or_else(|| a.clone());
+        [a, b]
+    }
+
+    pub fn select_in_pane(&mut self, pane: usize, id: &str) {
+        if pane == 0 {
+            self.pane_sessions[0] = Some(id.to_string());
+        } else {
+            self.pane_sessions[1] = Some(id.to_string());
+        }
+        self.focused_pane = pane.min(1);
+    }
+
+    /// Turn the split view on/off, seeding pane A with the active chat and
+    /// pane B with the newest other conversation (or the same chat).
+    pub fn toggle_split(&mut self, active: Option<&str>, other: Option<&str>) {
+        self.split = !self.split;
+        if self.split {
+            if self.pane_sessions[0].is_none() {
+                self.pane_sessions[0] = active.map(str::to_string);
+            }
+            if self.pane_sessions[1].is_none() {
+                self.pane_sessions[1] = other
+                    .map(str::to_string)
+                    .or_else(|| self.pane_sessions[0].clone());
+            }
+            self.pane_ui_mut(1);
+        } else {
+            self.focused_pane = 0;
+        }
+    }
+
+    /// Route a send from `pane`: returns the pane's target session and its
+    /// draft, clearing only that pane's composer and leaving the other pane's
+    /// state untouched.
+    pub fn take_pane_draft(&mut self, pane: usize) -> Option<PaneSend> {
+        let session = self.pane_sessions.get(pane).cloned().flatten();
+        let text = if pane == 0 {
+            self.composer.trim().to_string()
+        } else {
+            self.second.as_deref()?.composer.trim().to_string()
+        };
+        if text.is_empty() {
+            return None;
+        }
+        if pane == 0 {
+            self.composer.clear();
+            self.stick_bottom = true;
+        } else if let Some(ui) = self.second.as_deref_mut() {
+            ui.composer.clear();
+            ui.stick_bottom = true;
+        }
+        Some(PaneSend {
+            pane,
+            session,
+            text,
+        })
     }
 }
 
@@ -396,8 +585,31 @@ pub enum AgentAction {
     KeepAllChanges,
     RejectAllChanges,
     OpenFile(String),
+    /// Open a URL or a file:line link clicked in the transcript.
+    OpenLink(crate::links::LinkTarget),
     /// Restore the files a turn changed to their pre-turn content.
     RevertTurn(u64),
+    /// Collapse/expand the conversation sidebar.
+    ToggleSessionSidebar,
+    /// Switch between one chat and two side-by-side chats.
+    ToggleSplit,
+    /// Commit an inline rename from the sidebar.
+    RenameSessionTo {
+        id: String,
+        title: String,
+    },
+    /// Restore a deleted conversation from the sidebar's undo bar.
+    RestoreSession(Box<crate::agent::sessions::SessionRecord>),
+    /// Pick a conversation for one specific split pane.
+    SelectInPane {
+        pane: usize,
+        id: String,
+    },
+    /// An action emitted by pane B; the app routes it to that pane's chat.
+    Pane {
+        pane: usize,
+        action: Box<AgentAction>,
+    },
 }
 
 /// The agent actions offered on a text selection in the editor.
@@ -552,6 +764,149 @@ pub fn show(
     ui.painter().rect_filled(avail, 0, theme.panel);
     ui.allocate_rect(avail, Sense::hover());
 
+    // 0) Header: sidebar toggle, active chat title, split toggle.
+    let header_rect = egui::Rect::from_min_max(
+        avail.min,
+        egui::pos2(avail.right(), avail.top() + sessions::HEADER_H),
+    );
+    let mut head_ui = child_ui(ui, header_rect);
+    sessions::header(&mut head_ui, data, state, theme, &mut actions);
+    let mut top = header_rect.bottom();
+
+    // Active conversation's token/cost line (single pane; split panes carry
+    // their own line in the pane header).
+    if !state.split {
+        let strip = egui::Rect::from_min_max(
+            egui::pos2(avail.left(), top),
+            egui::pos2(avail.right(), top + sessions::USAGE_H),
+        );
+        let mut strip_ui = child_ui(ui, strip);
+        sessions::usage_strip(&mut strip_ui, data, state, theme);
+        top = strip.bottom();
+    }
+
+    // 1) Collapsible conversation sidebar.
+    let mut left = avail.left();
+    if state.sidebar_open && avail.width() >= 300.0 {
+        let want = (avail.width() * 0.32).clamp(150.0, 205.0);
+        let w = want.min((avail.width() - 200.0).max(0.0));
+        if w >= 110.0 {
+            let sb_rect = egui::Rect::from_min_max(
+                egui::pos2(left, top),
+                egui::pos2(left + w, avail.bottom()),
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(sb_rect.right(), sb_rect.top()),
+                    egui::pos2(sb_rect.right(), sb_rect.bottom()),
+                ],
+                Stroke::new(1.0, theme.border),
+            );
+            let inner = egui::Rect::from_min_max(
+                sb_rect.min,
+                egui::pos2(sb_rect.right() - 1.0, sb_rect.bottom()),
+            );
+            let mut sb_ui = child_ui(ui, inner);
+            sessions::sidebar(&mut sb_ui, data, state, theme, &mut actions);
+            left = sb_rect.right() + 1.0;
+        }
+    }
+
+    let content = egui::Rect::from_min_max(egui::pos2(left, top), avail.max);
+    if content.width() > 40.0 && content.height() > 20.0 {
+        if state.split && content.width() >= 300.0 {
+            let mid = content.center().x;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(mid, content.top()),
+                    egui::pos2(mid, content.bottom()),
+                ],
+                Stroke::new(1.0, theme.border),
+            );
+            let left_rect =
+                egui::Rect::from_min_max(content.min, egui::pos2(mid - 1.0, content.bottom()));
+            let right_rect =
+                egui::Rect::from_min_max(egui::pos2(mid + 1.0, content.top()), content.max);
+
+            // Pane A: the primary state, its own selected conversation.
+            let ids = state.effective_pane_sessions(data.active.as_deref());
+            let pane_a = data.for_session(ids[0].as_deref());
+            show_pane(
+                ui,
+                left_rect,
+                &pane_a,
+                state,
+                theme,
+                prefs,
+                0,
+                true,
+                &mut actions,
+            );
+
+            // Pane B: independent state, transcript, composer and session.
+            let ids = state.effective_pane_sessions(data.active.as_deref());
+            let pane_b = data.for_session(ids[1].as_deref());
+            let mut pane_actions = Vec::new();
+            let second = state.pane_ui_mut(1);
+            show_pane(
+                ui,
+                right_rect,
+                &pane_b,
+                second,
+                theme,
+                prefs,
+                1,
+                true,
+                &mut pane_actions,
+            );
+            for action in pane_actions {
+                actions.push(AgentAction::Pane {
+                    pane: 1,
+                    action: Box::new(action),
+                });
+            }
+        } else {
+            show_pane(
+                ui,
+                content,
+                data,
+                state,
+                theme,
+                prefs,
+                0,
+                false,
+                &mut actions,
+            );
+        }
+    }
+    actions
+}
+
+/// One conversation pane: composer, changes, todos, banners, transcript and
+/// (in split mode) the per-pane session picker.
+#[allow(clippy::too_many_arguments)]
+fn show_pane(
+    parent: &mut Ui,
+    rect: egui::Rect,
+    data: &AgentData,
+    state: &mut AgentUi,
+    theme: &Theme,
+    prefs: AgentPrefs<'_>,
+    pane: usize,
+    split_mode: bool,
+    actions: &mut Vec<AgentAction>,
+) {
+    let mut pane_ui = parent.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .id_salt(("agent-pane", pane))
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    pane_ui.set_clip_rect(rect);
+    pane_ui.set_width(rect.width());
+    let ui = &mut pane_ui;
+    let avail = ui.max_rect();
+
     // Leave the composer off the floor: it reads as a floating card rather
     // than a strip welded to the bottom edge.
     let mut bottom = avail.bottom() - 18.0;
@@ -587,7 +942,7 @@ pub fn show(
             state,
             &session,
             theme,
-            &mut actions,
+            actions,
         );
     }
 
@@ -617,7 +972,7 @@ pub fn show(
         );
         bottom -= h;
         let mut child = child_ui(ui, rect);
-        error_box(&mut child, err, theme, &mut actions);
+        error_box(&mut child, err, theme, actions);
     }
 
     // 6) Permission approvals.
@@ -629,28 +984,44 @@ pub fn show(
         );
         bottom -= h;
         let mut child = child_ui(ui, rect);
-        permission_card(&mut child, p, theme, &mut actions);
+        permission_card(&mut child, p, theme, actions);
     }
 
-    // 7) Session tabs on top.
-    let tabs_rect = egui::Rect::from_min_max(
-        avail.min,
-        egui::pos2(avail.right(), avail.top() + style::STRIP_H),
-    );
-    let mut tabs_ui = child_ui(ui, tabs_rect);
-    tabs::strip(&mut tabs_ui, data, state, theme, &mut actions);
+    // 7) Top strip: per-pane session picker when split, session tabs otherwise.
+    let strip_h = if split_mode {
+        let pane_rect = egui::Rect::from_min_max(
+            avail.min,
+            egui::pos2(avail.right(), avail.top() + sessions::PANE_HEADER_H),
+        );
+        let mut ph_ui = child_ui(ui, pane_rect);
+        sessions::pane_header(&mut ph_ui, data, state, theme, pane, actions);
+        pane_rect.height()
+    } else {
+        let tabs_rect = egui::Rect::from_min_max(
+            avail.min,
+            egui::pos2(avail.right(), avail.top() + style::STRIP_H),
+        );
+        let mut tabs_ui = child_ui(ui, tabs_rect);
+        tabs::strip(&mut tabs_ui, data, state, theme, actions);
+        tabs_rect.height()
+    };
 
     // 8) Transcript fills the middle.
     let list_rect = egui::Rect::from_min_max(
-        egui::pos2(avail.left(), tabs_rect.bottom()),
-        egui::pos2(avail.right(), bottom.max(tabs_rect.bottom())),
+        egui::pos2(avail.left(), avail.top() + strip_h),
+        egui::pos2(avail.right(), bottom.max(avail.top() + strip_h)),
     );
     if list_rect.height() > 20.0 {
         let mut list_ui = child_ui(ui, list_rect);
         let list_h = list_rect.height();
         state.msg_geo.clear();
+        let salt = if pane == 0 {
+            "agent-transcript".to_string()
+        } else {
+            format!("agent-transcript-{pane}")
+        };
         let mut scroll = egui::ScrollArea::vertical()
-            .id_salt("agent-transcript")
+            .id_salt(salt)
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .max_height(list_h)
@@ -670,12 +1041,12 @@ pub fn show(
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_width(w);
-                        transcript::body(ui, data, state, theme, w, &mut actions);
+                        transcript::body(ui, data, state, theme, w, actions);
                         if signin_open || !data.ready() {
                             if data.messages.is_empty() {
                                 ui.add_space(12.0);
                             }
-                            ui_state_card(ui, data, theme, &mut actions);
+                            ui_state_card(ui, data, theme, actions);
                         }
                     },
                 );
@@ -688,14 +1059,13 @@ pub fn show(
 
     // 9) Composer.
     let mut composer_ui = child_ui(ui, composer_rect);
-    if composer::composer(&mut composer_ui, data, state, theme, prefs, &mut actions) {
+    if composer::composer(&mut composer_ui, data, state, theme, prefs, actions) {
         actions.push(AgentAction::Send);
     }
 
     if state.lightbox.is_some() {
         lightbox(ui.ctx(), state, theme);
     }
-    actions
 }
 
 /// Floating "jump to latest" control, shown whenever the view is scrolled away
@@ -719,7 +1089,7 @@ fn jump_to_latest(
     );
     let resp = ui.interact(
         rect,
-        egui::Id::unique("agent-jump-latest"),
+        ui.make_persistent_id("agent-jump-latest"),
         egui::Sense::click(),
     );
     let hover = resp.hovered();
