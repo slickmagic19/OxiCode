@@ -5122,6 +5122,7 @@ _Exported from OxiCode_
             C::ToggleAgent => self.agent_open = !self.agent_open,
             C::ToggleTerminal => self.toggle_terminal(),
             C::ToggleWrap => self.toggle_word_wrap(),
+            C::MarkdownPreview => self.preview.toggle(),
             C::ShowGit => {
                 self.sidebar_open = true;
                 self.sidebar_view = SidebarView::Git;
@@ -6622,6 +6623,16 @@ _Exported from OxiCode_
         );
         if out.close {
             self.preview.close();
+        }
+        if let Some(target) = out.open_link {
+            let mut bases = Vec::new();
+            if let Some(ws) = self.workspace.clone() {
+                bases.push(ws);
+            }
+            if let Some(parent) = path.as_deref().and_then(|p| p.parent()) {
+                bases.push(parent.to_path_buf());
+            }
+            self.open_link_target(&target, &bases);
         }
     }
 
@@ -9859,6 +9870,14 @@ impl eframe::App for OxiApp {
                 }
                 if let Some((path, line)) = outcome.jump {
                     self.open_file(path, Some(line + 1), Some(1));
+                }
+                if let Some(target) = outcome.open_link {
+                    let mut bases = Vec::new();
+                    if let Some(ws) = self.workspace.clone() {
+                        bases.push(ws);
+                    }
+                    bases.push(self.workspace_cwd());
+                    self.open_link_target(&target, &bases);
                 }
                 if let Some(req) = outcome.run {
                     self.start_test_request(&ctx, req);

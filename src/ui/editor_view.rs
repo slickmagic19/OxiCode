@@ -371,6 +371,9 @@ pub struct ViewState {
     pub find_open: bool,
     pub find_query: String,
     pub find_case: bool,
+    pub find_whole_word: bool,
+    pub find_regex: bool,
+    pub find_error: Option<String>,
     pub find_index: usize,
     /// Restrict find/replace to the selection captured when the find bar's
     /// "in selection" toggle was switched on.
@@ -381,6 +384,8 @@ pub struct ViewState {
     find_rev: u64,
     find_query_cache: String,
     find_case_cache: bool,
+    find_whole_cache: bool,
+    find_regex_cache: bool,
     /// Corner the current Alt+drag column selection started from.
     box_anchor: Option<Pos>,
     last_click: Option<(f64, Pos)>,
@@ -433,6 +438,9 @@ impl Default for ViewState {
             find_open: false,
             find_query: String::new(),
             find_case: false,
+            find_whole_word: false,
+            find_regex: false,
+            find_error: None,
             find_index: 0,
             find_in_selection: false,
             find_scope: None,
@@ -441,6 +449,8 @@ impl Default for ViewState {
             find_rev: 0,
             find_query_cache: String::new(),
             find_case_cache: false,
+            find_whole_cache: false,
+            find_regex_cache: false,
             box_anchor: None,
             last_click: None,
             last_input: -10.0,
@@ -3956,41 +3966,144 @@ fn snippet_picker_popup(
     }
 }
 
+fn find_word_boundary(line: &str, start: usize, end: usize) -> bool {
+    let before_ok = start == 0
+        || !line[..start]
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let after_ok = end >= line.len()
+        || !line[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+    before_ok && after_ok
+}
+
+fn find_regex_line(
+    line: &str,
+    re: &regex_lite::Regex,
+    whole_word: bool,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for m in re.find_iter(line) {
+        if m.start() == m.end() || (whole_word && !find_word_boundary(line, m.start(), m.end())) {
+            continue;
+        }
+        let start = line[..m.start()].chars().count();
+        let end = line[..m.end()].chars().count();
+        out.push((start, end));
+    }
+    out
+}
+
 fn find_matches(buffer: &Buffer, view: &mut ViewState) -> Vec<(Pos, Pos)> {
     if view.find_query.is_empty() {
         view.find_matches.clear();
         view.find_rev = buffer.rev;
         view.find_query_cache.clear();
+        view.find_error = None;
         return Vec::new();
     }
     if view.find_rev != buffer.rev
         || view.find_query_cache != view.find_query
         || view.find_case_cache != view.find_case
+        || view.find_whole_cache != view.find_whole_word
+        || view.find_regex_cache != view.find_regex
         || view.find_scope_cache != view.find_scope
     {
         let mut matches = Vec::new();
-        for (line, text) in buffer.lines.iter().enumerate() {
-            for (start, end) in crate::fs_ops::find_in_line(text, &view.find_query, view.find_case)
+        view.find_error = None;
+        let regex = if view.find_regex {
+            match regex_lite::RegexBuilder::new(&view.find_query)
+                .case_insensitive(!view.find_case)
+                .build()
             {
-                let found = (Pos::new(line, start), Pos::new(line, end));
-                if let Some((lo, hi)) = view.find_scope {
-                    if found.0 < lo || found.1 > hi {
-                        continue;
-                    }
+                Ok(re) => Some(re),
+                Err(err) => {
+                    view.find_error = Some(format!("Invalid pattern: {err}"));
+                    None
                 }
-                matches.push(found);
+            }
+        } else {
+            None
+        };
+        if !view.find_regex || regex.is_some() {
+            for (line, text) in buffer.lines.iter().enumerate() {
+                let hits = if let Some(re) = &regex {
+                    find_regex_line(text, re, view.find_whole_word)
+                } else {
+                    crate::fs_ops::find_in_line_opt(
+                        text,
+                        &view.find_query,
+                        view.find_case,
+                        view.find_whole_word,
+                    )
+                };
+                for (start, end) in hits {
+                    let found = (Pos::new(line, start), Pos::new(line, end));
+                    if let Some((lo, hi)) = view.find_scope {
+                        if found.0 < lo || found.1 > hi {
+                            continue;
+                        }
+                    }
+                    matches.push(found);
+                }
             }
         }
         view.find_matches = matches;
         view.find_rev = buffer.rev;
         view.find_query_cache = view.find_query.clone();
         view.find_case_cache = view.find_case;
+        view.find_whole_cache = view.find_whole_word;
+        view.find_regex_cache = view.find_regex;
         view.find_scope_cache = view.find_scope;
         view.find_index = view
             .find_index
             .min(view.find_matches.len().saturating_sub(1));
     }
     view.find_matches.clone()
+}
+
+fn regex_expanded_replacement(view: &ViewState, matched: &str, replacement: &str) -> String {
+    if !view.find_regex {
+        return replacement.to_string();
+    }
+    let Ok(re) = regex_lite::RegexBuilder::new(&view.find_query)
+        .case_insensitive(!view.find_case)
+        .build()
+    else {
+        return replacement.to_string();
+    };
+    let Some(caps) = re.captures(matched) else {
+        return replacement.to_string();
+    };
+    let mut out = String::new();
+    caps.expand(replacement, &mut out);
+    out
+}
+
+fn replace_find_matches(
+    buffer: &mut Buffer,
+    view: &ViewState,
+    ranges: &[(Pos, Pos)],
+    replacement: &str,
+) {
+    if !view.find_regex {
+        buffer.replace_ranges(ranges, replacement);
+        return;
+    }
+    for &(start, end) in ranges.iter().rev() {
+        let line_text = buffer.line(start.line).to_string();
+        let bstart = crate::util::byte_of_char(&line_text, start.col);
+        let bend = crate::util::byte_of_char(&line_text, end.col);
+        if bstart > bend || bend > line_text.len() {
+            continue;
+        }
+        let matched = &line_text[bstart..bend];
+        let expanded = regex_expanded_replacement(view, matched, replacement);
+        buffer.replace_ranges(&[(start, end)], &expanded);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4006,7 +4119,7 @@ fn find_bar(
 ) {
     let OpenFile { buffer, view, .. } = file;
     let id = ui.scope_id().with("findbar");
-    let width = 436.0;
+    let width = 480.0;
     let pos = pos2(text_rect.right() - width - 12.0, rect.top() + 8.0);
     let mut navigate = 0i32;
     let mut close = false;
@@ -4082,6 +4195,37 @@ fn find_bar(
                         if case.clicked() {
                             view.find_case = !view.find_case;
                         }
+                        let whole = ui
+                            .add(
+                                egui::Button::new(RichText::new("ab").size(11.0).color(
+                                    if view.find_whole_word {
+                                        theme.accent
+                                    } else {
+                                        theme.text_faint
+                                    },
+                                ))
+                                .frame(false),
+                            )
+                            .on_hover_text("Match whole word");
+                        if whole.clicked() {
+                            view.find_whole_word = !view.find_whole_word;
+                        }
+                        let regex = ui
+                            .add(
+                                egui::Button::new(RichText::new(".*").size(11.0).color(
+                                    if view.find_regex {
+                                        theme.accent
+                                    } else {
+                                        theme.text_faint
+                                    },
+                                ))
+                                .frame(false),
+                            )
+                            .on_hover_text("Use regular expression");
+                        if regex.clicked() {
+                            view.find_regex = !view.find_regex;
+                            view.find_error = None;
+                        }
                         if has_selection || view.find_in_selection {
                             let scope = ui
                                 .add(
@@ -4135,6 +4279,10 @@ fn find_bar(
                             close = true;
                         }
                     });
+                    if let Some(err) = &view.find_error {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(err).size(10.5).color(theme.red));
+                    }
                     if view.replace_open {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
@@ -4187,12 +4335,12 @@ fn find_bar(
     }
     if replace_one {
         if let Some(&m) = view.find_matches.get(view.find_index) {
-            buffer.replace_ranges(&[m], &view.replace_text);
+            replace_find_matches(buffer, view, &[m], &view.replace_text);
         }
     }
     if replace_all && !view.find_matches.is_empty() {
         let all = view.find_matches.clone();
-        buffer.replace_ranges(&all, &view.replace_text);
+        replace_find_matches(buffer, view, &all, &view.replace_text);
     }
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         view.find_open = false;
@@ -5331,6 +5479,39 @@ target column",
         select_next_occurrence(&mut b);
         assert_eq!(b.selected_text(), "id");
         assert!(b.selection().unwrap().0.col > second.col);
+    }
+
+    #[test]
+    fn find_respects_case_whole_word_and_regex_toggles() {
+        let b = Buffer::from_text(None, "Cat cat cats\ncat_cat");
+        let mut view = ViewState::default();
+        view.find_query = "cat".into();
+        assert_eq!(find_matches(&b, &mut view).len(), 5);
+        view.find_case = true;
+        assert_eq!(find_matches(&b, &mut view).len(), 4);
+        view.find_case = false;
+        view.find_whole_word = true;
+        assert_eq!(find_matches(&b, &mut view).len(), 2);
+        view.find_whole_word = false;
+        view.find_regex = true;
+        view.find_query = "c.t".into();
+        assert_eq!(find_matches(&b, &mut view).len(), 5);
+        view.find_query = "(".into();
+        assert!(find_matches(&b, &mut view).is_empty());
+        assert!(view.find_error.is_some(), "invalid regex reports an error");
+        assert!(view.find_error.as_deref().unwrap().contains("Invalid pattern"));
+    }
+
+    #[test]
+    fn regex_replace_expands_captures_in_the_active_file() {
+        let mut b = Buffer::from_text(None, "x=1\ny=2");
+        let mut view = ViewState::default();
+        view.find_query = r"(\w)=(\d)".into();
+        view.find_regex = true;
+        let ranges = find_matches(&b, &mut view);
+        assert_eq!(ranges.len(), 2);
+        replace_find_matches(&mut b, &view, &ranges, "$2=$1");
+        assert_eq!(b.text(), "1=x\n2=y");
     }
 
     #[test]
