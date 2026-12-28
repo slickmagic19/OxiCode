@@ -13,6 +13,7 @@ pub mod git;
 pub mod highlight;
 pub mod icons;
 pub mod image_util;
+pub mod keymap;
 pub mod lang;
 pub mod mcp;
 pub mod model_config;

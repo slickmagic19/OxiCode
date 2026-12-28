@@ -57,15 +57,17 @@ pub enum Page {
     Window,
     Features,
     Application,
+    Keybindings,
 }
 
 impl Page {
-    const ALL: [Page; 5] = [
+    const ALL: [Page; 6] = [
         Page::TextEditor,
         Page::Workbench,
         Page::Window,
         Page::Features,
         Page::Application,
+        Page::Keybindings,
     ];
 
     fn label(self) -> &'static str {
@@ -75,6 +77,7 @@ impl Page {
             Page::Window => "Window",
             Page::Features => "Features",
             Page::Application => "Application",
+            Page::Keybindings => "Keyboard Shortcuts",
         }
     }
 
@@ -118,8 +121,10 @@ struct State {
     offset: f32,
     sections: Vec<(Page, f32)>,
     jump: Option<Page>,
-    counts: [usize; 5],
+    counts: [usize; 6],
     total: usize,
+    /// Action id whose shortcut is waiting for the next key chord.
+    capture: Option<String>,
     /// Which category the rail last settled on, so a change made outside the
     /// view (the update badge opening Application) still scrolls there.
     applied: Option<Page>,
@@ -127,6 +132,15 @@ struct State {
 
 fn state_id() -> egui::Id {
     egui::Id::unique("settings-state")
+}
+
+/// True while a shortcut row is waiting for its next key chord, so the app's
+/// global shortcut handler stays out of the way.
+pub fn capturing(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<State>(state_id())
+            .is_some_and(|st| st.capture.is_some())
+    })
 }
 
 pub fn show(
@@ -148,10 +162,41 @@ pub fn show(
     } = view;
     let mut action = SettingsAction::default();
     let ctx = ui.ctx().clone();
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let mut st = ctx.data(|d| d.get_temp::<State>(state_id()).unwrap_or_default());
+    let was_capturing = st.capture.is_some();
+    if let Some(id) = st.capture.clone() {
+        let captured = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        if let Some((key, modifiers)) = captured {
+            st.capture = None;
+            if key != egui::Key::Escape {
+                let chord = crate::keymap::chord_from_event(&modifiers, key);
+                let text = crate::keymap::format_chord(&chord);
+                let default = crate::keymap::action(&id)
+                    .map(|a| a.default)
+                    .unwrap_or_default();
+                if text.eq_ignore_ascii_case(default) {
+                    settings.keybindings.remove(&id);
+                } else {
+                    settings.keybindings.insert(id.clone(), text);
+                }
+                action.edited = true;
+            }
+            ctx.request_repaint();
+        }
+    }
+    if !was_capturing && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         action.close = true;
     }
-    let mut st = ctx.data(|d| d.get_temp::<State>(state_id()).unwrap_or_default());
     if st.applied != Some(*page) {
         st.jump = Some(*page);
     }
@@ -191,7 +236,7 @@ pub fn show(
 
     // Pass one while searching: count matches per category without painting
     // anything, so empty sections stay out of the rail and the list.
-    let mut counts = [0usize; 5];
+    let mut counts = [0usize; 6];
     if searching {
         let mut dry = Rows::counting(&st.query);
         let mut sink = SettingsAction::default();
@@ -222,6 +267,17 @@ pub fn show(
             &mut sink,
         );
         counts[4] = dry.total - mark;
+        mark = dry.total;
+        keybindings(
+            ui,
+            settings,
+            defaults,
+            theme,
+            &mut dry,
+            &mut sink,
+            &mut st.capture,
+        );
+        counts[5] = dry.total - mark;
         st.counts = counts;
         st.total = dry.total;
     }
@@ -361,6 +417,18 @@ pub fn show(
                 theme,
                 &mut rows,
                 &mut action,
+            );
+        }
+        if shown(5) {
+            heading(ui, Page::Keybindings);
+            keybindings(
+                ui,
+                settings,
+                defaults,
+                theme,
+                &mut rows,
+                &mut action,
+                &mut st.capture,
             );
         }
         ui.add_space(40.0);
@@ -1082,6 +1150,26 @@ fn workbench(
         }
         action.edited |= out.changed;
     }
+    if rows.hit(
+        "Workbench: Restore Session on Startup",
+        "Reopen the last workspace folder, its tabs, the active file and its cursor position when OxiCode starts.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Workbench: Restore Session on Startup",
+            "Reopen the last workspace folder, its tabs, the active file and its cursor position when OxiCode starts.",
+            s.restore_session != d.restore_session,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.restore_session),
+        );
+        if out.reset {
+            s.restore_session = d.restore_session;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
 }
 
 fn window(
@@ -1768,6 +1856,84 @@ fn usage_bar(ui: &mut Ui, theme: &Theme, usage: Usage) {
 // ── Rows ────────────────────────────────────────────────────────────────────
 
 /// Matches setting rows against the search box and counts what survived.
+fn category_heading(ui: &mut Ui, theme: &Theme, title: &str) {
+    ui.add_space(12.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    ui.painter().text(
+        pos2(rect.left() + PAD, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        theme::ui_medium(11.5),
+        theme.text_faint,
+    );
+}
+
+fn keybindings(
+    ui: &mut Ui,
+    s: &mut Settings,
+    d: &Settings,
+    theme: &Theme,
+    rows: &mut Rows<'_>,
+    action: &mut SettingsAction,
+    capture: &mut Option<String>,
+) {
+    let mut category = "";
+    for item in crate::keymap::ACTIONS {
+        if !rows.hit(item.title, item.desc) {
+            continue;
+        }
+        if category != item.category {
+            category = item.category;
+            category_heading(ui, theme, item.category);
+        }
+        let text = crate::keymap::chord_text(s, item);
+        let clashes = crate::keymap::conflicts(s, item.id);
+        let capturing = capture.as_deref() == Some(item.id);
+        let modified =
+            crate::keymap::effective_chord(s, item) != crate::keymap::effective_chord(d, item);
+        let out = setting(
+            ui,
+            theme,
+            item.title,
+            item.desc,
+            modified,
+            380.0,
+            26.0,
+            |ui| {
+                let mut changed = false;
+                if modified && crate::ui::ghost_button(ui, "Reset", theme).clicked() {
+                    s.keybindings.remove(item.id);
+                    changed = true;
+                }
+                let label = if capturing { "Press keys…" } else { "Rebind" };
+                if crate::ui::ghost_button(ui, label, theme).clicked() {
+                    *capture = if capturing {
+                        None
+                    } else {
+                        Some(item.id.to_string())
+                    };
+                    changed = true;
+                }
+                ui.label(RichText::new(&text).size(11.5).color(if capturing {
+                    theme.accent_text
+                } else {
+                    theme.text
+                }));
+                if !capturing && !clashes.is_empty() {
+                    ui.label(RichText::new("Conflict").size(11.0).color(theme.yellow))
+                        .on_hover_text(
+                            RichText::new(format!("Also bound to: {}", clashes.join(", ")))
+                                .size(11.0)
+                                .color(theme.text_dim),
+                        );
+                }
+                changed
+            },
+        );
+        action.edited |= out.changed;
+    }
+}
+
 struct Rows<'a> {
     query: &'a str,
     total: usize,

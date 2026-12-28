@@ -1,0 +1,742 @@
+//! Keyboard shortcuts: the shipped defaults, user overrides stored in
+//! `Settings.keybindings`, and chord parsing/matching for the shortcut
+//! handler. A chord is a single key with Ctrl/Shift/Alt modifiers, written
+//! like `Ctrl+Shift+K`.
+
+use crate::config::Settings;
+use egui::{Key, Modifiers};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chord {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key: Key,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Action {
+    /// Stable id stored as the key in `Settings.keybindings`.
+    pub id: &'static str,
+    pub title: &'static str,
+    pub desc: &'static str,
+    pub category: &'static str,
+    /// Chord shipped with OxiCode.
+    pub default: &'static str,
+}
+
+/// Shortcuts grouped by category, in the order the settings page shows them.
+/// Every default matches the binding handled in `OxiApp::handle_shortcuts`.
+pub const ACTIONS: &[Action] = &[
+    // Navigation
+    Action {
+        id: "quick_open",
+        title: "Go to File",
+        desc: "Quick Open: jump to a workspace file by name.",
+        category: "Navigation",
+        default: "Ctrl+P",
+    },
+    Action {
+        id: "workspace_symbols",
+        title: "Go to Symbol in Workspace",
+        desc: "Search every symbol across the workspace.",
+        category: "Navigation",
+        default: "Ctrl+T",
+    },
+    Action {
+        id: "command_palette",
+        title: "Command Palette",
+        desc: "Show every OxiCode command in the palette.",
+        category: "Navigation",
+        default: "Ctrl+Shift+P",
+    },
+    Action {
+        id: "workspace_search",
+        title: "Workspace Search",
+        desc: "Find text across every file in the folder.",
+        category: "Navigation",
+        default: "Ctrl+Shift+F",
+    },
+    Action {
+        id: "go_to_symbol",
+        title: "Go to Symbol",
+        desc: "Jump to a function, type or heading in the active file.",
+        category: "Navigation",
+        default: "Ctrl+Shift+O",
+    },
+    Action {
+        id: "go_to_line",
+        title: "Go to Line",
+        desc: "Jump to a line number in the active file.",
+        category: "Navigation",
+        default: "Ctrl+G",
+    },
+    Action {
+        id: "goto_definition",
+        title: "Go to Definition",
+        desc: "Open the definition of the symbol at the caret.",
+        category: "Navigation",
+        default: "F12",
+    },
+    Action {
+        id: "find_references",
+        title: "Find References",
+        desc: "List every use of the symbol at the caret.",
+        category: "Navigation",
+        default: "Shift+F12",
+    },
+    Action {
+        id: "nav_back",
+        title: "Go Back",
+        desc: "Return to the previous location in navigation history.",
+        category: "Navigation",
+        default: "Alt+Left",
+    },
+    Action {
+        id: "nav_forward",
+        title: "Go Forward",
+        desc: "Move forward in navigation history.",
+        category: "Navigation",
+        default: "Alt+Right",
+    },
+    // Files
+    Action {
+        id: "save",
+        title: "Save",
+        desc: "Write the active file to disk.",
+        category: "Files",
+        default: "Ctrl+S",
+    },
+    Action {
+        id: "save_as",
+        title: "Save As",
+        desc: "Write the active file under a new name.",
+        category: "Files",
+        default: "Ctrl+Shift+S",
+    },
+    Action {
+        id: "save_all",
+        title: "Save All",
+        desc: "Write every dirty file to disk.",
+        category: "Files",
+        default: "Ctrl+Alt+S",
+    },
+    Action {
+        id: "close_tab",
+        title: "Close Tab",
+        desc: "Close the active editor tab.",
+        category: "Files",
+        default: "Ctrl+W",
+    },
+    Action {
+        id: "reopen_closed",
+        title: "Reopen Closed Tab",
+        desc: "Bring back the last closed editor tab.",
+        category: "Files",
+        default: "Ctrl+Shift+T",
+    },
+    Action {
+        id: "new_file",
+        title: "New Text File",
+        desc: "Start an empty untitled buffer.",
+        category: "Files",
+        default: "Ctrl+N",
+    },
+    Action {
+        id: "open_folder",
+        title: "Open Folder",
+        desc: "Pick another workspace folder.",
+        category: "Files",
+        default: "Ctrl+O",
+    },
+    Action {
+        id: "split_editor",
+        title: "Split Editor",
+        desc: "Toggle the second editor group.",
+        category: "Files",
+        default: "Ctrl+\\",
+    },
+    // Editing
+    Action {
+        id: "word_wrap",
+        title: "Toggle Word Wrap",
+        desc: "Wrap lines that run past the edge of the editor.",
+        category: "Editing",
+        default: "Alt+Z",
+    },
+    Action {
+        id: "format_document",
+        title: "Format Document",
+        desc: "Run the language formatter on the active file.",
+        category: "Editing",
+        default: "Alt+Shift+F",
+    },
+    // View
+    Action {
+        id: "toggle_terminal",
+        title: "Toggle Terminal",
+        desc: "Show or hide the integrated terminal.",
+        category: "View",
+        default: "Ctrl+`",
+    },
+    Action {
+        id: "toggle_sidebar",
+        title: "Toggle Sidebar",
+        desc: "Show or hide the explorer sidebar.",
+        category: "View",
+        default: "Ctrl+B",
+    },
+    Action {
+        id: "toggle_agent",
+        title: "Toggle Agent Panel",
+        desc: "Show or hide the agent chat panel.",
+        category: "View",
+        default: "Ctrl+J",
+    },
+    Action {
+        id: "settings",
+        title: "Open Settings",
+        desc: "Open the Settings tab in the editor area.",
+        category: "View",
+        default: "Ctrl+,",
+    },
+    Action {
+        id: "toggle_fullscreen",
+        title: "Toggle Full Screen",
+        desc: "Fill the display with the OxiCode window.",
+        category: "View",
+        default: "F11",
+    },
+    Action {
+        id: "zoom_in",
+        title: "Zoom In",
+        desc: "Increase the editor font size.",
+        category: "View",
+        default: "Ctrl+=",
+    },
+    Action {
+        id: "zoom_out",
+        title: "Zoom Out",
+        desc: "Decrease the editor font size.",
+        category: "View",
+        default: "Ctrl+-",
+    },
+    Action {
+        id: "reset_zoom",
+        title: "Reset Zoom",
+        desc: "Return the editor font size to its saved value.",
+        category: "View",
+        default: "Ctrl+0",
+    },
+    // Panels
+    Action {
+        id: "explorer",
+        title: "Show Explorer",
+        desc: "Open the sidebar on the file explorer.",
+        category: "Panels",
+        default: "Ctrl+Shift+E",
+    },
+    Action {
+        id: "git_view",
+        title: "Show Source Control",
+        desc: "Open the sidebar on the Git view.",
+        category: "Panels",
+        default: "Ctrl+Shift+G",
+    },
+    Action {
+        id: "api_panel",
+        title: "Toggle API Panel",
+        desc: "Show or hide the API client view.",
+        category: "Panels",
+        default: "Ctrl+Shift+A",
+    },
+    // Tabs
+    Action {
+        id: "next_tab",
+        title: "Next Tab",
+        desc: "Switch to the next open editor.",
+        category: "Tabs",
+        default: "Ctrl+Tab",
+    },
+    Action {
+        id: "prev_tab",
+        title: "Previous Tab",
+        desc: "Switch to the previous open editor.",
+        category: "Tabs",
+        default: "Ctrl+Shift+Tab",
+    },
+];
+
+pub fn action(id: &str) -> Option<&'static Action> {
+    ACTIONS.iter().find(|action| action.id == id)
+}
+
+fn default_chord(action: &Action) -> Chord {
+    parse_chord(action.default).expect("shipped shortcut chords are valid")
+}
+
+/// The chord an action currently uses: the user's override when it parses,
+/// otherwise the shipped default.
+pub fn effective_chord(settings: &Settings, action: &Action) -> Chord {
+    settings
+        .keybindings
+        .get(action.id)
+        .and_then(|text| parse_chord(text))
+        .unwrap_or_else(|| default_chord(action))
+}
+
+pub fn chord_text(settings: &Settings, action: &Action) -> String {
+    format_chord(&effective_chord(settings, action))
+}
+
+/// True when the action's chord differs from the shipped default.
+pub fn is_overridden(settings: &Settings, action: &Action) -> bool {
+    effective_chord(settings, action) != default_chord(action)
+}
+
+/// Titles of the other actions currently bound to the same chord.
+pub fn conflicts(settings: &Settings, id: &str) -> Vec<&'static str> {
+    let Some(me) = action(id) else {
+        return Vec::new();
+    };
+    let chord = effective_chord(settings, me);
+    ACTIONS
+        .iter()
+        .filter(|other| other.id != me.id && effective_chord(settings, other) == chord)
+        .map(|other| other.title)
+        .collect()
+}
+
+/// Parse `Ctrl+Shift+K` into a chord. Modifier names are case-insensitive;
+/// the final token is the key (`A`-`Z`, `0`-`9`, `F1`-`F12`, `Backtick`,
+/// `Backslash`, `Comma`, `=` and the like).
+pub fn parse_chord(text: &str) -> Option<Chord> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // `Ctrl++` cannot be split on `+` as-is: the key is a literal plus.
+    if let Some(head) = trimmed.strip_suffix("++") {
+        let mut chord = parse_chord(head)?;
+        chord.key = Key::Equals;
+        return Some(chord);
+    }
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let parts: Vec<&str> = trimmed
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let (last, modifiers) = parts.split_last()?;
+    for part in modifiers {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "cmd" | "command" => ctrl = true,
+            "shift" => shift = true,
+            "alt" | "option" => alt = true,
+            _ => return None,
+        }
+    }
+    let key = parse_key(last)?;
+    Some(Chord {
+        ctrl,
+        shift,
+        alt,
+        key,
+    })
+}
+
+pub fn format_chord(chord: &Chord) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if chord.ctrl {
+        parts.push("Ctrl".into());
+    }
+    if chord.shift {
+        parts.push("Shift".into());
+    }
+    if chord.alt {
+        parts.push("Alt".into());
+    }
+    parts.push(key_name(chord.key).to_string());
+    parts.join("+")
+}
+
+/// Build a chord from an egui key event's modifiers and key.
+pub fn chord_from_event(modifiers: &Modifiers, key: Key) -> Chord {
+    Chord {
+        ctrl: modifiers.command || modifiers.ctrl,
+        shift: modifiers.shift,
+        alt: modifiers.alt,
+        key,
+    }
+}
+
+pub fn parse_key(name: &str) -> Option<Key> {
+    let up = name.trim().to_ascii_uppercase();
+    let named = match up.as_str() {
+        "BACKTICK" | "`" => Some(Key::Backtick),
+        "BACKSLASH" | "\\" => Some(Key::Backslash),
+        "COMMA" | "," => Some(Key::Comma),
+        "PERIOD" | "." => Some(Key::Period),
+        "SLASH" | "/" => Some(Key::Slash),
+        "MINUS" | "-" => Some(Key::Minus),
+        "EQUALS" | "=" | "PLUS" | "+" => Some(Key::Equals),
+        "SEMICOLON" | ";" => Some(Key::Semicolon),
+        "QUOTE" | "'" => Some(Key::Quote),
+        "OPENBRACKET" | "[" => Some(Key::OpenBracket),
+        "CLOSEBRACKET" | "]" => Some(Key::CloseBracket),
+        "TAB" => Some(Key::Tab),
+        "ENTER" | "RETURN" => Some(Key::Enter),
+        "SPACE" => Some(Key::Space),
+        "ESCAPE" | "ESC" => Some(Key::Escape),
+        "BACKSPACE" => Some(Key::Backspace),
+        "DELETE" | "DEL" => Some(Key::Delete),
+        "INSERT" => Some(Key::Insert),
+        "HOME" => Some(Key::Home),
+        "END" => Some(Key::End),
+        "PAGEUP" | "PGUP" => Some(Key::PageUp),
+        "PAGEDOWN" | "PGDN" => Some(Key::PageDown),
+        "UP" | "ARROWUP" => Some(Key::ArrowUp),
+        "DOWN" | "ARROWDOWN" => Some(Key::ArrowDown),
+        "LEFT" | "ARROWLEFT" => Some(Key::ArrowLeft),
+        "RIGHT" | "ARROWRIGHT" => Some(Key::ArrowRight),
+        _ => None,
+    };
+    if named.is_some() {
+        return named;
+    }
+    if up.len() == 1 {
+        let ch = up.chars().next()?;
+        return match ch {
+            'A' => Some(Key::A),
+            'B' => Some(Key::B),
+            'C' => Some(Key::C),
+            'D' => Some(Key::D),
+            'E' => Some(Key::E),
+            'F' => Some(Key::F),
+            'G' => Some(Key::G),
+            'H' => Some(Key::H),
+            'I' => Some(Key::I),
+            'J' => Some(Key::J),
+            'K' => Some(Key::K),
+            'L' => Some(Key::L),
+            'M' => Some(Key::M),
+            'N' => Some(Key::N),
+            'O' => Some(Key::O),
+            'P' => Some(Key::P),
+            'Q' => Some(Key::Q),
+            'R' => Some(Key::R),
+            'S' => Some(Key::S),
+            'T' => Some(Key::T),
+            'U' => Some(Key::U),
+            'V' => Some(Key::V),
+            'W' => Some(Key::W),
+            'X' => Some(Key::X),
+            'Y' => Some(Key::Y),
+            'Z' => Some(Key::Z),
+            '0' => Some(Key::Num0),
+            '1' => Some(Key::Num1),
+            '2' => Some(Key::Num2),
+            '3' => Some(Key::Num3),
+            '4' => Some(Key::Num4),
+            '5' => Some(Key::Num5),
+            '6' => Some(Key::Num6),
+            '7' => Some(Key::Num7),
+            '8' => Some(Key::Num8),
+            '9' => Some(Key::Num9),
+            _ => None,
+        };
+    }
+    let number = up.strip_prefix('F')?.parse::<u8>().ok()?;
+    Some(match number {
+        1 => Key::F1,
+        2 => Key::F2,
+        3 => Key::F3,
+        4 => Key::F4,
+        5 => Key::F5,
+        6 => Key::F6,
+        7 => Key::F7,
+        8 => Key::F8,
+        9 => Key::F9,
+        10 => Key::F10,
+        11 => Key::F11,
+        12 => Key::F12,
+        13 => Key::F13,
+        14 => Key::F14,
+        15 => Key::F15,
+        16 => Key::F16,
+        17 => Key::F17,
+        18 => Key::F18,
+        19 => Key::F19,
+        20 => Key::F20,
+        _ => return None,
+    })
+}
+
+/// The canonical name for a key, used in stored overrides and shown in the UI.
+pub fn key_name(key: Key) -> &'static str {
+    match key {
+        Key::A => "A",
+        Key::B => "B",
+        Key::C => "C",
+        Key::D => "D",
+        Key::E => "E",
+        Key::F => "F",
+        Key::G => "G",
+        Key::H => "H",
+        Key::I => "I",
+        Key::J => "J",
+        Key::K => "K",
+        Key::L => "L",
+        Key::M => "M",
+        Key::N => "N",
+        Key::O => "O",
+        Key::P => "P",
+        Key::Q => "Q",
+        Key::R => "R",
+        Key::S => "S",
+        Key::T => "T",
+        Key::U => "U",
+        Key::V => "V",
+        Key::W => "W",
+        Key::X => "X",
+        Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        Key::F13 => "F13",
+        Key::F14 => "F14",
+        Key::F15 => "F15",
+        Key::F16 => "F16",
+        Key::F17 => "F17",
+        Key::F18 => "F18",
+        Key::F19 => "F19",
+        Key::F20 => "F20",
+        Key::Backtick => "Backtick",
+        Key::Backslash => "\\",
+        Key::Comma => "Comma",
+        Key::Period => "Period",
+        Key::Slash => "Slash",
+        Key::Minus => "Minus",
+        Key::Equals | Key::Plus => "=",
+        Key::Semicolon => "Semicolon",
+        Key::Quote => "Quote",
+        Key::OpenBracket => "OpenBracket",
+        Key::CloseBracket => "CloseBracket",
+        Key::Tab => "Tab",
+        Key::Enter => "Enter",
+        Key::Space => "Space",
+        Key::Escape => "Escape",
+        Key::Backspace => "Backspace",
+        Key::Delete => "Delete",
+        Key::Insert => "Insert",
+        Key::Home => "Home",
+        Key::End => "End",
+        Key::PageUp => "PageUp",
+        Key::PageDown => "PageDown",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        other => {
+            let _ = other;
+            "Key"
+        }
+    }
+}
+
+impl Chord {
+    pub fn matches(&self, ctrl: bool, shift: bool, alt: bool, key: Key) -> bool {
+        self.ctrl == ctrl && self.shift == shift && self.alt == alt && key_matches(self.key, key)
+    }
+
+    fn matches_pressed(&self, pressed: impl Fn(Key) -> bool) -> bool {
+        if self.key == Key::Equals {
+            pressed(Key::Equals) || pressed(Key::Plus)
+        } else {
+            pressed(self.key)
+        }
+    }
+}
+
+fn key_matches(bound: Key, key: Key) -> bool {
+    bound == key || (bound == Key::Equals && key == Key::Plus)
+}
+
+/// The shortcuts as the app runs them: defaults overlaid with overrides.
+#[derive(Clone, Debug, Default)]
+pub struct Keymap {
+    chords: BTreeMap<&'static str, Chord>,
+}
+
+impl Keymap {
+    pub fn from_settings(settings: &Settings) -> Self {
+        let chords = ACTIONS
+            .iter()
+            .map(|action| (action.id, effective_chord(settings, action)))
+            .collect();
+        Self { chords }
+    }
+
+    pub fn chord(&self, id: &str) -> Option<Chord> {
+        self.chords.get(id).copied()
+    }
+
+    /// Whether `id` is bound to the given modifiers and a key this frame
+    /// reports as pressed.
+    pub fn hit(
+        &self,
+        id: &str,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        pressed: impl Fn(Key) -> bool,
+    ) -> bool {
+        match self.chords.get(id) {
+            Some(chord) => {
+                chord.ctrl == ctrl
+                    && chord.shift == shift
+                    && chord.alt == alt
+                    && chord.matches_pressed(pressed)
+            }
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_format_chords() {
+        let chord = parse_chord("Ctrl+Shift+K").unwrap();
+        assert!(chord.ctrl && chord.shift && !chord.alt);
+        assert_eq!(chord.key, Key::K);
+        assert_eq!(format_chord(&chord), "Ctrl+Shift+K");
+
+        let chord = parse_chord("alt+z").unwrap();
+        assert!(chord.alt && !chord.ctrl && !chord.shift);
+        assert_eq!(chord.key, Key::Z);
+        assert_eq!(format_chord(&chord), "Alt+Z");
+
+        let chord = parse_chord("Ctrl+\\").unwrap();
+        assert_eq!(chord.key, Key::Backslash);
+        assert_eq!(format_chord(&chord), "Ctrl+\\");
+
+        let chord = parse_chord("F12").unwrap();
+        assert!(!chord.ctrl && chord.key == Key::F12);
+        assert_eq!(format_chord(&chord), "F12");
+
+        assert!(parse_chord("").is_none());
+        assert!(parse_chord("Hyper+K").is_none());
+        assert!(parse_chord("Ctrl+").is_none());
+        assert!(parse_chord("Ctrl+NotAKey").is_none());
+    }
+
+    #[test]
+    fn every_default_parses_and_is_unique() {
+        let mut seen: Vec<Chord> = Vec::new();
+        for action in ACTIONS {
+            let chord = parse_chord(action.default).unwrap_or_else(|| {
+                panic!("{} default `{}` does not parse", action.id, action.default)
+            });
+            assert!(
+                !seen.contains(&chord),
+                "duplicate default chord on {}",
+                action.id
+            );
+            assert_eq!(
+                parse_chord(&format_chord(&chord)),
+                Some(chord),
+                "{} round-trips",
+                action.id
+            );
+            seen.push(chord);
+        }
+    }
+
+    #[test]
+    fn chord_matching() {
+        let chord = parse_chord("Ctrl+Shift+K").unwrap();
+        assert!(chord.matches(true, true, false, Key::K));
+        assert!(!chord.matches(true, false, false, Key::K));
+        assert!(!chord.matches(true, true, false, Key::J));
+        assert!(!chord.matches(false, true, true, Key::K));
+
+        let zoom = parse_chord("Ctrl+=").unwrap();
+        assert!(zoom.matches(true, false, false, Key::Equals));
+        assert!(zoom.matches(true, false, false, Key::Plus));
+    }
+
+    #[test]
+    fn overrides_apply_and_reset_falls_back_to_default() {
+        let mut settings = Settings::default();
+        let quick = action("quick_open").unwrap();
+        assert_eq!(chord_text(&settings, quick), "Ctrl+P");
+        assert!(!is_overridden(&settings, quick));
+        settings
+            .keybindings
+            .insert("quick_open".into(), "Ctrl+Shift+K".into());
+        assert_eq!(chord_text(&settings, quick), "Ctrl+Shift+K");
+        assert!(is_overridden(&settings, quick));
+
+        let keys = Keymap::from_settings(&settings);
+        assert!(keys.hit("quick_open", true, true, false, |k| k == Key::K));
+        assert!(!keys.hit("quick_open", true, false, false, |k| k == Key::P));
+        assert!(!keys.hit("save", true, true, false, |k| k == Key::K));
+
+        settings.keybindings.remove("quick_open");
+        assert_eq!(chord_text(&settings, quick), "Ctrl+P");
+    }
+
+    #[test]
+    fn bad_override_falls_back_to_default() {
+        let mut settings = Settings::default();
+        settings
+            .keybindings
+            .insert("save".into(), "not a chord".into());
+        let save = action("save").unwrap();
+        assert_eq!(chord_text(&settings, save), "Ctrl+S");
+        assert!(!is_overridden(&settings, save));
+    }
+
+    #[test]
+    fn conflicts_are_reported_both_ways() {
+        let mut settings = Settings::default();
+        assert!(conflicts(&settings, "save").is_empty());
+        settings
+            .keybindings
+            .insert("save".into(), "Ctrl+Shift+F".into());
+        let hit = conflicts(&settings, "save");
+        assert_eq!(hit, vec!["Workspace Search"]);
+        let other = conflicts(&settings, "workspace_search");
+        assert_eq!(other, vec!["Save"]);
+        settings
+            .keybindings
+            .insert("save".into(), "Ctrl+Alt+W".into());
+        assert!(conflicts(&settings, "save").is_empty());
+    }
+}
