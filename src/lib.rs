@@ -5,6 +5,7 @@ pub mod brand;
 pub mod checkpoints;
 pub mod cli;
 pub mod clipboard;
+pub mod completion;
 pub mod config;
 pub mod design;
 pub mod diagnostics;

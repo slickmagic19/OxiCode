@@ -62,6 +62,8 @@ pub enum Command {
     OpenTrash,
     FileHistory,
     OpenRecentWorkspace,
+    ToggleGhostText,
+    SuggestCompletion,
 }
 
 pub struct PaletteState {
@@ -151,6 +153,8 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
             "Ctrl+Shift+R",
         ),
         ("Run All Tests", Command::RunAllTests, "Ctrl+Shift+Alt+R"),
+        ("Toggle Ghost-Text Completion", Command::ToggleGhostText, ""),
+        ("Suggest Completion", Command::SuggestCompletion, "Alt+\\"),
     ]
 }
 
