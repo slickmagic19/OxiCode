@@ -91,6 +91,111 @@ pub fn attachment_from_file(path: &std::path::Path) -> Result<Attachment, String
     }
 }
 
+/// Largest file an `@path` mention will inline into a prompt.
+pub const MAX_MENTION_BYTES: u64 = 200 * 1024;
+
+fn mention_boundary(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '(' | '[' | '{' | '<' | '"' | '\'' | ',' | ';' | ':' | '>'
+        )
+}
+
+fn mention_token_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '~' | '+' | '#')
+}
+
+/// Paths mentioned as `@<path>` at a word boundary, in order, de-duplicated.
+pub fn mention_tokens(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '@' || (i > 0 && !mention_boundary(chars[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < chars.len() && mention_token_char(chars[end]) {
+            end += 1;
+        }
+        let token: String = chars[start..end].iter().collect();
+        let token = token.trim_end_matches('.').to_string();
+        if !token.is_empty() && !out.contains(&token) {
+            out.push(token);
+        }
+        i = end.max(i + 1);
+    }
+    out
+}
+
+fn resolve_mention(root: &std::path::Path, token: &str) -> Option<std::path::PathBuf> {
+    let rel = token.trim_start_matches("./").replace('\\', "/");
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains("..")
+        || rel.contains(':')
+        || rel.ends_with('/')
+    {
+        return None;
+    }
+    let path = root.join(rel);
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Turn `@path` mentions that resolve inside the workspace into file
+/// attachments. Missing tokens stay plain text; oversized files are skipped
+/// with a notice.
+pub fn mention_attachments(
+    text: &str,
+    workspace: Option<&std::path::Path>,
+) -> (Vec<Attachment>, Vec<String>) {
+    let mut atts = Vec::new();
+    let mut notices = Vec::new();
+    let Some(root) = workspace else {
+        return (atts, notices);
+    };
+    for token in mention_tokens(text) {
+        let Some(path) = resolve_mention(root, &token) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > MAX_MENTION_BYTES {
+            notices.push(format!(
+                "Skipped @{token}: {} is larger than {} KB",
+                token,
+                MAX_MENTION_BYTES / 1024
+            ));
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(content) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| token.clone());
+        atts.push(Attachment::text(name, content));
+    }
+    (atts, notices)
+}
+
+/// Format an attachment exactly as the send pipeline appends it to a prompt.
+pub fn attachment_block(a: &Attachment) -> String {
+    format!("\n\nAttached file: {}\n```\n{}\n```", a.name, a.content)
+}
+
 impl Default for AgentStatus {
     fn default() -> Self {
         AgentStatus::Offline("Open a folder to start Kilo Code".into())
@@ -221,6 +326,16 @@ pub struct AgentUi {
     pub reason_edits: HashMap<String, String>,
     pub reason_edit: Option<String>,
     pub reason_draft: String,
+    /// Workspace-relative files offered by the `@` mention picker.
+    pub mention_files: Vec<String>,
+    pub mention_selected: usize,
+    /// Query key the selection belongs to, so a new query resets it.
+    pub mention_key: Option<String>,
+    /// A mention the user dismissed with Escape; stays closed until it changes.
+    pub mention_dismissed: Option<String>,
+    /// Saved prompt templates, mirrored to the config dir.
+    pub templates: Vec<crate::config::PromptTemplate>,
+    pub template_name: String,
 }
 
 impl AgentUi {
