@@ -371,10 +371,17 @@ pub struct ViewState {
     pub find_query: String,
     pub find_case: bool,
     pub find_index: usize,
+    /// Restrict find/replace to the selection captured when the find bar's
+    /// "in selection" toggle was switched on.
+    pub find_in_selection: bool,
+    find_scope: Option<(Pos, Pos)>,
+    find_scope_cache: Option<(Pos, Pos)>,
     find_matches: Vec<(Pos, Pos)>,
     find_rev: u64,
     find_query_cache: String,
     find_case_cache: bool,
+    /// Corner the current Alt+drag column selection started from.
+    box_anchor: Option<Pos>,
     last_click: Option<(f64, Pos)>,
     last_input: f64,
     pub seen_cursor: Option<Pos>,
@@ -415,10 +422,14 @@ impl Default for ViewState {
             find_query: String::new(),
             find_case: false,
             find_index: 0,
+            find_in_selection: false,
+            find_scope: None,
+            find_scope_cache: None,
             find_matches: Vec::new(),
             find_rev: 0,
             find_query_cache: String::new(),
             find_case_cache: false,
+            box_anchor: None,
             last_click: None,
             last_input: -10.0,
             seen_cursor: None,
@@ -919,6 +930,13 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
 
         let pointer = resp.interact_pointer_pos();
         let on_scrollbar = pointer.is_some_and(|p| p.x > rect.right() - 16.0);
+        let alt_held = ui.input(|i| i.modifiers.alt);
+        if resp.drag_started_by(PointerButton::Primary) && alt_held {
+            view.box_anchor = Some(buffer.cursor);
+        }
+        if resp.drag_stopped() {
+            view.box_anchor = None;
+        }
         if resp.double_clicked() && !on_scrollbar {
             if let Some(p) = pointer {
                 let pos = hit_test(
@@ -1050,6 +1068,25 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                     let frac =
                         ((p.x - text_rect.left()) / text_rect.width().max(1.0)).clamp(0.0, 1.0);
                     view.scroll_x = frac * max_scroll_x;
+                } else if alt_held {
+                    let pos = hit_test(
+                        ui,
+                        p,
+                        text_rect,
+                        view,
+                        buffer,
+                        spans,
+                        theme,
+                        &font,
+                        row_h,
+                        char_w,
+                        wrap.as_ref(),
+                        wrap_w,
+                    );
+                    let anchor = *view.box_anchor.get_or_insert(buffer.cursor);
+                    buffer.set_box_sel(anchor, pos);
+                    view.wrap_affinity = false;
+                    view.last_input = now;
                 } else {
                     let pos = hit_test(
                         ui,
@@ -1520,6 +1557,33 @@ fn paint_editor(
             let cy = row_y(folds.row_of(line));
             painter.rect_filled(
                 Rect::from_min_max(pos2(x0, cy), pos2(x1, cy + line_h)),
+                2.0,
+                theme.selection,
+            );
+        }
+    }
+
+    // Column (box) selection: one rectangle per row across the line span.
+    if let Some((lo, hi)) = buffer.box_sel {
+        let last = hi.line.min(buffer.line_count().saturating_sub(1));
+        for line in lo.line..=last {
+            if folds.hidden(line) {
+                continue;
+            }
+            let chars = buffer.line_chars(line);
+            let map = char_map(&chars, 4);
+            let from = lo.col.min(chars.len());
+            let to = hi.col.min(chars.len()).max(from);
+            let x0 = text_rect.left() + map[from] as f32 * char_w - view.scroll_x;
+            let x1 = text_rect.left() + map[to] as f32 * char_w - view.scroll_x;
+            let cy = row_y(folds.row_of(line));
+            let width = if to > from {
+                (x1 - x0).max(char_w)
+            } else {
+                2.0
+            };
+            painter.rect_filled(
+                Rect::from_min_size(pos2(x0, cy), vec2(width, line_h)),
                 2.0,
                 theme.selection,
             );
@@ -2063,6 +2127,47 @@ fn paint_wrapped(
             }
         }
 
+        // Secondary selections on this line.
+        for (start, end) in buffer.extras.iter().copied() {
+            if start == end || line < start.line || line > end.line {
+                continue;
+            }
+            let from = if line == start.line { start.col } else { 0 };
+            let to = if line == end.line {
+                end.col
+            } else {
+                chars.len()
+            };
+            for (x0, x1, y0, y1) in range_rows(&galley, &chars, from, to) {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        pos2(text_rect.left() + x0, top + y0),
+                        pos2(text_rect.left() + x1, top + y1),
+                    ),
+                    2.0,
+                    theme.selection,
+                );
+            }
+        }
+
+        // Column selection highlight on this row.
+        if let Some((lo, hi)) = buffer.box_sel {
+            if line >= lo.line && line <= hi.line {
+                let from = lo.col.min(chars.len());
+                let to = hi.col.min(chars.len()).max(from);
+                for (x0, x1, y0, y1) in range_rows(&galley, &chars, from, to) {
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            pos2(text_rect.left() + x0, top + y0),
+                            pos2(text_rect.left() + x1, top + y1),
+                        ),
+                        2.0,
+                        theme.selection,
+                    );
+                }
+            }
+        }
+
         if view.find_open && !view.find_query.is_empty() {
             for (idx, (start, end)) in view.find_matches.iter().enumerate() {
                 if start.line != line {
@@ -2157,9 +2262,13 @@ fn paint_wrapped(
         }
     }
 
-    // Extra carets and their selections, on the wrapped geometry.
-    for (start, end) in buffer.extras.iter().copied() {
+    // Extra carets on the wrapped geometry. Their selections are painted
+    // before the text of each line, above in the same loop.
+    for (_start, end) in buffer.extras.iter().copied() {
         if view.folds.hidden(end.line) {
+            continue;
+        }
+        if !(focused && caret_visible(now, view.last_input)) {
             continue;
         }
         let galley = line_galley(
@@ -2174,51 +2283,20 @@ fn paint_wrapped(
             char_w,
         );
         let chars = buffer.line_chars(end.line);
-        if start != end {
-            for line in start.line..=end.line.min(buffer.line_count().saturating_sub(1)) {
-                if view.folds.hidden(line) {
-                    continue;
-                }
-                let line_chars = buffer.line_chars(line);
-                let from = if line == start.line { start.col } else { 0 };
-                let to = if line == end.line {
-                    end.col
-                } else {
-                    line_chars.len()
-                };
-                let rows = if line == end.line {
-                    range_rows(&galley, &chars, from, to)
-                } else {
-                    Vec::new()
-                };
-                for (x0, x1, y0, y1) in rows {
-                    painter.rect_filled(
-                        Rect::from_min_max(
-                            pos2(text_rect.left() + x0, top_of(line) + y0),
-                            pos2(text_rect.left() + x1, top_of(line) + y1),
-                        ),
-                        2.0,
-                        theme.selection,
-                    );
-                }
-            }
-        }
-        if focused && caret_visible(now, view.last_input) {
-            let map = char_map(&chars, 4);
-            let idx = map[end.col.min(chars.len())];
-            let r = galley.pos_from_cursor(egui::text::CCursor {
-                index: idx.into(),
-                prefer_next_row: view.wrap_affinity,
-            });
-            text_painter.rect_filled(
-                Rect::from_min_size(
-                    pos2(text_rect.left() + r.min.x, top_of(end.line) + r.min.y + 1.0),
-                    vec2(r.width().max(1.6), r.height() - 2.0),
-                ),
-                1.0,
-                theme.accent,
-            );
-        }
+        let map = char_map(&chars, 4);
+        let idx = map[end.col.min(chars.len())];
+        let r = galley.pos_from_cursor(egui::text::CCursor {
+            index: idx.into(),
+            prefer_next_row: view.wrap_affinity,
+        });
+        text_painter.rect_filled(
+            Rect::from_min_size(
+                pos2(text_rect.left() + r.min.x, top_of(end.line) + r.min.y + 1.0),
+                vec2(r.width().max(1.6), r.height() - 2.0),
+            ),
+            1.0,
+            theme.accent,
+        );
     }
 
     // Rainbow brackets over the token colours, on the wrapped geometry.
@@ -2734,7 +2812,9 @@ fn handle_keys(
             Event::Text(text) => {
                 if !text.is_empty() {
                     view.drop_goal();
-                    if buffer.multi() {
+                    if buffer.has_box_sel() {
+                        buffer.box_insert(&text);
+                    } else if buffer.multi() {
                         buffer.insert_all(&text);
                     } else {
                         let mut handled = false;
@@ -2750,7 +2830,9 @@ fn handle_keys(
             }
             Event::Paste(text) => {
                 view.drop_goal();
-                if buffer.multi() {
+                if buffer.has_box_sel() {
+                    buffer.box_insert(&text);
+                } else if buffer.multi() {
                     buffer.insert_all(&text);
                 } else {
                     buffer.insert_text(&text);
@@ -2798,8 +2880,16 @@ fn handle_keys(
                         buffer.add_caret_line(true);
                         touched = true;
                     }
+                    Key::Escape if buffer.has_box_sel() => {
+                        buffer.clear_box_sel();
+                        touched = true;
+                    }
                     Key::Escape if buffer.multi() => {
                         buffer.clear_extras();
+                        touched = true;
+                    }
+                    Key::Enter if buffer.has_box_sel() => {
+                        buffer.box_insert("\n");
                         touched = true;
                     }
                     Key::Enter if cmd && shift => {
@@ -2818,6 +2908,10 @@ fn handle_keys(
                         }
                         touched = true;
                     }
+                    Key::Backspace if buffer.has_box_sel() => {
+                        buffer.box_delete();
+                        touched = true;
+                    }
                     Key::Backspace if cmd => {
                         buffer.delete_word_back();
                         touched = true;
@@ -2828,6 +2922,10 @@ fn handle_keys(
                         } else {
                             buffer.backspace();
                         }
+                        touched = true;
+                    }
+                    Key::Delete if buffer.has_box_sel() => {
+                        buffer.box_delete();
                         touched = true;
                     }
                     Key::Delete if cmd => {
@@ -2958,7 +3056,9 @@ fn handle_keys(
                         touched = true;
                     }
                     Key::C if cmd => {
-                        let text = if buffer.has_selection() {
+                        let text = if buffer.has_box_sel() {
+                            buffer.box_text()
+                        } else if buffer.has_selection() {
                             buffer.selected_text()
                         } else {
                             format!("{}\n", buffer.line(buffer.cursor.line))
@@ -2968,7 +3068,13 @@ fn handle_keys(
                         }
                     }
                     Key::X if cmd => {
-                        if buffer.has_selection() {
+                        if buffer.has_box_sel() {
+                            let text = buffer.box_text();
+                            if !text.is_empty() {
+                                ui.ctx().copy_text(text);
+                            }
+                            buffer.box_delete();
+                        } else if buffer.has_selection() {
                             let text = buffer.selected_text();
                             if !text.is_empty() {
                                 ui.ctx().copy_text(text);
@@ -3100,18 +3206,26 @@ fn find_matches(buffer: &Buffer, view: &mut ViewState) -> Vec<(Pos, Pos)> {
     if view.find_rev != buffer.rev
         || view.find_query_cache != view.find_query
         || view.find_case_cache != view.find_case
+        || view.find_scope_cache != view.find_scope
     {
         let mut matches = Vec::new();
         for (line, text) in buffer.lines.iter().enumerate() {
             for (start, end) in crate::fs_ops::find_in_line(text, &view.find_query, view.find_case)
             {
-                matches.push((Pos::new(line, start), Pos::new(line, end)));
+                let found = (Pos::new(line, start), Pos::new(line, end));
+                if let Some((lo, hi)) = view.find_scope {
+                    if found.0 < lo || found.1 > hi {
+                        continue;
+                    }
+                }
+                matches.push(found);
             }
         }
         view.find_matches = matches;
         view.find_rev = buffer.rev;
         view.find_query_cache = view.find_query.clone();
         view.find_case_cache = view.find_case;
+        view.find_scope_cache = view.find_scope;
         view.find_index = view
             .find_index
             .min(view.find_matches.len().saturating_sub(1));
@@ -3132,12 +3246,14 @@ fn find_bar(
 ) {
     let OpenFile { buffer, view, .. } = file;
     let id = ui.scope_id().with("findbar");
-    let width = 348.0;
+    let width = 436.0;
     let pos = pos2(text_rect.right() - width - 12.0, rect.top() + 8.0);
     let mut navigate = 0i32;
     let mut close = false;
     let mut replace_one = false;
     let mut replace_all = false;
+    let mut scope_toggle = false;
+    let has_selection = buffer.selection().is_some();
     egui::Area::new(id)
         .fixed_pos(pos)
         .order(egui::Order::Foreground)
@@ -3206,6 +3322,25 @@ fn find_bar(
                         if case.clicked() {
                             view.find_case = !view.find_case;
                         }
+                        if has_selection || view.find_in_selection {
+                            let scope = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("in selection").size(10.5).color(
+                                            if view.find_in_selection {
+                                                theme.accent
+                                            } else {
+                                                theme.text_faint
+                                            },
+                                        ),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Only search the selected range");
+                            if scope.clicked() {
+                                scope_toggle = true;
+                            }
+                        }
                         if crate::ui::icon_button(
                             ui,
                             crate::icons::Icon::ChevronUp,
@@ -3272,9 +3407,22 @@ fn find_bar(
                     }
                 });
         });
+    if scope_toggle {
+        if view.find_in_selection {
+            view.find_in_selection = false;
+            view.find_scope = None;
+        } else if let Some(sel) = buffer.selection() {
+            view.find_in_selection = true;
+            view.find_scope = Some(sel);
+        }
+        view.find_index = 0;
+        find_matches(buffer, view);
+    }
     if close {
         view.find_open = false;
         view.replace_open = false;
+        view.find_in_selection = false;
+        view.find_scope = None;
         return;
     }
     if replace_one {
@@ -3288,6 +3436,8 @@ fn find_bar(
     }
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         view.find_open = false;
+        view.find_in_selection = false;
+        view.find_scope = None;
     }
     if navigate != 0 && !view.find_matches.is_empty() {
         let n = view.find_matches.len() as i32;
@@ -4251,6 +4401,35 @@ target column",
         select_next_occurrence(&mut b);
         assert_eq!(b.selected_text(), "id");
         assert!(b.selection().unwrap().0.col > second.col);
+    }
+
+    #[test]
+    fn find_in_selection_restricts_matches_and_replace_to_the_selected_range() {
+        let mut b = Buffer::from_text(None, "id id id\nid\nid id");
+        let mut view = ViewState::default();
+        view.find_query = "id".into();
+        view.find_case = true;
+        assert_eq!(find_matches(&b, &mut view).len(), 6, "file-wide by default");
+        view.find_scope = Some((Pos::new(0, 3), Pos::new(1, 2)));
+        let scoped = find_matches(&b, &mut view);
+        assert_eq!(
+            scoped,
+            vec![
+                (Pos::new(0, 3), Pos::new(0, 5)),
+                (Pos::new(0, 6), Pos::new(0, 8)),
+                (Pos::new(1, 0), Pos::new(1, 2))
+            ]
+        );
+        b.replace_ranges(&scoped, "X");
+        assert_eq!(b.text(), "id X X\nX\nid id");
+        view.find_scope = Some((Pos::new(1, 0), Pos::new(2, 5)));
+        assert_eq!(find_matches(&b, &mut view).len(), 2);
+        view.find_scope = None;
+        assert_eq!(
+            find_matches(&b, &mut view).len(),
+            3,
+            "clearing returns to file-wide"
+        );
     }
 
     #[test]
