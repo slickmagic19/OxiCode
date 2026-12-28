@@ -93,6 +93,7 @@ fn editor_style() -> EditorStyle {
         rainbow: false,
         sticky: 0,
         indent: None,
+        problems: Vec::new(),
     }
 }
 

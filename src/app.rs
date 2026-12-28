@@ -2476,7 +2476,7 @@ _Exported from OxiCode_
         if hit("split_editor") {
             self.toggle_split();
         }
-        if cmd && shift && pressed(egui::Key::M) {
+        if hit("problems") {
             self.toggle_problems();
         }
         if cmd && pressed(egui::Key::Num1) && self.second.is_some() && self.open_on_right {

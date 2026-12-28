@@ -251,6 +251,13 @@ pub const ACTIONS: &[Action] = &[
         category: "Panels",
         default: "Ctrl+Shift+A",
     },
+    Action {
+        id: "problems",
+        title: "Toggle Problems Panel",
+        desc: "Show or hide the compiler problems panel.",
+        category: "Panels",
+        default: "Ctrl+Shift+M",
+    },
     // Tabs
     Action {
         id: "next_tab",
