@@ -693,6 +693,13 @@ pub fn delete_entry(root: &Path, path: &Path) -> Result<(), String> {
     }
 }
 
+/// Move a file or folder inside the workspace to the local trash, where it can
+/// be restored from the Trash view.
+pub fn trash_entry(root: &Path, path: &Path) -> Result<crate::trash::TrashItem, String> {
+    guard_inside(root, path)?;
+    crate::trash::move_to_trash(path)
+}
+
 /// Where `from` lands when moved into `to_dir`, refusing moves outside the
 /// workspace and moves of a folder into its own subtree.
 pub fn move_target(root: &Path, from: &Path, to_dir: &Path) -> Result<PathBuf, String> {
