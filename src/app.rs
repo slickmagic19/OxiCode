@@ -76,6 +76,8 @@ pub struct OxiApp {
     checkpoints: crate::checkpoints::Checkpoints,
     agent_rx: Receiver<Ev>,
     palette: PaletteState,
+    /// Run Task picker: Cargo, npm and Make tasks from the workspace root.
+    task_palette: crate::ui::task_palette::TaskPaletteState,
     /// Side-by-side Markdown preview beside the focused editor (Ctrl+K V).
     preview: crate::ui::preview_view::PreviewState,
     settings_open: bool,
@@ -111,6 +113,7 @@ pub struct OxiApp {
     blame: Option<crate::git::BlameLine>,
     applied_font: f32,
     applied_scale: f32,
+    applied_font_family: String,
     sidebar_width: f32,
     agent_width: f32,
     title: String,
@@ -431,7 +434,7 @@ impl OxiApp {
                 .filter(|folder| folder.is_dir()),
         );
         let settings = workspace_settings.apply(&user_settings);
-        theme::install_fonts(&cc.egui_ctx);
+        theme::install_fonts_for(&cc.egui_ctx, settings.font_family_key());
         if let Some(system) = cc.egui_ctx.system_theme() {
             theme::set_system_dark(system == egui::Theme::Dark);
         }
@@ -450,7 +453,7 @@ impl OxiApp {
         let notifier = crate::notify::Notifier::spawn();
         let agent_cmd = agent::spawn(ev_tx, notifier.sender());
         let mut app = Self {
-            settings_page: settings_view::Page::TextEditor,
+            settings_page: settings_view::Page::EditorFonts,
             updater: {
                 let mut updater = crate::update::Updater::new();
                 // A build left staged by the last session is ready to swap in:
@@ -479,6 +482,7 @@ impl OxiApp {
             autosave_at: None,
             applied_font: settings.mono_size,
             applied_scale: settings.ui_scale,
+            applied_font_family: settings.font_family_key().to_string(),
             sidebar_open: settings.sidebar_open,
             agent_open: settings.agent_open,
             sidebar_width: design::clamp_sidebar_width(settings.sidebar_width),
@@ -523,6 +527,7 @@ impl OxiApp {
             agent_rx,
             checkpoints: crate::checkpoints::Checkpoints::new(),
             palette: PaletteState::default(),
+            task_palette: crate::ui::task_palette::TaskPaletteState::default(),
             preview: crate::ui::preview_view::PreviewState::default(),
             settings_open: false,
             api_open: false,
@@ -709,6 +714,33 @@ impl OxiApp {
             self.terminal.open(&cwd);
         }
         self.settings.terminal_visible = self.terminal.visible;
+    }
+
+    /// Open the Run Task picker, rescanning the workspace for tasks.
+    fn open_task_palette(&mut self) {
+        let root = self.workspace.clone();
+        self.task_palette.open_for(root.as_deref());
+    }
+
+    /// Run a detected task in a fresh terminal tab at the workspace root.
+    fn run_task(&mut self, task: crate::tasks::Task) {
+        let cwd = self
+            .workspace
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        if self.terminal.open_task(&cwd, &task.label, &task.command) {
+            self.settings.terminal_visible = true;
+        } else {
+            self.toast("Could not start a shell for the task", true);
+        }
+    }
+
+    fn workspace_cwd(&self) -> PathBuf {
+        self.workspace
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default()
     }
 
     fn refresh_git(&mut self) {
@@ -3409,7 +3441,10 @@ _Exported from OxiCode_
                 }
                 crate::ui::menu_item(ui, theme, "Split Terminal", "Ctrl+Shift+5", false);
                 crate::ui::menu_gap(ui);
-                crate::ui::menu_item(ui, theme, "Run Task…", "", false);
+                if crate::ui::menu_item(ui, theme, "Run Task…", "", true) {
+                    self.open_task_palette();
+                    ui.close();
+                }
                 crate::ui::menu_item(ui, theme, "Run Build Task…", "", false);
                 crate::ui::menu_item(ui, theme, "Show Running Terminals and Tasks", "", false);
                 crate::ui::menu_gap(ui);
@@ -3759,6 +3794,22 @@ _Exported from OxiCode_
     }
 
     fn handle_palette(&mut self, ctx: &egui::Context) {
+        // Typing "Run Task" in the command palette hands over to the task
+        // picker; the palette itself stays owned by its own module.
+        if self.palette.open
+            && self.palette.mode == PaletteMode::Commands
+            && self
+                .palette
+                .query
+                .trim()
+                .to_lowercase()
+                .contains("run task")
+        {
+            self.palette.open = false;
+            self.palette.query.clear();
+            self.open_task_palette();
+            return;
+        }
         let symbols = self.active_symbols();
         if let Some(action) = palette::show(
             ctx,
@@ -7144,6 +7195,10 @@ _Exported from OxiCode_
             if action.edited {
                 crate::theme::set_accent(self.settings.accent());
                 crate::theme::set_mode(self.settings.mode());
+                if self.settings.font_family_key() != self.applied_font_family {
+                    crate::theme::install_fonts_for(ctx, self.settings.font_family_key());
+                    self.applied_font_family = self.settings.font_family_key().to_string();
+                }
                 crate::theme::apply_style(ctx, self.settings.mono_size, self.settings.ui_scale);
                 self.applied_font = self.settings.mono_size;
                 self.applied_scale = self.settings.ui_scale;
@@ -7593,6 +7648,11 @@ impl eframe::App for OxiApp {
                 egui::UserAttentionType::Informational,
             ));
         }
+        if self.settings.font_family_key() != self.applied_font_family {
+            theme::install_fonts_for(&ctx, self.settings.font_family_key());
+            self.applied_font_family = self.settings.font_family_key().to_string();
+            theme::apply_style(&ctx, self.settings.mono_size, self.settings.ui_scale);
+        }
         if (self.settings.mono_size - self.applied_font).abs() > f32::EPSILON
             || (self.settings.ui_scale - self.applied_scale).abs() > f32::EPSILON
         {
@@ -7675,9 +7735,20 @@ impl eframe::App for OxiApp {
                 let outcome =
                     crate::ui::terminal_view::show(ui, &mut self.terminal, theme::active());
                 if outcome.clear {
-                    if let Some(term) = self.terminal.term.as_ref() {
-                        term.clear();
-                    }
+                    self.terminal.clear_active();
+                }
+                if let Some(idx) = outcome.select_tab {
+                    self.terminal.select(idx);
+                }
+                if let Some(idx) = outcome.close_tab {
+                    self.terminal.close_tab(idx);
+                }
+                if outcome.new_tab {
+                    let cwd = self.workspace_cwd();
+                    self.terminal.new_tab(&cwd);
+                }
+                if outcome.run_task {
+                    self.open_task_palette();
                 }
                 if outcome.toggle_size {
                     self.terminal.height = if self.terminal.height > 300.0 {
@@ -7894,6 +7965,11 @@ impl eframe::App for OxiApp {
         self.compare_pick_modal(&ctx);
         self.move_confirm_modal(&ctx);
         crate::ui::diff_view::show(&ctx, &mut self.compare, theme::active());
+        if let Some(task) =
+            crate::ui::task_palette::show(&ctx, &mut self.task_palette, theme::active())
+        {
+            self.run_task(task);
+        }
         self.modals(&ctx);
         if (self.pending_discard.is_some() || self.diff_view.is_some())
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
