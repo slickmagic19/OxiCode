@@ -11,6 +11,7 @@ pub mod preview_view;
 pub mod problems_view;
 pub mod settings_view;
 pub mod sidebar;
+pub mod task_palette;
 pub mod terminal_view;
 
 use crate::icons::{self, Icon};

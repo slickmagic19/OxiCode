@@ -504,8 +504,145 @@ pub fn mono_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
+/// One editor monospace choice the Font Family setting can pick.
+pub struct MonoFontOption {
+    pub key: &'static str,
+    pub label: &'static str,
+    /// Font files probed on disk; `system` is handled by [`system_mono_paths`].
+    pub candidates: &'static [&'static str],
+}
+
+/// Curated editor fonts. Only the ones installed on this machine are offered,
+/// plus "System default", which auto-picks the best available monospace.
+pub const MONO_FONTS: &[MonoFontOption] = &[
+    MonoFontOption {
+        key: "system",
+        label: "System default",
+        candidates: &[],
+    },
+    MonoFontOption {
+        key: "cascadia-code",
+        label: "Cascadia Code",
+        candidates: &[
+            "C:/Windows/Fonts/CascadiaCode.ttf",
+            "C:/Windows/Fonts/CascadiaMono.ttf",
+        ],
+    },
+    MonoFontOption {
+        key: "consolas",
+        label: "Consolas",
+        candidates: &["C:/Windows/Fonts/consola.ttf"],
+    },
+    MonoFontOption {
+        key: "courier-new",
+        label: "Courier New",
+        candidates: &[
+            "C:/Windows/Fonts/cour.ttf",
+            "/System/Library/Fonts/Courier.ttc",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        ],
+    },
+    MonoFontOption {
+        key: "lucida-console",
+        label: "Lucida Console",
+        candidates: &["C:/Windows/Fonts/lucon.ttf"],
+    },
+    MonoFontOption {
+        key: "jetbrains-mono",
+        label: "JetBrains Mono",
+        candidates: &[
+            "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+            "C:/Windows/Fonts/JetBrainsMono-Regular.ttf",
+        ],
+    },
+    MonoFontOption {
+        key: "fira-code",
+        label: "Fira Code",
+        candidates: &["/usr/share/fonts/truetype/fira-code/FiraCode-Regular.ttf"],
+    },
+    MonoFontOption {
+        key: "menlo",
+        label: "Menlo",
+        candidates: &["/System/Library/Fonts/Menlo.ttc"],
+    },
+    MonoFontOption {
+        key: "dejavu-sans-mono",
+        label: "DejaVu Sans Mono",
+        candidates: &["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"],
+    },
+];
+
+fn system_mono_paths() -> Vec<std::path::PathBuf> {
+    let raw: &[&str] = if cfg!(windows) {
+        &[
+            "C:/Windows/Fonts/CascadiaCode.ttf",
+            "C:/Windows/Fonts/CascadiaMono.ttf",
+            "C:/Windows/Fonts/consola.ttf",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &["/System/Library/Fonts/Menlo.ttc"]
+    } else {
+        &[
+            "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        ]
+    };
+    raw.iter().map(std::path::PathBuf::from).collect()
+}
+
+fn font_candidates(key: &str) -> Vec<std::path::PathBuf> {
+    if key == "system" {
+        return system_mono_paths();
+    }
+    let mut paths: Vec<std::path::PathBuf> = MONO_FONTS
+        .iter()
+        .find(|f| f.key == key)
+        .map(|f| f.candidates.iter().map(std::path::PathBuf::from).collect())
+        .unwrap_or_default();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let dir = std::path::PathBuf::from(local)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Fonts");
+        for file in [
+            "CascadiaCode.ttf",
+            "CascadiaMono.ttf",
+            "JetBrainsMono-Regular.ttf",
+            "FiraCode-Regular.ttf",
+        ] {
+            let p = dir.join(file);
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    paths
+}
+
+/// True when `key` names a font installed on this machine (or system default).
+pub fn mono_font_installed(key: &str) -> bool {
+    key == "system"
+        || MONO_FONTS.iter().any(|f| f.key == key)
+            && font_candidates(key).iter().any(|p| p.is_file())
+}
+
+/// The Font Family choices to offer: system default plus every installed font.
+pub fn mono_font_options() -> Vec<(&'static str, &'static str)> {
+    MONO_FONTS
+        .iter()
+        .filter(|f| mono_font_installed(f.key))
+        .map(|f| (f.key, f.label))
+        .collect()
+}
+
 /// Embed Inter (OFL) so every platform renders with OpenCode's typeface.
 pub fn install_fonts(ctx: &egui::Context) {
+    install_fonts_for(ctx, "system");
+}
+
+/// Install the interface fonts with `family` (a [`MONO_FONTS`] key) as the
+/// editor monospace face. Unknown or missing keys fall back to the system pick.
+pub fn install_fonts_for(ctx: &egui::Context, family: &str) {
     let mut defs = FontDefinitions::default();
 
     egui_phosphor::add_to_fonts(&mut defs, egui_phosphor::Variant::Regular);
@@ -529,21 +666,15 @@ pub fn install_fonts(ctx: &egui::Context) {
         vec!["inter-medium".to_owned(), "inter-regular".to_owned()],
     );
 
-    let mono_candidates: &[&str] = if cfg!(windows) {
-        &[
-            "C:/Windows/Fonts/CascadiaCode.ttf",
-            "C:/Windows/Fonts/CascadiaMono.ttf",
-            "C:/Windows/Fonts/consola.ttf",
-        ]
-    } else if cfg!(target_os = "macos") {
-        &["/System/Library/Fonts/Menlo.ttc"]
-    } else {
-        &[
-            "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        ]
-    };
-    if let Some(bytes) = mono_candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+    let chosen = font_candidates(family)
+        .iter()
+        .find_map(|p| std::fs::read(p).ok())
+        .or_else(|| {
+            font_candidates("system")
+                .iter()
+                .find_map(|p| std::fs::read(p).ok())
+        });
+    if let Some(bytes) = chosen {
         defs.font_data.insert(
             "oxicode-mono".to_owned(),
             Arc::new(FontData::from_owned(bytes)),
