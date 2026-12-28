@@ -19,6 +19,7 @@ pub struct SettingsAction {
     pub restart: bool,
     pub refresh: bool,
     pub sign_in: bool,
+    pub sign_in_again: bool,
     pub sign_out: bool,
     pub test_sound: bool,
     pub add_model: bool,
@@ -1450,19 +1451,19 @@ fn application(
             "Kilo Code: Account",
             "Sign in to Kilo Code so the agent can run without a terminal.",
             false,
-            230.0,
+            290.0,
             26.0,
             |ui| {
                 match profile {
                     Some(profile) => {
-                        let name = profile.display();
-                        ui.label(RichText::new(name).size(12.5).color(theme.text_dim));
-                        if !profile.email.is_empty()
-                            && profile.email != name
-                            && crate::ui::secondary_button(ui, "Sign out", theme).clicked()
-                        {
+                        let name = crate::design::ellipsize(profile.display(), 96.0, 6.5);
+                        if crate::ui::primary_button(ui, "Sign in again", None, theme).clicked() {
+                            action.sign_in_again = true;
+                        }
+                        if crate::ui::secondary_button(ui, "Sign out", theme).clicked() {
                             action.sign_out = true;
                         }
+                        ui.label(RichText::new(name).size(12.5).color(theme.text_dim));
                     }
                     None => {
                         if crate::ui::primary_button(ui, "Sign in", None, theme).clicked() {
