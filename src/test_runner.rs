@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Framework {
@@ -278,6 +278,215 @@ pub fn test_functions(lines: &[&str]) -> Vec<TestFn> {
     out
 }
 
+/// One source file that declares tests, with its runner and test functions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestFile {
+    pub path: PathBuf,
+    pub rel: String,
+    pub framework: Framework,
+    pub tests: Vec<TestFn>,
+}
+
+/// Every test file discovered under a workspace root, sorted by relative path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TestTree {
+    pub root: PathBuf,
+    pub files: Vec<TestFile>,
+}
+
+impl TestTree {
+    pub fn framework(&self) -> Option<Framework> {
+        self.files.first().map(|f| f.framework)
+    }
+
+    pub fn test_count(&self) -> usize {
+        self.files.iter().map(|f| f.tests.len()).sum()
+    }
+}
+
+const MAX_TREE_FILES: usize = 4000;
+const MAX_TREE_FILE_BYTES: u64 = 512 * 1024;
+
+fn is_test_source(ext: &str) -> bool {
+    matches!(
+        ext,
+        "rs" | "go" | "py" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs"
+    )
+}
+
+fn skip_test_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "target"
+            | "node_modules"
+            | ".git"
+            | "dist"
+            | "build"
+            | "out"
+            | "vendor"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".next"
+            | ".nuxt"
+            | "coverage"
+            | ".tox"
+            | ".mypy_cache"
+            | ".pytest_cache"
+            | ".idea"
+            | ".vscode"
+            | "bin"
+            | "obj"
+    )
+}
+
+/// Scan the workspace for source files that declare tests, using the same
+/// detection as the gutter runner. Heavy build and dependency folders are
+/// skipped and the walk stops at [`MAX_TREE_FILES`] files.
+pub fn discover_tree(root: &Path) -> TestTree {
+    let mut files = Vec::new();
+    scan_tree(root, root, 0, &mut files);
+    files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    TestTree {
+        root: root.to_path_buf(),
+        files,
+    }
+}
+
+fn scan_tree(root: &Path, dir: &Path, depth: usize, out: &mut Vec<TestFile>) {
+    if depth > 12 || out.len() >= MAX_TREE_FILES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if out.len() >= MAX_TREE_FILES {
+            break;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if !skip_test_dir(name) {
+                scan_tree(root, &path, depth + 1, out);
+            }
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !is_test_source(&ext) {
+            continue;
+        }
+        if std::fs::metadata(&path)
+            .map(|m| m.len())
+            .unwrap_or(u64::MAX)
+            > MAX_TREE_FILE_BYTES
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let tests = test_functions(&lines);
+        if tests.is_empty() {
+            continue;
+        }
+        let Some((_, framework)) = detect_for_file(&path) else {
+            continue;
+        };
+        out.push(TestFile {
+            path: path.clone(),
+            rel: relative_unix(root, &path),
+            framework,
+            tests,
+        });
+    }
+}
+
+/// Narrow a tree to files whose path or tests whose name contain `query`
+/// (case-insensitive). A file whose path matches keeps all of its tests.
+pub fn filter_tree(tree: &TestTree, query: &str) -> TestTree {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return tree.clone();
+    }
+    let mut files = Vec::new();
+    for file in &tree.files {
+        if file.rel.to_ascii_lowercase().contains(&q) {
+            files.push(file.clone());
+            continue;
+        }
+        let tests: Vec<TestFn> = file
+            .tests
+            .iter()
+            .filter(|t| t.name.to_ascii_lowercase().contains(&q))
+            .cloned()
+            .collect();
+        if !tests.is_empty() {
+            files.push(TestFile {
+                tests,
+                ..file.clone()
+            });
+        }
+    }
+    TestTree {
+        root: tree.root.clone(),
+        files,
+    }
+}
+
+/// Decides when watch mode should launch the next run: after the previous run
+/// finishes, wait `delay`, then signal once. Polling while a run is active keeps
+/// the timer cleared.
+pub struct WatchController {
+    due: Option<Instant>,
+    pub delay: Duration,
+}
+
+impl Default for WatchController {
+    fn default() -> Self {
+        Self {
+            due: None,
+            delay: Duration::from_millis(700),
+        }
+    }
+}
+
+impl WatchController {
+    pub fn clear(&mut self) {
+        self.due = None;
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.due.is_some()
+    }
+
+    /// `active` is true while a run is in flight. Returns true on the frame
+    /// the watched target should be launched again.
+    pub fn poll(&mut self, now: Instant, active: bool) -> bool {
+        if active {
+            self.due = None;
+            return false;
+        }
+        match self.due {
+            None => {
+                self.due = Some(now + self.delay);
+                false
+            }
+            Some(due) if now >= due => {
+                self.due = None;
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
 fn line_indent(line: &str) -> usize {
     line.chars().take_while(|c| *c == ' ' || *c == '\t').count()
 }
@@ -413,6 +622,10 @@ pub fn build_command(
     let (program, args): (&str, Vec<String>) = match framework {
         Framework::Cargo => {
             let mut args = vec!["test".to_string()];
+            if let Some(target) = file.and_then(|f| cargo_integration_target(root, f)) {
+                args.push("--test".to_string());
+                args.push(target);
+            }
             if let Some(name) = test {
                 args.push(name.to_string());
             }
@@ -430,6 +643,10 @@ pub fn build_command(
         }
         Framework::Jest => {
             let mut args = vec!["jest".to_string()];
+            if let Some(path) = file {
+                args.push("--testPathPattern".to_string());
+                args.push(relative_unix(root, path));
+            }
             if let Some(name) = test {
                 args.push("-t".to_string());
                 args.push(name.to_string());
@@ -438,6 +655,10 @@ pub fn build_command(
         }
         Framework::Vitest => {
             let mut args = vec!["vitest".to_string(), "run".to_string()];
+            if let Some(path) = file {
+                args.push("--testPathPattern".to_string());
+                args.push(relative_unix(root, path));
+            }
             if let Some(name) = test {
                 args.push("-t".to_string());
                 args.push(name.to_string());
@@ -446,6 +667,10 @@ pub fn build_command(
         }
         Framework::Go => {
             let mut args = vec!["test".to_string()];
+            let pkg = match file {
+                Some(path) => go_package(root, path),
+                None => "./...".to_string(),
+            };
             match test {
                 Some(name) => {
                     args.push("-run".to_string());
@@ -455,7 +680,7 @@ pub fn build_command(
                     args.push("-v".to_string());
                 }
             }
-            args.push("./...".to_string());
+            args.push(pkg);
             ("go", args)
         }
         Framework::Pytest => {
@@ -479,6 +704,122 @@ pub fn build_command(
         args,
         cwd: root.to_path_buf(),
     }
+}
+
+/// Integration test target name (`tests/math.rs` -> `math`) for cargo.
+fn cargo_integration_target(root: &Path, file: &Path) -> Option<String> {
+    let rel = relative_unix(root, file);
+    let rest = rel.strip_prefix("tests/")?;
+    let stem = rest.strip_suffix(".rs")?;
+    if stem.is_empty() || stem.contains('/') {
+        return None;
+    }
+    Some(stem.to_string())
+}
+
+/// Best-effort module filter for a unit test inside `src/`.
+fn cargo_module_filter(root: &Path, file: &Path) -> Option<String> {
+    let rel = relative_unix(root, file);
+    let rest = rel.strip_prefix("src/")?.strip_suffix(".rs")?;
+    let mut parts: Vec<&str> = rest.split('/').collect();
+    if matches!(parts.last().copied(), Some("mod")) {
+        parts.pop();
+    }
+    if matches!(parts.as_slice(), [] | ["lib"] | ["main"]) {
+        return None;
+    }
+    Some(format!("{}::", parts.join("::")))
+}
+
+/// Package argument for `go test`: the directory of the test file as a
+/// pattern relative to the module root.
+fn go_package(root: &Path, file: &Path) -> String {
+    let rel = relative_unix(root, file);
+    match rel.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => format!("./{dir}"),
+        _ => ".".to_string(),
+    }
+}
+
+/// The runner implied by the manifests at the workspace root itself.
+pub fn detect_root_framework(root: &Path) -> Option<Framework> {
+    if root.join("Cargo.toml").is_file() {
+        return Some(Framework::Cargo);
+    }
+    if root.join("package.json").is_file() {
+        let text = std::fs::read_to_string(root.join("package.json")).unwrap_or_default();
+        return Some(
+            serde_json::from_str::<Value>(&text)
+                .map(|json| package_framework(&json))
+                .unwrap_or(Framework::Npm),
+        );
+    }
+    if root.join("go.mod").is_file() {
+        return Some(Framework::Go);
+    }
+    if ["pyproject.toml", "pytest.ini", "setup.py", "setup.cfg"]
+        .iter()
+        .any(|name| root.join(name).is_file())
+    {
+        return Some(Framework::Pytest);
+    }
+    None
+}
+
+/// Command that runs every test declared in one file.
+pub fn build_file_command(framework: Framework, root: &Path, file: &Path) -> CommandSpec {
+    let rel = relative_unix(root, file);
+    let (program, args): (&str, Vec<String>) = match framework {
+        Framework::Cargo => {
+            let mut args = vec!["test".to_string()];
+            if let Some(target) = cargo_integration_target(root, file) {
+                args.push("--test".to_string());
+                args.push(target);
+            } else if let Some(module) = cargo_module_filter(root, file) {
+                args.push(module);
+            }
+            args.push("--".to_string());
+            args.push("--nocapture".to_string());
+            ("cargo", args)
+        }
+        Framework::Npm => ("npm", vec!["test".to_string(), "--".to_string(), rel]),
+        Framework::Jest => (
+            "npx",
+            vec!["jest".to_string(), "--testPathPattern".to_string(), rel],
+        ),
+        Framework::Vitest => (
+            "npx",
+            vec![
+                "vitest".to_string(),
+                "run".to_string(),
+                "--testPathPattern".to_string(),
+                rel,
+            ],
+        ),
+        Framework::Go => (
+            "go",
+            vec!["test".to_string(), "-v".to_string(), go_package(root, file)],
+        ),
+        Framework::Pytest => (
+            "python",
+            vec![
+                "-m".to_string(),
+                "pytest".to_string(),
+                rel,
+                "-s".to_string(),
+            ],
+        ),
+    };
+    CommandSpec {
+        program: program.to_string(),
+        args,
+        cwd: root.to_path_buf(),
+    }
+}
+
+/// Command that runs the whole workspace test suite for a framework.
+pub fn build_workspace_command(framework: Framework, root: &Path) -> CommandSpec {
+    build_command(framework, root, None, None)
 }
 
 /// Pass/fail counts parsed from runner output.
