@@ -53,6 +53,9 @@ pub struct OxiApp {
     /// Which settings file the settings view is editing.
     settings_scope: settings_view::Scope,
     workspace: Option<PathBuf>,
+    /// Extra root folders of a multi-root workspace; the first root is
+    /// `workspace`.
+    extra_roots: Vec<PathBuf>,
     index: Vec<String>,
     index_pending: bool,
     /// Symbols across the workspace, filled by the index job for Ctrl+T.
@@ -542,6 +545,7 @@ impl OxiApp {
             workspace_settings,
             settings_scope: settings_view::Scope::default(),
             workspace: None,
+            extra_roots: Vec::new(),
             index: Vec::new(),
             index_pending: false,
             ws_symbols: Vec::new(),
@@ -651,6 +655,7 @@ impl OxiApp {
             crate::cli::Launch::Editor(opts) => opts,
             _ => crate::cli::LaunchOptions::default(),
         };
+        crate::config::set_file_associations(&app.settings.file_associations);
         let from_cli = launch.target.is_some();
         let fresh = launch.new_window || from_cli;
         let session = if !fresh && app.settings.restore_session {
@@ -658,33 +663,42 @@ impl OxiApp {
         } else {
             crate::config::Session::default()
         };
-        let restore_root = match &launch.target {
-            Some(target) => target.workspace_root(),
-            None => session
-                .folder
-                .as_deref()
-                .map(PathBuf::from)
-                .filter(|p| p.is_dir())
-                .or_else(|| app.settings.initial_folder()),
+        let mut restore_roots = match &launch.target {
+            Some(target) => target.workspace_root().into_iter().collect(),
+            None => session.root_paths(),
         };
+        if restore_roots.is_empty() {
+            if let Some(folder) = app.settings.initial_folder() {
+                restore_roots.push(folder);
+            }
+        }
         if terminal_visible {
-            let cwd = restore_root
-                .clone()
+            let cwd = restore_roots
+                .first()
+                .cloned()
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default();
             app.terminal.open(&cwd);
         }
-        if let Some(root) = restore_root {
-            app.set_workspace(root, from_cli);
+        if !restore_roots.is_empty() {
+            let restore_keys: Vec<String> = restore_roots
+                .iter()
+                .map(|r| r.to_string_lossy().to_string())
+                .collect();
+            app.set_workspace_roots(restore_roots, false);
             if let Some(ws) = app.workspace.clone() {
                 // The session file is written on every exit; older installs
                 // only have the tab list the settings file used to keep.
                 let session_matches = !fresh
                     && app.settings.restore_session
-                    && session
-                        .folder
-                        .as_deref()
-                        .is_some_and(|folder| std::path::Path::new(folder) == ws.as_path());
+                    && if !session.roots.is_empty() {
+                        session.roots == restore_keys
+                    } else {
+                        session
+                            .folder
+                            .as_deref()
+                            .is_some_and(|folder| std::path::Path::new(folder) == ws.as_path())
+                    };
                 let (files, active, cursor, split_open, split_file) =
                     if fresh || !app.settings.restore_session {
                         (Vec::new(), None, None, false, None)
@@ -706,36 +720,39 @@ impl OxiApp {
                         )
                     };
                 for rel in files {
-                    let path = ws.join(&rel);
-                    if path.is_file() {
-                        app.open_file(path, None, None);
+                    if let Some(path) = app.resolve_workspace_path(&rel) {
+                        if path.is_file() {
+                            app.open_file(path, None, None);
+                        }
                     }
                 }
                 if let Some(rel) = active {
-                    let path = ws.join(&rel);
-                    if let Some(i) = app
-                        .open
-                        .iter()
-                        .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
-                    {
-                        app.active = Some(i);
-                        if let Some(cursor) = cursor {
-                            if cursor.line > 0 {
-                                app.goto(i, cursor.line, cursor.col.max(1));
+                    if let Some(path) = app.resolve_workspace_path(&rel) {
+                        if let Some(i) = app
+                            .open
+                            .iter()
+                            .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+                        {
+                            app.active = Some(i);
+                            if let Some(cursor) = cursor {
+                                if cursor.line > 0 {
+                                    app.goto(i, cursor.line, cursor.col.max(1));
+                                }
                             }
                         }
                     }
                 }
                 if split_open {
                     if let Some(rel) = split_file {
-                        let path = ws.join(&rel);
-                        if path.is_file()
-                            && app
-                                .open
-                                .iter()
-                                .all(|f| f.buffer.path.as_deref() != Some(path.as_path()))
-                        {
-                            app.open_file_second(path);
+                        if let Some(path) = app.resolve_workspace_path(&rel) {
+                            if path.is_file()
+                                && app
+                                    .open
+                                    .iter()
+                                    .all(|f| f.buffer.path.as_deref() != Some(path.as_path()))
+                            {
+                                app.open_file_second(path);
+                            }
                         }
                     }
                 }
@@ -1395,7 +1412,99 @@ _Exported from OxiCode_
             .unwrap_or_else(|| "No folder".to_string())
     }
 
+    /// Every root folder of the open workspace, first root first.
+    fn roots(&self) -> Vec<PathBuf> {
+        self.workspace
+            .iter()
+            .cloned()
+            .chain(self.extra_roots.iter().cloned())
+            .collect()
+    }
+
+    /// Resolve a session, quick-open or symbol path: absolute paths as-is,
+    /// relative ones against the first root that holds the file.
+    fn resolve_workspace_path(&self, rel: &str) -> Option<PathBuf> {
+        let path = PathBuf::from(rel);
+        if path.is_absolute() {
+            return Some(path);
+        }
+        let roots = self.roots();
+        for root in &roots {
+            let candidate = root.join(rel);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        roots.first().map(|root| root.join(rel))
+    }
+
+    /// The workspace root that contains `path`, for fs operations that need
+    /// one (create, duplicate, move, compare).
+    fn root_of(&self, path: &std::path::Path) -> Option<PathBuf> {
+        self.roots()
+            .into_iter()
+            .find(|root| path.starts_with(root))
+            .or_else(|| self.workspace.clone())
+    }
+
+    fn current_tab_keys(&self) -> (Vec<String>, Option<String>) {
+        let files = self
+            .open
+            .iter()
+            .filter_map(|f| f.buffer.path.as_ref())
+            .map(|p| self.rel_key(p))
+            .collect();
+        let active = self
+            .active
+            .and_then(|i| self.open.get(i))
+            .and_then(|f| f.buffer.path.as_ref())
+            .map(|p| self.rel_key(p));
+        (files, active)
+    }
+
+    /// Keep the open tabs with the current workspace's recent entry before
+    /// switching away from it.
+    fn stash_current_workspace_tabs(&mut self) {
+        let roots = self.roots();
+        if roots.is_empty() {
+            return;
+        }
+        let (files, active) = self.current_tab_keys();
+        self.settings.stash_workspace_tabs(&roots, files, active);
+    }
+
+    /// Put the current workspace (roots + open tabs) at the front of the MRU.
+    fn remember_current_workspace(&mut self) {
+        let roots = self.roots();
+        if roots.is_empty() {
+            return;
+        }
+        let (files, active) = self.current_tab_keys();
+        let mut entry = crate::config::RecentWorkspace::from_roots(&roots);
+        entry.open_files = files;
+        entry.active_file = active;
+        self.settings.remember_workspace(entry);
+        self.save_user_settings();
+    }
+
     fn set_workspace(&mut self, root: PathBuf, remember: bool) {
+        self.set_workspace_roots(vec![root], remember);
+    }
+
+    fn set_workspace_roots(&mut self, roots: Vec<PathBuf>, remember: bool) {
+        let mut dedup: Vec<PathBuf> = Vec::new();
+        for root in roots {
+            if root.is_dir() && !dedup.iter().any(|r| r == &root) {
+                dedup.push(root);
+            }
+        }
+        let Some(root) = dedup.first().cloned() else {
+            return;
+        };
+        if remember {
+            self.stash_current_workspace_tabs();
+        }
+        self.extra_roots = dedup.iter().skip(1).cloned().collect();
         self.workspace = Some(root.clone());
         self.open.clear();
         self.active = None;
@@ -1438,15 +1547,19 @@ _Exported from OxiCode_
             self.settings.remember_folder(&root);
             self.settings.open_files.clear();
             self.settings.active_file = None;
+            self.remember_current_workspace();
             self.save_user_settings();
         }
         self.settings.sidebar_open = self.sidebar_open;
         self.index_pending = false;
-        let session = self
-            .settings
-            .session_by_folder
-            .get(&folder_key(&root))
-            .cloned();
+        let session = if self.extra_roots.is_empty() {
+            self.settings
+                .session_by_folder
+                .get(&folder_key(&root))
+                .cloned()
+        } else {
+            None
+        };
         self.agent_cmd.send(Cmd::Init {
             root: root.clone(),
             kilo_bin: self.settings.kilo_bin.clone(),
@@ -1467,10 +1580,127 @@ _Exported from OxiCode_
         }
     }
 
+    fn choose_add_folder(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Add folder to workspace")
+            .pick_folder()
+        {
+            self.add_root(dir);
+        }
+    }
+
+    /// Add another root folder to the open workspace, re-indexing quick open,
+    /// search and symbols across every root.
+    fn add_root(&mut self, path: PathBuf) {
+        if !path.is_dir() {
+            return;
+        }
+        if self.workspace.is_none() {
+            self.set_workspace(path, true);
+            return;
+        }
+        if self.roots().iter().any(|r| r == &path) {
+            return;
+        }
+        self.stash_current_workspace_tabs();
+        self.extra_roots.push(path.clone());
+        self.tree.invalidate();
+        self.tree.roots_open.insert(path.clone(), true);
+        self.index.clear();
+        self.index_pending = false;
+        self.ws_symbols.clear();
+        self.ws_symbols_pending = false;
+        self.symbol_index = crate::symbols::SymbolIndex::default();
+        self.symbol_index_root = None;
+        self.ensure_index();
+        self.ensure_workspace_symbols();
+        self.remember_current_workspace();
+        self.save_session_snapshot();
+        self.toast(format!("Added folder {}", path.display()), false);
+    }
+
+    /// Drop one root folder from a multi-root workspace. Removing the last
+    /// root closes the workspace.
+    fn remove_root(&mut self, path: &std::path::Path) {
+        let roots: Vec<PathBuf> = self.roots().into_iter().filter(|r| r != path).collect();
+        if roots.is_empty() {
+            self.close_folder();
+            return;
+        }
+        self.stash_current_workspace_tabs();
+        let first = roots[0].clone();
+        self.workspace = Some(first.clone());
+        self.extra_roots = roots.iter().skip(1).cloned().collect();
+        self.tree.invalidate();
+        self.index.clear();
+        self.index_pending = false;
+        self.ws_symbols.clear();
+        self.ws_symbols_pending = false;
+        self.symbol_index = crate::symbols::SymbolIndex::default();
+        self.symbol_index_root = None;
+        if self.terminal.visible {
+            self.terminal.restart(&first);
+        }
+        self.load_workspace_settings(Some(first.as_path()));
+        self.ensure_index();
+        self.ensure_workspace_symbols();
+        self.remember_current_workspace();
+        self.save_session_snapshot();
+        self.toast(format!("Removed root {}", path.display()), false);
+    }
+
+    /// Switch to a recent workspace: load its roots and restore its tabs.
+    fn switch_to_recent_workspace(&mut self, index: usize) {
+        let Some(entry) = self.settings.recent_workspaces.get(index).cloned() else {
+            return;
+        };
+        let pruned = entry.prune_missing();
+        if pruned.roots.is_empty() {
+            self.settings.remove_recent_workspace(index);
+            self.save_user_settings();
+            self.toast("That workspace folder no longer exists", true);
+            return;
+        }
+        self.stash_current_workspace_tabs();
+        self.set_workspace_roots(pruned.paths(), false);
+        for rel in &entry.open_files {
+            if let Some(path) = self.resolve_workspace_path(rel) {
+                if path.is_file() {
+                    self.open_file(path, None, None);
+                }
+            }
+        }
+        if let Some(rel) = &entry.active_file {
+            if let Some(path) = self.resolve_workspace_path(rel) {
+                if let Some(i) = self
+                    .open
+                    .iter()
+                    .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+                {
+                    self.active = Some(i);
+                }
+            }
+        }
+        let mut refreshed = crate::config::RecentWorkspace::from_roots(&self.roots());
+        refreshed.open_files = entry.open_files.clone();
+        refreshed.active_file = entry.active_file.clone();
+        self.settings.remember_workspace(refreshed);
+        self.save_user_settings();
+        self.save_session_snapshot();
+        self.toast(format!("Opened workspace {}", entry.name()), false);
+    }
+
+    fn remove_recent_workspace(&mut self, index: usize) {
+        if self.settings.remove_recent_workspace(index).is_some() {
+            self.save_user_settings();
+        }
+    }
+
     /// Build the workspace symbol cache once per folder: every source file
     /// under the root gets its outline extracted off the UI thread.
     fn ensure_workspace_symbols(&mut self) {
-        let Some(root) = self.workspace.clone() else {
+        let roots = self.roots();
+        let Some(root) = roots.first().cloned() else {
             return;
         };
         if self.ws_symbols_pending || self.symbol_index_root.as_deref() == Some(root.as_path()) {
@@ -1478,9 +1708,10 @@ _Exported from OxiCode_
         }
         self.ws_symbols_pending = true;
         self.symbol_index_root = Some(root.clone());
+        let excludes = self.settings.excludes();
         let tx = self.jobs_tx.clone();
         std::thread::spawn(move || {
-            let index = crate::symbols::SymbolIndex::build(&root);
+            let index = crate::symbols::SymbolIndex::build_roots(&roots, &excludes);
             let _ = tx.send(JobResult::Symbols(root, index));
         });
     }
@@ -1528,11 +1759,13 @@ _Exported from OxiCode_
         if !self.index.is_empty() || self.index_pending {
             return;
         }
-        if let Some(root) = self.workspace.clone() {
+        let roots = self.roots();
+        if !roots.is_empty() {
+            let excludes = self.settings.excludes();
             self.index_pending = true;
             let tx = self.jobs_tx.clone();
             std::thread::spawn(move || {
-                let files = fs_ops::index_files(&root, fs_ops::MAX_INDEX_FILES);
+                let files = fs_ops::index_roots(&roots, fs_ops::MAX_INDEX_FILES, &excludes);
                 let _ = tx.send(JobResult::Index(files));
             });
         }
@@ -1686,14 +1919,12 @@ _Exported from OxiCode_
 
     /// Workspace-relative key for a tab's path, matching the ones settings use.
     fn rel_key(&self, path: &std::path::Path) -> String {
-        match self
-            .workspace
-            .as_ref()
-            .and_then(|r| path.strip_prefix(r).ok())
-        {
-            Some(rel) => rel.to_string_lossy().replace('\\', "/"),
-            None => path.to_string_lossy().replace('\\', "/"),
+        for root in self.roots() {
+            if let Ok(rel) = path.strip_prefix(&root) {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
         }
+        path.to_string_lossy().replace('\\', "/")
     }
 
     /// Put back the collapsed regions and caret saved for this file, if any.
@@ -1828,28 +2059,12 @@ _Exported from OxiCode_
     }
 
     fn remember_open_files(&mut self) {
-        let Some(root) = self.workspace.clone() else {
+        if self.workspace.is_none() {
             return;
-        };
-        self.settings.open_files = self
-            .open
-            .iter()
-            .filter_map(|f| f.buffer.path.as_ref())
-            .map(|p| {
-                p.strip_prefix(&root)
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| p.to_string_lossy().to_string())
-            })
-            .collect();
-        self.settings.active_file = self
-            .active
-            .and_then(|i| self.open.get(i))
-            .and_then(|f| f.buffer.path.as_ref())
-            .map(|p| {
-                p.strip_prefix(&root)
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| p.to_string_lossy().to_string())
-            });
+        }
+        let (files, active) = self.current_tab_keys();
+        self.settings.open_files = files;
+        self.settings.active_file = active;
         self.save_user_settings();
         self.save_session_snapshot();
     }
@@ -1860,11 +2075,13 @@ _Exported from OxiCode_
     }
 
     fn session_snapshot(&self) -> crate::config::Session {
+        let roots = self.roots();
         let mut session = crate::config::Session {
-            folder: self
-                .workspace
-                .as_ref()
-                .map(|root| root.to_string_lossy().to_string()),
+            folder: roots.first().map(|root| root.to_string_lossy().to_string()),
+            roots: roots
+                .iter()
+                .map(|root| root.to_string_lossy().to_string())
+                .collect(),
             ..Default::default()
         };
         session.open_files = self
@@ -1929,12 +2146,8 @@ _Exported from OxiCode_
                     .unwrap_or_default();
                 let saved_text = file.buffer.text();
                 self.lsp.did_save(&path, &saved_text);
-                if let Some(rel) = self
-                    .workspace
-                    .as_ref()
-                    .and_then(|root| path.strip_prefix(root).ok())
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-                {
+                if self.workspace.is_some() {
+                    let rel = self.rel_key(&path);
                     if let Some(saved) = self.open.get(idx) {
                         self.symbol_index
                             .update_file_text(&rel, &saved.buffer.text());
@@ -2206,9 +2419,12 @@ _Exported from OxiCode_
     fn run_search(&mut self) {
         self.search.running = true;
         self.search.searched = true;
-        let (Some(root), q) = (self.workspace.clone(), self.search.query.clone()) else {
+        let roots = self.roots();
+        let q = self.search.query.clone();
+        if roots.is_empty() {
+            self.search.running = false;
             return;
-        };
+        }
         if q.trim().is_empty() {
             self.search.results.clear();
             self.search.running = false;
@@ -2227,8 +2443,9 @@ _Exported from OxiCode_
                 return;
             }
         }
+        let excludes = self.settings.excludes();
         std::thread::spawn(move || {
-            let hits = fs_ops::search_files(&root, &q, case, whole, regex, 400);
+            let hits = fs_ops::search_files_in(&roots, &q, case, whole, regex, 400, &excludes);
             let _ = tx.send(JobResult::Search(hits));
         });
     }
@@ -2242,24 +2459,38 @@ _Exported from OxiCode_
     }
 
     fn preview_replace(&mut self) {
-        let Some(root) = self.workspace.clone() else {
+        let roots = self.roots();
+        if roots.is_empty() {
             return;
-        };
+        }
         let opts = self.replace_opts();
-        let preview =
-            fs_ops::preview_replace(&root, &self.search.query, &self.search.replacement, opts);
+        let excludes = self.settings.excludes();
+        let preview = fs_ops::preview_replace_in(
+            &roots,
+            &self.search.query,
+            &self.search.replacement,
+            opts,
+            &excludes,
+        );
         self.search.regex_error = preview.errors.first().cloned();
         self.search.preview = Some(preview);
     }
 
     fn apply_replace(&mut self) {
         self.search.preview = None;
-        let Some(root) = self.workspace.clone() else {
+        let roots = self.roots();
+        if roots.is_empty() {
             return;
-        };
+        }
         let opts = self.replace_opts();
-        let report =
-            fs_ops::replace_in_files(&root, &self.search.query, &self.search.replacement, opts);
+        let excludes = self.settings.excludes();
+        let report = fs_ops::replace_in_files_in(
+            &roots,
+            &self.search.query,
+            &self.search.replacement,
+            opts,
+            &excludes,
+        );
         if report.files_changed > 0 {
             for (rel, _) in &report.per_file {
                 self.reload_panel_file(rel);
@@ -2568,9 +2799,7 @@ _Exported from OxiCode_
     /// reverted (or freshly written) content instead of a stale buffer.
     fn reload_panel_file(&mut self, rel: &str) {
         let abs = self
-            .workspace
-            .clone()
-            .map(|root| root.join(rel))
+            .resolve_workspace_path(rel)
             .unwrap_or_else(|| std::path::PathBuf::from(rel));
         let Ok(text) = std::fs::read_to_string(&abs) else {
             return;
@@ -4126,6 +4355,7 @@ _Exported from OxiCode_
             pane.active = None;
         }
         self.workspace = None;
+        self.extra_roots.clear();
         self.index.clear();
         self.symbol_index = crate::symbols::SymbolIndex::default();
         self.symbol_index_root = None;
@@ -4388,6 +4618,32 @@ _Exported from OxiCode_
             self.open_snippet_palette();
             return;
         }
+        if self.palette.open && self.palette.mode == PaletteMode::Recent {
+            let items: Vec<palette::RecentWorkspaceItem> = self
+                .settings
+                .recent_workspaces
+                .iter()
+                .map(|w| palette::RecentWorkspaceItem {
+                    name: w.name(),
+                    path: w.path_label(),
+                    detail: if w.open_files.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} tabs", w.open_files.len())
+                    },
+                })
+                .collect();
+            if let Some(action) =
+                palette::show_recent(ctx, &mut self.palette, &items, theme::active())
+            {
+                match action {
+                    palette::RecentAction::Open(i) => self.switch_to_recent_workspace(i),
+                    palette::RecentAction::Remove(i) => self.remove_recent_workspace(i),
+                    palette::RecentAction::Close => {}
+                }
+            }
+            return;
+        }
         let symbols = self.active_symbols();
         if let Some(action) = palette::show(
             ctx,
@@ -4400,8 +4656,8 @@ _Exported from OxiCode_
         ) {
             match action {
                 PaletteAction::OpenFile(rel) => {
-                    if let Some(root) = self.workspace.clone() {
-                        self.open_file(root.join(rel), None, None);
+                    if let Some(path) = self.resolve_workspace_path(&rel) {
+                        self.open_file(path, None, None);
                     }
                 }
                 PaletteAction::Command(palette::Command::RunTestAtCursor) => {
@@ -4415,8 +4671,8 @@ _Exported from OxiCode_
                     }
                 }
                 PaletteAction::GotoInFile(path, line) => {
-                    if let Some(root) = self.workspace.clone() {
-                        self.open_file(root.join(path), Some(line), Some(1));
+                    if let Some(full) = self.resolve_workspace_path(&path) {
+                        self.open_file(full, Some(line), Some(1));
                     }
                 }
             }
@@ -4433,11 +4689,10 @@ _Exported from OxiCode_
             &self.reference_items,
             theme::active(),
         ) {
-            if let (Some(item), Some(root)) = (
-                self.reference_items.get(hit).cloned(),
-                self.workspace.clone(),
-            ) {
-                self.open_file(root.join(&item.rel), Some(item.line), Some(item.col + 1));
+            if let Some(item) = self.reference_items.get(hit).cloned() {
+                if let Some(path) = self.resolve_workspace_path(&item.rel) {
+                    self.open_file(path, Some(item.line), Some(item.col + 1));
+                }
             }
         }
     }
@@ -4464,6 +4719,7 @@ _Exported from OxiCode_
         use palette::Command as C;
         match cmd {
             C::OpenFolder => self.choose_folder(),
+            C::OpenRecentWorkspace => self.open_palette(PaletteMode::Recent),
             C::RunTestAtCursor | C::RunAllTests => {}
             C::Save => self.save_active(),
             C::SaveAll => self.save_all(),
@@ -5104,6 +5360,88 @@ _Exported from OxiCode_
                     self.choose_folder();
                 }
             });
+            let recents: Vec<(usize, String, String)> = self
+                .settings
+                .recent_workspaces
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (i, w.name(), w.path_label()))
+                .collect();
+            if !recents.is_empty() {
+                ui.add_space(space::L);
+                ui.horizontal(|ui| {
+                    ui.add_space(sidebar::PAD);
+                    ui.label(
+                        RichText::new("RECENT WORKSPACES")
+                            .size(9.5)
+                            .color(theme.text_disabled),
+                    );
+                });
+                ui.add_space(2.0);
+                let mut switch: Option<usize> = None;
+                let mut remove: Option<usize> = None;
+                for (idx, name, path) in &recents {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(
+                            rect.shrink2(vec2(4.0, 0.0)),
+                            CornerRadius::same(4),
+                            theme.wash(10),
+                        );
+                    }
+                    let text_w = (rect.width() - sidebar::PAD * 2.0 - 22.0).max(40.0);
+                    ui.painter().text(
+                        pos2(rect.left() + sidebar::PAD, rect.top() + 11.0),
+                        egui::Align2::LEFT_CENTER,
+                        design::ellipsize(name, text_w, 6.2),
+                        theme::ui_font(12.0),
+                        theme.text,
+                    );
+                    ui.painter().text(
+                        pos2(rect.left() + sidebar::PAD, rect.top() + 25.0),
+                        egui::Align2::LEFT_CENTER,
+                        design::ellipsize(path, text_w, 5.4),
+                        theme::ui_font(10.0),
+                        theme.text_faint,
+                    );
+                    let x_rect = egui::Rect::from_center_size(
+                        pos2(rect.right() - 15.0, rect.center().y),
+                        vec2(18.0, 18.0),
+                    );
+                    let x_resp = ui.interact(
+                        x_rect,
+                        ui.scope_id().with(("welcome-recent-remove", idx)),
+                        Sense::click(),
+                    );
+                    if x_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(x_rect, CornerRadius::same(3), theme.wash(14));
+                    }
+                    ui.painter().text(
+                        x_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "×",
+                        theme::ui_font(12.0),
+                        if x_resp.hovered() {
+                            theme.text
+                        } else {
+                            theme.text_faint
+                        },
+                    );
+                    if x_resp.clicked() {
+                        remove = Some(*idx);
+                    } else if resp.clicked() {
+                        switch = Some(*idx);
+                    }
+                }
+                if let Some(i) = switch {
+                    self.switch_to_recent_workspace(i);
+                }
+                if let Some(i) = remove {
+                    self.remove_recent_workspace(i);
+                }
+            }
             return;
         }
 
@@ -5137,11 +5475,12 @@ _Exported from OxiCode_
                         })
                     })
                     .collect();
-                if let Some(root) = self.workspace.clone() {
+                let roots = self.roots();
+                if !roots.is_empty() {
                     let mut creating = self.creating.take();
-                    let outcome = explorer::show_tree(
+                    let outcome = explorer::show_roots(
                         ui,
-                        &root,
+                        &roots,
                         &mut self.tree,
                         explorer::TreeStyle {
                             theme: theme::active(),
@@ -5170,9 +5509,9 @@ _Exported from OxiCode_
                 );
             }
             SidebarView::Search => {
-                let root = self.workspace.clone();
+                let roots = self.roots();
                 let outcome =
-                    explorer::show_search(ui, &mut self.search, root.as_deref(), theme::active());
+                    explorer::show_search_roots(ui, &mut self.search, &roots, theme::active());
                 if outcome.run {
                     self.run_search();
                 }
@@ -5294,7 +5633,8 @@ _Exported from OxiCode_
             return;
         };
         let parent = self.creation_parent();
-        let parent = if parent.starts_with(&root) {
+        let roots = self.roots();
+        let parent = if roots.iter().any(|r| parent.starts_with(r)) {
             parent
         } else {
             root
@@ -5329,7 +5669,8 @@ _Exported from OxiCode_
             reject(self, entry, "Use a name without slashes".into());
             return;
         }
-        if !entry.parent.starts_with(&root) {
+        if !self.roots().iter().any(|r| entry.parent.starts_with(r)) {
+            let _ = root;
             reject(self, entry, "That folder is outside the workspace".into());
             return;
         }
@@ -6034,11 +6375,7 @@ _Exported from OxiCode_
     /// Open a tab dragged onto a split edge in the other pane, splitting when
     /// the editor is not split yet.
     fn drop_tab_to_split(&mut self, idx: usize, side: palette::SplitSide) {
-        let Some(path) = self
-            .open
-            .get(idx)
-            .and_then(|f| f.buffer.path.clone())
-        else {
+        let Some(path) = self.open.get(idx).and_then(|f| f.buffer.path.clone()) else {
             return;
         };
         self.move_tab_to_other(idx);
@@ -6130,12 +6467,14 @@ _Exported from OxiCode_
         if self.index.is_empty() && !self.index_pending {
             return;
         }
-        if let Some(root) = self.workspace.clone() {
+        let roots = self.roots();
+        if !roots.is_empty() {
+            let excludes = self.settings.excludes();
             self.index.clear();
             self.index_pending = true;
             let tx = self.jobs_tx.clone();
             std::thread::spawn(move || {
-                let files = fs_ops::index_files(&root, fs_ops::MAX_INDEX_FILES);
+                let files = fs_ops::index_roots(&roots, fs_ops::MAX_INDEX_FILES, &excludes);
                 let _ = tx.send(JobResult::Index(files));
             });
         }
@@ -6143,6 +6482,8 @@ _Exported from OxiCode_
 
     fn handle_fs_action(&mut self, ctx: &egui::Context, action: FsAction) {
         match action {
+            FsAction::AddFolder => self.choose_add_folder(),
+            FsAction::RemoveRoot(path) => self.remove_root(&path),
             FsAction::OpenFile(path) => {
                 if ctx.input(|i| i.modifiers.command) {
                     self.open_file_second(path);
@@ -6221,7 +6562,7 @@ _Exported from OxiCode_
                 self.toast("Path copied", false);
             }
             FsAction::Duplicate(path) => {
-                let Some(root) = self.workspace.clone() else {
+                let Some(root) = self.root_of(&path) else {
                     return;
                 };
                 match fs_ops::duplicate_entry(&root, &path) {
@@ -6239,12 +6580,13 @@ _Exported from OxiCode_
                 }
             }
             FsAction::CompareWith(path) => {
-                let Some(root) = self.workspace.clone() else {
+                let Some(root) = self.root_of(&path) else {
                     return;
                 };
                 let mut files = self.index.clone();
                 if files.is_empty() {
-                    files = fs_ops::index_files(&root, 2000);
+                    let roots = self.roots();
+                    files = fs_ops::index_roots(&roots, 2000, &self.settings.excludes());
                 }
                 files.retain(|f| root.join(f) != path);
                 self.compare_pick = Some(ComparePick {
@@ -6255,7 +6597,7 @@ _Exported from OxiCode_
                 });
             }
             FsAction::Move { from, to_dir } => {
-                let Some(root) = self.workspace.clone() else {
+                let Some(root) = self.root_of(&from) else {
                     return;
                 };
                 match fs_ops::move_target(&root, &from, &to_dir) {
@@ -6273,7 +6615,7 @@ _Exported from OxiCode_
     /// Move `from` into `to_dir`, rewriting every open tab and the tree state
     /// that pointed into the old location.
     fn apply_move(&mut self, from: PathBuf, to_dir: PathBuf, replace: bool) {
-        let Some(root) = self.workspace.clone() else {
+        let Some(root) = self.root_of(&from) else {
             return;
         };
         let result = if replace {
@@ -7977,7 +8319,10 @@ _Exported from OxiCode_
             });
         if let Some(rel) = chosen {
             if let Some(root) = root {
-                self.open_compare(pick.source.clone(), root.join(rel));
+                let path = self
+                    .resolve_workspace_path(&rel)
+                    .unwrap_or_else(|| root.join(rel));
+                self.open_compare(pick.source.clone(), path);
             }
             return;
         }
@@ -8309,6 +8654,7 @@ _Exported from OxiCode_
             }
         }
         self.settings = next;
+        crate::config::set_file_associations(&self.settings.file_associations);
     }
 
     /// Load the folder's overrides and apply them over the user's settings.
@@ -8320,6 +8666,7 @@ _Exported from OxiCode_
         self.refresh_settings();
         crate::theme::set_accent(self.settings.accent());
         crate::theme::set_mode(self.settings.mode());
+        crate::config::set_file_associations(&self.settings.file_associations);
     }
 
     /// Settings, drawn into the editor area: a settings tab in VS Code terms.
@@ -8386,6 +8733,16 @@ _Exported from OxiCode_
             if action.edited {
                 crate::theme::set_accent(self.settings.accent());
                 crate::theme::set_mode(self.settings.mode());
+                crate::config::set_file_associations(&self.settings.file_associations);
+                self.index.clear();
+                self.index_pending = false;
+                self.ws_symbols_pending = false;
+                self.symbol_index_root = None;
+                if self.workspace.is_some() {
+                    self.tree.invalidate();
+                    self.ensure_index();
+                    self.ensure_workspace_symbols();
+                }
                 if self.settings.font_family_key() != self.applied_font_family {
                     crate::theme::install_fonts_for(ctx, self.settings.font_family_key());
                     self.applied_font_family = self.settings.font_family_key().to_string();
@@ -9217,11 +9574,7 @@ impl eframe::App for OxiApp {
                     Order::Foreground,
                     Id::unique("tab-split-drop"),
                 ));
-                painter.rect_filled(
-                    rect,
-                    0.0,
-                    theme::active().accent.gamma_multiply(0.22),
-                );
+                painter.rect_filled(rect, 0.0, theme::active().accent.gamma_multiply(0.22));
                 painter.rect_stroke(
                     rect,
                     0.0,

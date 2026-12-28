@@ -237,6 +237,135 @@ impl Lang {
         }
     }
 
+    /// Every language variant, for label lookups.
+    pub const ALL: &'static [Lang] = &[
+        Lang::Rust,
+        Lang::JavaScript,
+        Lang::TypeScript,
+        Lang::Json,
+        Lang::Python,
+        Lang::Go,
+        Lang::C,
+        Lang::Cpp,
+        Lang::Java,
+        Lang::Shell,
+        Lang::Toml,
+        Lang::Yaml,
+        Lang::Html,
+        Lang::Css,
+        Lang::Markdown,
+        Lang::Plain,
+        Lang::Jsx,
+        Lang::Tsx,
+        Lang::CSharp,
+        Lang::ObjectiveC,
+        Lang::Kotlin,
+        Lang::Scala,
+        Lang::Groovy,
+        Lang::Ruby,
+        Lang::Php,
+        Lang::Perl,
+        Lang::Lua,
+        Lang::Xml,
+        Lang::Svg,
+        Lang::Rst,
+        Lang::Latex,
+        Lang::Ini,
+        Lang::Sql,
+        Lang::PowerShell,
+        Lang::Batch,
+        Lang::Dockerfile,
+        Lang::Makefile,
+        Lang::CMake,
+        Lang::Haskell,
+        Lang::OCaml,
+        Lang::Erlang,
+        Lang::Elixir,
+        Lang::Clojure,
+        Lang::Lisp,
+        Lang::Scheme,
+        Lang::Racket,
+        Lang::Dart,
+        Lang::Swift,
+        Lang::FSharp,
+        Lang::VbNet,
+        Lang::Julia,
+        Lang::R,
+        Lang::Matlab,
+        Lang::Zig,
+        Lang::Nim,
+        Lang::Crystal,
+        Lang::Vlang,
+        Lang::Solidity,
+        Lang::Fortran,
+        Lang::FortranFixed,
+        Lang::Cobol,
+        Lang::Pascal,
+        Lang::Delphi,
+        Lang::Assembly,
+        Lang::Verilog,
+        Lang::SystemVerilog,
+        Lang::Vhdl,
+        Lang::Protobuf,
+        Lang::GraphQL,
+        Lang::Thrift,
+        Lang::Hcl,
+        Lang::Nix,
+        Lang::Vue,
+        Lang::Svelte,
+        Lang::Astro,
+        Lang::Handlebars,
+        Lang::Jinja,
+        Lang::Twig,
+        Lang::Blade,
+        Lang::Razor,
+        Lang::Diff,
+        Lang::GitIgnore,
+        Lang::GitConfig,
+        Lang::GitAttributes,
+        Lang::Csv,
+        Lang::DotEnv,
+        Lang::Scss,
+        Lang::Sass,
+        Lang::Less,
+        Lang::Fish,
+        Lang::Erb,
+        Lang::Ada,
+        Lang::Awk,
+        Lang::CoffeeScript,
+        Lang::D,
+        Lang::Elm,
+        Lang::GDScript,
+        Lang::Glsl,
+        Lang::Jq,
+        Lang::Jsonnet,
+        Lang::Odin,
+        Lang::Puppet,
+        Lang::PureScript,
+        Lang::Qml,
+        Lang::Stylus,
+        Lang::Typst,
+        Lang::VimScript,
+        Lang::Wgsl,
+        Lang::Nginx,
+        Lang::Crontab,
+        Lang::Properties,
+        Lang::Org,
+        Lang::AsciiDoc,
+    ];
+
+    /// The language whose label matches the given text, case-insensitively.
+    pub fn from_label(text: &str) -> Option<Lang> {
+        let want = text.trim().to_lowercase();
+        if want.is_empty() {
+            return None;
+        }
+        Lang::ALL
+            .iter()
+            .copied()
+            .find(|lang| lang.label().to_lowercase() == want)
+    }
+
     /// Comment tokens used by the editor's toggle-comment command.
     pub fn line_comment(self) -> &'static str {
         use Lang::*;
@@ -523,6 +652,9 @@ const BY_EXT: &[(&str, Lang)] = &[
 ];
 
 pub fn detect(path: &Path) -> Lang {
+    if let Some(lang) = crate::config::association_lang(path) {
+        return lang;
+    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())

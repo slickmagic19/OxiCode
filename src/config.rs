@@ -107,6 +107,12 @@ pub struct Settings {
     /// Keyboard shortcut overrides keyed by action id; values are chord
     /// strings such as `Ctrl+Shift+K`.
     pub keybindings: std::collections::BTreeMap<String, String>,
+    /// Custom extension to language label mappings, e.g. `.foo` -> `Rust`.
+    pub file_associations: std::collections::BTreeMap<String, String>,
+    /// Glob-ish patterns hidden from search, quick open and the symbol index.
+    pub exclude_patterns: Vec<String>,
+    /// Most-recently opened workspaces (one or more root folders each).
+    pub recent_workspaces: Vec<RecentWorkspace>,
 }
 
 /// A named prompt the user saved from the agent composer.
@@ -185,6 +191,7 @@ fn workspace_owned(key: &str) -> bool {
             | "agent_width"
             | "last_folder"
             | "recent_folders"
+            | "recent_workspaces"
             | "recent_files"
             | "window"
             | "maximized"
@@ -451,6 +458,9 @@ impl Default for Settings {
             caret: std::collections::BTreeMap::new(),
             restore_session: true,
             keybindings: std::collections::BTreeMap::new(),
+            file_associations: std::collections::BTreeMap::new(),
+            exclude_patterns: Vec::new(),
+            recent_workspaces: Vec::new(),
         }
     }
 }
@@ -516,6 +526,161 @@ impl Settings {
     }
 }
 
+/// One entry in the recent-workspaces MRU: the root folders the workspace was
+/// made of, plus the tabs it had open so switching back can restore them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecentWorkspace {
+    pub roots: Vec<String>,
+    pub open_files: Vec<String>,
+    pub active_file: Option<String>,
+}
+
+impl RecentWorkspace {
+    pub fn from_roots(roots: &[PathBuf]) -> Self {
+        Self {
+            roots: roots
+                .iter()
+                .map(|r| r.to_string_lossy().to_string())
+                .collect(),
+            open_files: Vec::new(),
+            active_file: None,
+        }
+    }
+
+    /// Key that identifies the workspace by its ordered root list.
+    pub fn key(&self) -> String {
+        self.roots.join("\n")
+    }
+
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.roots.iter().map(PathBuf::from).collect()
+    }
+
+    /// Display name: the first root's folder name, with a count for multi-root.
+    pub fn name(&self) -> String {
+        let first = self
+            .roots
+            .first()
+            .map(PathBuf::from)
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .filter(|n| !n.is_empty())
+            .or_else(|| self.roots.first().cloned())
+            .unwrap_or_else(|| "Workspace".to_string());
+        if self.roots.len() > 1 {
+            format!("{first} (+{})", self.roots.len() - 1)
+        } else {
+            first
+        }
+    }
+
+    /// Every root path on one line, for the palette and welcome list.
+    pub fn path_label(&self) -> String {
+        self.roots.join("  ·  ")
+    }
+
+    /// Drop the roots that no longer exist; empty when the workspace is gone.
+    pub fn prune_missing(&self) -> Self {
+        let mut next = self.clone();
+        next.roots.retain(|r| Path::new(r).is_dir());
+        next
+    }
+}
+
+impl Settings {
+    /// Record a workspace at the front of the recent list, replacing any
+    /// earlier entry with the same roots. Capped at ten entries.
+    pub fn remember_workspace(&mut self, entry: RecentWorkspace) {
+        if entry.roots.is_empty() {
+            return;
+        }
+        let key = entry.key();
+        self.recent_workspaces.retain(|w| w.key() != key);
+        self.recent_workspaces.insert(0, entry);
+        self.recent_workspaces.truncate(10);
+    }
+
+    /// Update the saved tabs of the recent entry matching these roots, if it
+    /// is already listed. Does not reorder the list.
+    pub fn stash_workspace_tabs(
+        &mut self,
+        roots: &[PathBuf],
+        open_files: Vec<String>,
+        active_file: Option<String>,
+    ) {
+        let key = roots
+            .iter()
+            .map(|r| r.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(entry) = self.recent_workspaces.iter_mut().find(|w| w.key() == key) {
+            entry.open_files = open_files;
+            entry.active_file = active_file;
+        }
+    }
+
+    /// Remove one recent workspace by index and return it.
+    pub fn remove_recent_workspace(&mut self, index: usize) -> Option<RecentWorkspace> {
+        if index < self.recent_workspaces.len() {
+            Some(self.recent_workspaces.remove(index))
+        } else {
+            None
+        }
+    }
+
+    /// Normalised exclude patterns, trimmed and without blanks.
+    pub fn excludes(&self) -> Vec<String> {
+        self.exclude_patterns
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect()
+    }
+}
+
+/// App-level file association overrides, consulted by `lang::detect` before
+/// the built-in extension table.
+static ASSOCIATIONS: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::BTreeMap<String, crate::lang::Lang>>,
+> = std::sync::OnceLock::new();
+
+fn associations(
+) -> &'static std::sync::RwLock<std::collections::BTreeMap<String, crate::lang::Lang>> {
+    ASSOCIATIONS.get_or_init(|| std::sync::RwLock::new(std::collections::BTreeMap::new()))
+}
+
+/// Extension key without leading dots or case, so `.foo`, `FOO` and `foo` match.
+pub fn normalize_ext(ext: &str) -> String {
+    ext.trim()
+        .trim_start_matches('*')
+        .trim_start_matches('.')
+        .to_lowercase()
+}
+
+/// Install the user's extension -> language label map as the live overrides
+/// consulted by `lang::detect`.
+pub fn set_file_associations(map: &std::collections::BTreeMap<String, String>) {
+    let mut next = std::collections::BTreeMap::new();
+    for (ext, label) in map {
+        let key = normalize_ext(ext);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(lang) = crate::lang::Lang::from_label(label) {
+            next.insert(key, lang);
+        }
+    }
+    if let Ok(mut guard) = associations().write() {
+        *guard = next;
+    }
+}
+
+/// The language an override maps this path's extension to, if any.
+pub fn association_lang(path: &Path) -> Option<crate::lang::Lang> {
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    associations().read().ok()?.get(&ext).copied()
+}
+
 /// Where the caret sat in the active file: one-based line and column.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -532,6 +697,9 @@ pub struct SessionCursor {
 #[serde(default)]
 pub struct Session {
     pub folder: Option<String>,
+    /// Every workspace root in order; `folder` stays the first root for
+    /// sessions written by older builds.
+    pub roots: Vec<String>,
     pub open_files: Vec<String>,
     pub active_file: Option<String>,
     pub cursor: Option<SessionCursor>,
@@ -574,6 +742,49 @@ impl Session {
             .map(|rel| root.join(rel))
             .filter(|path| path.is_file())
             .collect()
+    }
+
+    /// Every root this session was saved with: the explicit `roots` list,
+    /// falling back to `folder` for sessions from older builds.
+    pub fn root_paths(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = self
+            .roots
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .collect();
+        if roots.is_empty() {
+            if let Some(folder) = self.folder.as_deref() {
+                let path = PathBuf::from(folder);
+                if path.is_dir() {
+                    roots.push(path);
+                }
+            }
+        }
+        roots
+    }
+
+    /// Saved tabs resolved against any root, skipping files that no longer
+    /// exist. Relative paths are tried against each root in order.
+    pub fn existing_files_in(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for rel in &self.open_files {
+            let candidate = Path::new(rel);
+            if candidate.is_absolute() {
+                if candidate.is_file() {
+                    out.push(candidate.to_path_buf());
+                }
+                continue;
+            }
+            for root in roots {
+                let path = root.join(rel);
+                if path.is_file() {
+                    out.push(path);
+                    break;
+                }
+            }
+        }
+        out
     }
 }
 
@@ -654,6 +865,7 @@ mod tests {
     fn session_round_trip() {
         let session = Session {
             folder: Some("/work/project".into()),
+            roots: vec!["/work/project".into(), "/work/lib".into()],
             open_files: vec!["src/main.rs".into(), "README.md".into()],
             active_file: Some("src/main.rs".into()),
             cursor: Some(SessionCursor { line: 42, col: 7 }),
@@ -686,6 +898,7 @@ mod tests {
         std::fs::write(root.join("ws").join("b.rs"), "fn b() {}").unwrap();
         let session = Session {
             folder: Some(root.join("ws").to_string_lossy().to_string()),
+            roots: vec![root.join("ws").to_string_lossy().to_string()],
             open_files: vec!["a.rs".into(), "gone.rs".into(), "b.rs".into()],
             active_file: Some("b.rs".into()),
             cursor: Some(SessionCursor { line: 3, col: 2 }),
