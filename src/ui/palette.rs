@@ -13,6 +13,8 @@ pub enum PaletteMode {
     Symbols,
     /// Go to Symbol in Workspace: the same, across every indexed file.
     Workspace,
+    /// Recent workspaces: switch to or remove a previously opened workspace.
+    Recent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +55,7 @@ pub enum Command {
     UnfoldAll,
     RunTestAtCursor,
     RunAllTests,
+    OpenRecentWorkspace,
 }
 
 pub struct PaletteState {
@@ -88,6 +91,7 @@ pub enum PaletteAction {
 pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
     vec![
         ("Open Folder…", Command::OpenFolder, "Ctrl+O"),
+        ("Open Recent Workspace…", Command::OpenRecentWorkspace, ""),
         ("Save File", Command::Save, "Ctrl+S"),
         ("Save All Files", Command::SaveAll, "Ctrl+K S"),
         ("Reopen Closed Tab", Command::ReopenTab, "Ctrl+Shift+T"),
@@ -292,11 +296,9 @@ pub fn show_switcher(ctx: &egui::Context, state: &SwitcherState, theme: &Theme) 
                     } else {
                         0
                     };
-                    for (idx, path) in state.order.iter().enumerate().skip(start).take(shown)
-                    {
+                    for (idx, path) in state.order.iter().enumerate().skip(start).take(shown) {
                         let selected = idx == state.selected;
-                        let (rect, _) =
-                            ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+                        let (rect, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
                         if selected {
                             ui.painter().rect_filled(
                                 rect,
@@ -343,9 +345,11 @@ pub fn show_switcher(ctx: &egui::Context, state: &SwitcherState, theme: &Theme) 
                     ui.horizontal(|ui| {
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Ctrl+Tab cycle · release Ctrl or Enter to switch · Esc cancels")
-                                .size(9.5)
-                                .color(theme.text_disabled),
+                            RichText::new(
+                                "Ctrl+Tab cycle · release Ctrl or Enter to switch · Esc cancels",
+                            )
+                            .size(9.5)
+                            .color(theme.text_disabled),
                         );
                     });
                 });
@@ -1081,7 +1085,7 @@ pub fn show(
     workspace_symbols: &[(String, String, usize)],
     theme: &Theme,
 ) -> Option<PaletteAction> {
-    if !state.open {
+    if !state.open || state.mode == PaletteMode::Recent {
         return None;
     }
     let screen = ctx.content_rect();
@@ -1140,6 +1144,7 @@ pub fn show(
         PaletteMode::Commands => cmds.len(),
         PaletteMode::Symbols => syms.len(),
         PaletteMode::Workspace => ws_syms.len(),
+        PaletteMode::Recent => 0,
     };
     state.selected = state.selected.min(count.saturating_sub(1));
 
@@ -1212,6 +1217,7 @@ pub fn show(
                                         PaletteMode::Workspace => {
                                             "Search symbols across the workspace…"
                                         }
+                                        PaletteMode::Recent => "Search recent workspaces…",
                                     },
                                 ),
                             );
@@ -1247,6 +1253,7 @@ pub fn show(
                                         let hit = &ws_syms[state.selected];
                                         PaletteAction::GotoInFile(hit.1.clone(), hit.2)
                                     }
+                                    PaletteMode::Recent => PaletteAction::GotoLine(0),
                                 });
                                 close = true;
                             }
@@ -1423,6 +1430,7 @@ pub fn show(
                                 PaletteMode::Commands => "Ctrl+P  files",
                                 PaletteMode::Symbols => "Ctrl+Shift+O  go to symbol in file",
                                 PaletteMode::Workspace => "Ctrl+T  symbols in workspace",
+                                PaletteMode::Recent => "recent workspaces",
                             })
                             .size(10.0)
                             .color(theme.text_faint),
@@ -1452,6 +1460,236 @@ pub fn show(
         state.selected = 0;
     }
     action
+}
+
+/// One row in the recent-workspaces palette.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentWorkspaceItem {
+    pub name: String,
+    pub path: String,
+    pub detail: String,
+}
+
+/// What the recent-workspaces palette asked for this frame.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecentAction {
+    Open(usize),
+    Remove(usize),
+    Close,
+}
+
+/// The "Open Recent Workspace" palette: lists recent workspaces with their
+/// root paths, switches to one, or removes it from the list.
+pub fn show_recent(
+    ctx: &egui::Context,
+    state: &mut PaletteState,
+    items: &[RecentWorkspaceItem],
+    theme: &Theme,
+) -> Option<RecentAction> {
+    if !state.open {
+        return None;
+    }
+    let screen = ctx.content_rect();
+    let width = 640.0f32.min(screen.width() - 40.0);
+    let panel_w = width;
+    let query = state.query.trim().to_lowercase();
+    let shown: Vec<(usize, &RecentWorkspaceItem)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            query.is_empty()
+                || item.name.to_lowercase().contains(&query)
+                || item.path.to_lowercase().contains(&query)
+                || fuzzy_score(&query, &item.name).is_some()
+        })
+        .collect();
+    state.selected = state.selected.min(shown.len().saturating_sub(1));
+    let mut action: Option<RecentAction> = None;
+    let mut close = false;
+
+    egui::Area::new(egui::Id::unique("palette-scrim"))
+        .order(crate::ui::SCRIM_ORDER)
+        .fixed_pos(pos2(0.0, 0.0))
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+            if resp.clicked() {
+                close = true;
+            }
+        });
+    let anchor = pos2(
+        screen.center().x - panel_w / 2.0,
+        (screen.top() + (screen.height() * 0.16).max(56.0))
+            .min((screen.bottom() - 300.0).max(screen.top() + 24.0)),
+    );
+    egui::Area::new(egui::Id::unique("palette"))
+        .order(crate::ui::MODAL_ORDER)
+        .fixed_pos(anchor)
+        .interactable(true)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme.surface)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(theme::space::RADIUS_L))
+                .inner_margin(Margin::ZERO)
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 18],
+                    blur: 48,
+                    spread: 0,
+                    color: Color32::from_black_alpha(200),
+                })
+                .show(ui, |ui| {
+                    ui.set_width(panel_w);
+                    ui.allocate_ui_with_layout(
+                        vec2(panel_w, 52.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add_space(theme::space::L);
+                            let (irect, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            icons::paint(ui.painter(), irect, Icon::Folder, theme.text_faint, 1.3);
+                            let (field_rect, _) = ui.allocate_exact_size(
+                                vec2((panel_w - 92.0).max(80.0), crate::ui::FIELD_H),
+                                Sense::hover(),
+                            );
+                            let edit = crate::ui::input(
+                                ui,
+                                field_rect,
+                                &mut state.query,
+                                crate::ui::Field::new("palette-input", 14.0, theme)
+                                    .hint("Search recent workspaces…"),
+                            );
+                            if state.focus {
+                                edit.request_focus();
+                                state.focus = false;
+                            }
+                            let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                            let up = ui.input(|i| i.key_pressed(Key::ArrowUp));
+                            let down = ui.input(|i| i.key_pressed(Key::ArrowDown));
+                            let esc = ui.input(|i| i.key_pressed(Key::Escape));
+                            if esc {
+                                close = true;
+                            }
+                            if up && !shown.is_empty() {
+                                state.selected = (state.selected + shown.len() - 1) % shown.len();
+                            }
+                            if down && !shown.is_empty() {
+                                state.selected = (state.selected + 1) % shown.len();
+                            }
+                            if enter && !shown.is_empty() {
+                                action = Some(RecentAction::Open(shown[state.selected].0));
+                                close = true;
+                            }
+                        },
+                    );
+                    crate::ui::hline(ui, theme);
+                    ui.add_space(theme::space::XS);
+                    crate::ui::vscroll(ui, "palette-results")
+                        .max_height(360.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if shown.is_empty() {
+                                empty_hint(ui, "No recent workspaces", theme);
+                            }
+                            for (idx, (real, item)) in shown.iter().enumerate() {
+                                let selected = idx == state.selected;
+                                let resp = row(ui, panel_w, selected, theme, |ui| {
+                                    ui.label(
+                                        RichText::new(item.name.as_str())
+                                            .size(12.5)
+                                            .color(theme.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(item.path.as_str())
+                                            .size(10.5)
+                                            .color(theme.text_faint),
+                                    );
+                                    if !item.detail.is_empty() {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add_space(theme::space::M);
+                                                ui.label(
+                                                    RichText::new(item.detail.as_str())
+                                                        .size(10.0)
+                                                        .color(theme.text_disabled),
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
+                                let remove_rect = egui::Rect::from_min_max(
+                                    pos2(resp.rect.right() - 74.0, resp.rect.top() + 6.0),
+                                    pos2(resp.rect.right() - 8.0, resp.rect.bottom() - 6.0),
+                                );
+                                let remove = ui.interact(
+                                    remove_rect,
+                                    ui.scope_id().with(("recent-remove", *real)),
+                                    Sense::click(),
+                                );
+                                if remove.hovered() {
+                                    ui.painter().rect_filled(
+                                        remove_rect,
+                                        CornerRadius::same(3),
+                                        theme.wash(12),
+                                    );
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                ui.painter().text(
+                                    remove_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Remove",
+                                    theme::ui_font(10.0),
+                                    if remove.hovered() {
+                                        theme.text
+                                    } else {
+                                        theme.text_faint
+                                    },
+                                );
+                                if remove.clicked() {
+                                    action = Some(RecentAction::Remove(*real));
+                                    close = true;
+                                } else if resp.clicked() {
+                                    action = Some(RecentAction::Open(*real));
+                                    close = true;
+                                }
+                            }
+                        });
+                    crate::ui::hline(ui, theme);
+                    ui.horizontal(|ui| {
+                        ui.add_space(theme::space::L);
+                        ui.label(
+                            RichText::new("Enter  open  ·  Remove  forget")
+                                .size(10.0)
+                                .color(theme.text_faint),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(theme::space::L);
+                            ui.label(
+                                RichText::new(format!("{} recent", items.len()))
+                                    .size(10.0)
+                                    .color(theme.text_disabled),
+                            );
+                        });
+                    });
+                    ui.add_space(theme::space::S);
+                });
+        });
+
+    if close || action.is_some() {
+        state.open = false;
+        state.query.clear();
+        state.selected = 0;
+    }
+    if let Some(a) = action {
+        return Some(a);
+    }
+    if close {
+        return Some(RecentAction::Close);
+    }
+    None
 }
 
 fn row(
