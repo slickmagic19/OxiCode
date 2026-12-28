@@ -297,6 +297,358 @@ pub fn find_in_line_opt(
     out
 }
 
+/// Matching flags shared with the explorer search toggles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplaceOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+/// One changed line, old text and new text, for the confirmation preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceSample {
+    pub line: usize,
+    pub before: String,
+    pub after: String,
+}
+
+/// What a replace would change in one file, without writing anything.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaceFilePlan {
+    pub path: PathBuf,
+    pub rel: String,
+    pub replacements: usize,
+    pub samples: Vec<ReplaceSample>,
+}
+
+/// The full confirmation preview for a workspace replace.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplacePreview {
+    pub files: Vec<ReplaceFilePlan>,
+    pub replacements: usize,
+    pub errors: Vec<String>,
+}
+
+/// What a workspace replace actually changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplaceReport {
+    pub files_changed: usize,
+    pub replacements: usize,
+    pub per_file: Vec<(String, usize)>,
+    pub errors: Vec<String>,
+}
+
+const MAX_SAMPLES_PER_FILE: usize = 3;
+const MAX_SAMPLE_CHARS: usize = 120;
+
+fn build_replace_regex(query: &str, opts: ReplaceOptions) -> Result<regex_lite::Regex, String> {
+    regex_lite::RegexBuilder::new(query)
+        .case_insensitive(!opts.case_sensitive)
+        .build()
+        .map_err(|e| format!("Invalid pattern: {e}"))
+}
+
+fn replace_regex(
+    text: &str,
+    re: &regex_lite::Regex,
+    replacement: &str,
+    opts: ReplaceOptions,
+) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut count = 0usize;
+    let mut expanded = String::new();
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(0) else { continue };
+        if opts.whole_word && !is_word_boundary(text, m.start(), m.end(), true) {
+            continue;
+        }
+        out.push_str(&text[last..m.start()]);
+        expanded.clear();
+        caps.expand(replacement, &mut expanded);
+        out.push_str(&expanded);
+        last = m.end();
+        count += 1;
+    }
+    if count == 0 {
+        return (text.to_string(), 0);
+    }
+    out.push_str(&text[last..]);
+    (out, count)
+}
+
+/// Byte ranges of every non-overlapping literal match of `needle`, using full
+/// Unicode case folding when `case_sensitive` is off (matching the explorer's
+/// plain-text search).
+fn plain_ranges(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if case_sensitive {
+        let mut start = 0usize;
+        while let Some(pos) = text[start..].find(needle) {
+            let abs = start + pos;
+            out.push((abs, abs + needle.len()));
+            start = abs + needle.len();
+        }
+        return out;
+    }
+    if needle.is_ascii() && text.is_ascii() {
+        let hay = text.to_ascii_lowercase();
+        let low = needle.to_ascii_lowercase();
+        let mut start = 0usize;
+        while let Some(pos) = hay[start..].find(&low) {
+            let abs = start + pos;
+            out.push((abs, abs + low.len()));
+            start = abs + low.len();
+        }
+        return out;
+    }
+    let needle_low: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_low.is_empty() {
+        return out;
+    }
+    let mut low_chars: Vec<char> = Vec::new();
+    let mut low_owner: Vec<Option<usize>> = Vec::new();
+    let mut orig_byte: Vec<usize> = Vec::new();
+    for (k, (byte, ch)) in text.char_indices().enumerate() {
+        orig_byte.push(byte);
+        let mut first = true;
+        for lc in ch.to_lowercase() {
+            low_chars.push(lc);
+            low_owner.push(if first { Some(k) } else { None });
+            first = false;
+        }
+    }
+    let mut i = 0usize;
+    while i + needle_low.len() <= low_chars.len() {
+        let matched = low_chars[i..i + needle_low.len()]
+            .iter()
+            .zip(needle_low.iter())
+            .all(|(a, b)| a == b);
+        if matched {
+            let end_idx = i + needle_low.len();
+            if let Some(k_start) = low_owner[i] {
+                if end_idx == low_chars.len() {
+                    out.push((orig_byte[k_start], text.len()));
+                    i = end_idx;
+                    continue;
+                } else if let Some(k_end) = low_owner[end_idx] {
+                    out.push((orig_byte[k_start], orig_byte[k_end]));
+                    i = end_idx;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn replace_plain(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    opts: ReplaceOptions,
+) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut count = 0usize;
+    for (start, end) in plain_ranges(text, query, opts.case_sensitive) {
+        if opts.whole_word && !is_word_boundary(text, start, end, true) {
+            continue;
+        }
+        out.push_str(&text[last..start]);
+        out.push_str(replacement);
+        last = end;
+        count += 1;
+    }
+    if count == 0 {
+        return (text.to_string(), 0);
+    }
+    out.push_str(&text[last..]);
+    (out, count)
+}
+
+/// Replace every match in one string, leaving untouched bytes (including
+/// CRLF line endings and a UTF-8 BOM) exactly as they were. Plain mode treats
+/// the query and replacement literally; regex mode expands `$1` style capture
+/// references in the replacement.
+pub fn replace_in_text(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    opts: ReplaceOptions,
+) -> Result<(String, usize), String> {
+    if query.is_empty() {
+        return Ok((text.to_string(), 0));
+    }
+    if opts.regex {
+        let re = build_replace_regex(query, opts)?;
+        Ok(replace_regex(text, &re, replacement, opts))
+    } else {
+        Ok(replace_plain(text, query, replacement, opts))
+    }
+}
+
+fn clip_sample(line: &str) -> String {
+    let trimmed = line.trim_end();
+    if trimmed.chars().count() <= MAX_SAMPLE_CHARS {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(MAX_SAMPLE_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn diff_samples(before: &str, after: &str, max: usize) -> Vec<ReplaceSample> {
+    let mut samples = Vec::new();
+    let mut old = before.lines();
+    let mut new = after.lines();
+    let mut line = 1usize;
+    loop {
+        match (old.next(), new.next()) {
+            (None, None) => break,
+            (a, b) => {
+                let a = a.unwrap_or("");
+                let b = b.unwrap_or("");
+                if a != b {
+                    samples.push(ReplaceSample {
+                        line,
+                        before: clip_sample(a),
+                        after: clip_sample(b),
+                    });
+                    if samples.len() >= max {
+                        break;
+                    }
+                }
+            }
+        }
+        line += 1;
+    }
+    samples
+}
+
+struct PlannedEdit {
+    path: PathBuf,
+    rel: String,
+    old_text: String,
+    new_text: String,
+    count: usize,
+}
+
+fn plan_replacements(
+    root: &Path,
+    query: &str,
+    replacement: &str,
+    opts: ReplaceOptions,
+) -> (Vec<PlannedEdit>, Vec<String>) {
+    let mut edits = Vec::new();
+    let mut errors = Vec::new();
+    if query.is_empty() {
+        return (edits, errors);
+    }
+    let regex_matcher = if opts.regex {
+        match build_replace_regex(query, opts) {
+            Ok(re) => Some(re),
+            Err(err) => {
+                errors.push(err);
+                return (edits, errors);
+            }
+        }
+    } else {
+        None
+    };
+    for rel in index_files(root, MAX_INDEX_FILES) {
+        let path = root.join(&rel);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > MAX_SEARCH_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if is_likely_binary(&bytes[..bytes.len().min(8192)]) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let (new_text, count) = match &regex_matcher {
+            Some(re) => replace_regex(&text, re, replacement, opts),
+            None => replace_plain(&text, query, replacement, opts),
+        };
+        if count > 0 {
+            edits.push(PlannedEdit {
+                path,
+                rel,
+                old_text: text,
+                new_text,
+                count,
+            });
+        }
+    }
+    (edits, errors)
+}
+
+/// Scan the workspace and describe exactly what [`replace_in_files`] would
+/// change, for showing a count and per-file old -> new samples first.
+pub fn preview_replace(
+    root: &Path,
+    query: &str,
+    replacement: &str,
+    opts: ReplaceOptions,
+) -> ReplacePreview {
+    let (edits, errors) = plan_replacements(root, query, replacement, opts);
+    let mut files = Vec::with_capacity(edits.len());
+    let mut replacements = 0usize;
+    for edit in edits {
+        replacements += edit.count;
+        files.push(ReplaceFilePlan {
+            samples: diff_samples(&edit.old_text, &edit.new_text, MAX_SAMPLES_PER_FILE),
+            path: edit.path,
+            rel: edit.rel,
+            replacements: edit.count,
+        });
+    }
+    ReplacePreview {
+        files,
+        replacements,
+        errors,
+    }
+}
+
+/// Replace every match across the workspace's text files. Skips ignored
+/// directories, binary files and files over [`MAX_SEARCH_BYTES`], and writes
+/// each changed file back as UTF-8 with its original line endings.
+pub fn replace_in_files(
+    root: &Path,
+    query: &str,
+    replacement: &str,
+    opts: ReplaceOptions,
+) -> ReplaceReport {
+    let (edits, mut errors) = plan_replacements(root, query, replacement, opts);
+    let mut per_file = Vec::with_capacity(edits.len());
+    let mut replacements = 0usize;
+    for edit in edits {
+        match write_text(&edit.path, &edit.new_text) {
+            Ok(()) => {
+                replacements += edit.count;
+                per_file.push((edit.rel, edit.count));
+            }
+            Err(err) => errors.push(format!("{}: {err}", edit.rel)),
+        }
+    }
+    ReplaceReport {
+        files_changed: per_file.len(),
+        replacements,
+        per_file,
+        errors,
+    }
+}
+
 /// Create an empty file or folder, refusing to overwrite.
 pub fn create_entry(parent: &Path, name: &str, is_dir: bool) -> Result<PathBuf, String> {
     let name = name.trim();
@@ -460,6 +812,203 @@ nothing here
         assert!(search_files(&root, "let (", false, false, true, 10).is_empty());
         let word = search_files(&root, "foo", false, true, true, 10);
         assert_eq!(word.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replace_plain_case_and_whole_word() {
+        let plain = ReplaceOptions::default();
+        assert_eq!(
+            replace_in_text("foo and foo", "foo", "bar", plain).unwrap(),
+            ("bar and bar".to_string(), 2)
+        );
+        let case = ReplaceOptions {
+            case_sensitive: true,
+            ..plain
+        };
+        assert_eq!(
+            replace_in_text("Foo foo FOO", "foo", "bar", case).unwrap(),
+            ("Foo bar FOO".to_string(), 1)
+        );
+        let insensitive = ReplaceOptions {
+            case_sensitive: false,
+            ..plain
+        };
+        assert_eq!(
+            replace_in_text("Foo foo FOO", "foo", "bar", insensitive).unwrap(),
+            ("bar bar bar".to_string(), 3)
+        );
+        let whole = ReplaceOptions {
+            whole_word: true,
+            case_sensitive: true,
+            ..plain
+        };
+        assert_eq!(
+            replace_in_text("foo food foo_bar foo", "foo", "bar", whole).unwrap(),
+            ("bar food foo_bar bar".to_string(), 2)
+        );
+        // Plain mode treats regex metacharacters literally.
+        assert_eq!(
+            replace_in_text("a.b axb a.b", "a.b", "x", plain).unwrap(),
+            ("x axb x".to_string(), 2)
+        );
+        // A literal replacement string is not expanded in plain mode.
+        assert_eq!(
+            replace_in_text("foo", "foo", "$1", plain).unwrap(),
+            ("$1".to_string(), 1)
+        );
+        assert_eq!(
+            replace_in_text("nothing", "foo", "bar", plain).unwrap(),
+            ("nothing".to_string(), 0)
+        );
+        assert_eq!(
+            replace_in_text("abc", "", "x", plain).unwrap(),
+            ("abc".to_string(), 0)
+        );
+    }
+
+    #[test]
+    fn replace_regex_with_capture_groups() {
+        let opts = ReplaceOptions {
+            regex: true,
+            case_sensitive: true,
+            ..Default::default()
+        };
+        let (out, count) = replace_in_text(
+            "let foo = 1;\nlet bar = 2;\n",
+            r"let (\w+) = (\d+);",
+            "$2 = $1;",
+            opts,
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(out, "1 = foo;\n2 = bar;\n");
+        // Invalid patterns surface an error instead of silently doing nothing.
+        assert!(replace_in_text("x", "let (", "y", opts).is_err());
+        let whole = ReplaceOptions {
+            whole_word: true,
+            ..opts
+        };
+        let (out, count) = replace_in_text("cat catalog cat", "cat", "dog", whole).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(out, "dog catalog dog");
+    }
+
+    #[test]
+    fn replace_handles_unicode() {
+        let opts = ReplaceOptions::default();
+        assert_eq!(
+            replace_in_text("café au lait, café", "café", "thé", opts).unwrap(),
+            ("thé au lait, thé".to_string(), 2)
+        );
+        let whole = ReplaceOptions {
+            whole_word: true,
+            case_sensitive: true,
+            ..opts
+        };
+        assert_eq!(
+            replace_in_text("über überall über", "über", "unter", whole).unwrap(),
+            ("unter überall unter".to_string(), 2)
+        );
+        let upper = ReplaceOptions {
+            case_sensitive: false,
+            ..opts
+        };
+        let (out, count) = replace_in_text("CAFÉ café", "café", "thé", upper).unwrap();
+        assert_eq!(count, 2, "case-insensitive unicode match: {out}");
+        assert_eq!(out, "thé thé");
+    }
+
+    #[test]
+    fn replace_preserves_crlf_and_utf8_bom() {
+        let root = temp_workspace("crlf");
+        let file = root.join("win.txt");
+        std::fs::write(&file, b"\xef\xbb\xbfalpha\r\nbeta alpha\r\ngamma\r\n").unwrap();
+        let report = replace_in_files(
+            &root,
+            "alpha",
+            "omega",
+            ReplaceOptions {
+                case_sensitive: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(report.files_changed, 1);
+        assert_eq!(report.replacements, 2);
+        assert!(report.errors.is_empty());
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(
+            bytes,
+            b"\xef\xbb\xbfomega\r\nbeta omega\r\ngamma\r\n".to_vec()
+        );
+        // A second run finds nothing left to do.
+        let again = replace_in_files(&root, "alpha", "omega", ReplaceOptions::default());
+        assert_eq!(again.files_changed, 0);
+        assert_eq!(again.replacements, 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replace_skips_binary_and_huge_files() {
+        let root = temp_workspace("skip");
+        let binary = root.join("blob.bin");
+        let mut bytes = vec![0u8, 1, 2, 3];
+        bytes.extend_from_slice(b"alpha");
+        std::fs::write(&binary, &bytes).unwrap();
+        let huge = root.join("huge.txt");
+        let mut big = String::new();
+        while big.len() as u64 <= MAX_SEARCH_BYTES {
+            big.push_str("alpha padding padding padding padding\n");
+        }
+        std::fs::write(&huge, &big).unwrap();
+        let text = root.join("ok.txt");
+        std::fs::write(&text, "alpha\n").unwrap();
+        let report = replace_in_files(&root, "alpha", "beta", ReplaceOptions::default());
+        assert_eq!(report.files_changed, 1);
+        assert_eq!(report.replacements, 1);
+        assert_eq!(report.per_file, vec![("ok.txt".to_string(), 1)]);
+        assert_eq!(std::fs::read(&binary).unwrap(), bytes);
+        assert_eq!(std::fs::read_to_string(&text).unwrap(), "beta\n");
+        assert_eq!(std::fs::metadata(&huge).unwrap().len(), big.len() as u64);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preview_lists_files_counts_and_samples_before_apply() {
+        let root = temp_workspace("preview");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "let alpha = 1;\nlet alpha = 2;\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "alpha alpha\nuntouched\n").unwrap();
+        let preview = preview_replace(&root, "alpha", "beta", ReplaceOptions::default());
+        assert_eq!(preview.files.len(), 2);
+        assert_eq!(preview.replacements, 4);
+        assert!(preview.errors.is_empty());
+        let notes = preview
+            .files
+            .iter()
+            .find(|f| f.rel == "notes.txt")
+            .expect("notes.txt in preview");
+        assert_eq!(notes.replacements, 2);
+        assert_eq!(notes.samples.len(), 1);
+        assert_eq!(notes.samples[0].before, "alpha alpha");
+        assert_eq!(notes.samples[0].after, "beta beta");
+        // Preview must not touch the files.
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "alpha alpha\nuntouched\n"
+        );
+
+        let report = replace_in_files(&root, "alpha", "beta", ReplaceOptions::default());
+        assert_eq!(report.files_changed, 2);
+        assert_eq!(report.replacements, 4);
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "beta beta\nuntouched\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/main.rs")).unwrap(),
+            "let beta = 1;\nlet beta = 2;\n"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

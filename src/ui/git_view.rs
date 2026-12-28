@@ -1,36 +1,48 @@
-//! Source Control view, laid out like VS Code's: a commit box with a full-width
-//! commit button, then collapsible "Changes" and "Staged Changes" lists whose
-//! rows carry the file's type icon and a status letter.
+//! Source Control view, laid out like VS Code's: a branch switcher and remote
+//! sync row, a commit box with a full-width commit button, collapsible
+//! "Changes" and "Staged Changes" lists whose rows carry the file's type icon
+//! and a status letter, and a recent-commit history list.
 
 use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Ui};
 
 use crate::design;
 use crate::file_icons;
-use crate::git::{GitEntry, GitStatus};
+use crate::git::{GitCommit, GitEntry, GitInfo, GitStatus};
 use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};
 use crate::ui::sidebar;
 
 const ROW_H: f32 = 22.0;
+const COMMIT_H: f32 = 36.0;
 
 pub struct GitUi {
     pub status: GitStatus,
+    pub info: GitInfo,
     pub message: String,
     pub focus_message: bool,
     pub last_refresh: Option<std::time::Instant>,
     pub changes_open: bool,
     pub staged_open: bool,
+    pub history_open: bool,
+    pub branch_menu_open: bool,
+    pub new_branch: String,
+    pub selected_commit: Option<String>,
 }
 
 impl Default for GitUi {
     fn default() -> Self {
         Self {
             status: GitStatus::default(),
+            info: GitInfo::default(),
             message: String::new(),
             focus_message: false,
             last_refresh: None,
             changes_open: true,
             staged_open: true,
+            history_open: true,
+            branch_menu_open: false,
+            new_branch: String::new(),
+            selected_commit: None,
         }
     }
 }
@@ -45,6 +57,10 @@ pub struct GitOutcome {
     pub diff: Option<String>,
     pub stage: Option<String>,
     pub unstage: Option<String>,
+    pub checkout: Option<String>,
+    pub create_branch: Option<String>,
+    pub pull: bool,
+    pub push: bool,
 }
 
 impl GitOutcome {
@@ -59,6 +75,10 @@ impl GitOutcome {
             diff: None,
             stage: None,
             unstage: None,
+            checkout: None,
+            create_branch: None,
+            pull: false,
+            push: false,
         }
     }
 }
@@ -74,12 +94,20 @@ pub fn show(ui: &mut Ui, state: &mut GitUi, theme: &Theme) -> GitOutcome {
         sidebar::empty(ui, &body, theme);
         return out;
     }
-    if let Some(err) = state.status.error.clone() {
+    let banner = state
+        .status
+        .error
+        .clone()
+        .or_else(|| state.info.error.clone());
+    if let Some(err) = banner {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(sidebar::PAD);
             ui.label(RichText::new(err).size(11.0).color(theme.yellow));
         });
     }
+
+    branch_bar(ui, state, theme, &mut out);
+    remote_bar(ui, state, theme, &mut out);
 
     commit_box(ui, state, theme, &mut out);
     ui.add_space(space::S);
@@ -91,7 +119,6 @@ pub fn show(ui: &mut Ui, state: &mut GitUi, theme: &Theme) -> GitOutcome {
         .iter()
         .filter(|e| e.work != ' ')
         .collect();
-    let total = state.status.entries.len();
 
     crate::ui::vscroll(ui, "git-changes")
         .auto_shrink([false, false])
@@ -100,61 +127,342 @@ pub fn show(ui: &mut Ui, state: &mut GitUi, theme: &Theme) -> GitOutcome {
 
             if changed.is_empty() && staged.is_empty() {
                 sidebar::empty(ui, "No changes since the last commit", theme);
-                return;
-            }
-
-            if !changed.is_empty() {
-                let toggle = sidebar::section_title_with_count(
-                    ui,
-                    "Changes",
-                    changed.len(),
-                    state.changes_open,
-                    Some((Icon::Plus, "Stage all changes")),
-                    theme,
-                );
-                if toggle.clicked {
-                    state.changes_open = !state.changes_open;
-                }
-                if toggle.secondary {
-                    out.stage_all = true;
-                }
-                if state.changes_open {
-                    for entry in &changed {
-                        entry_row(ui, entry, false, theme, &mut out);
+            } else {
+                if !changed.is_empty() {
+                    let toggle = sidebar::section_title_with_count(
+                        ui,
+                        "Changes",
+                        changed.len(),
+                        state.changes_open,
+                        Some((Icon::Plus, "Stage all changes")),
+                        theme,
+                    );
+                    if toggle.clicked {
+                        state.changes_open = !state.changes_open;
+                    }
+                    if toggle.secondary {
+                        out.stage_all = true;
+                    }
+                    if state.changes_open {
+                        for entry in &changed {
+                            entry_row(ui, entry, false, theme, &mut out);
+                        }
+                    }
+                    if !staged.is_empty() {
+                        ui.add_space(space::S);
                     }
                 }
+
                 if !staged.is_empty() {
-                    ui.add_space(space::S);
-                }
-            }
-
-            if !staged.is_empty() {
-                let toggle = sidebar::section_title_with_count(
-                    ui,
-                    "Staged Changes",
-                    staged.len(),
-                    state.staged_open,
-                    Some((Icon::Minus, "Unstage all changes")),
-                    theme,
-                );
-                if toggle.clicked {
-                    state.staged_open = !state.staged_open;
-                }
-                if toggle.secondary {
-                    out.unstage_all = true;
-                }
-                if state.staged_open {
-                    for entry in &staged {
-                        entry_row(ui, entry, true, theme, &mut out);
+                    let toggle = sidebar::section_title_with_count(
+                        ui,
+                        "Staged Changes",
+                        staged.len(),
+                        state.staged_open,
+                        Some((Icon::Minus, "Unstage all changes")),
+                        theme,
+                    );
+                    if toggle.clicked {
+                        state.staged_open = !state.staged_open;
+                    }
+                    if toggle.secondary {
+                        out.unstage_all = true;
+                    }
+                    if state.staged_open {
+                        for entry in &staged {
+                            entry_row(ui, entry, true, theme, &mut out);
+                        }
                     }
                 }
             }
 
-            if total == 0 {
-                sidebar::empty(ui, "No changes since the last commit", theme);
-            }
+            ui.add_space(space::S);
+            history_section(
+                ui,
+                &state.info,
+                &mut state.history_open,
+                &mut state.selected_commit,
+                theme,
+            );
         });
     out
+}
+
+/// Current branch as a clickable row; opening it lists local branches to switch
+/// to and an inline field to create a new branch from HEAD.
+fn branch_bar(ui: &mut Ui, state: &mut GitUi, theme: &Theme, out: &mut GitOutcome) {
+    ui.add_space(space::S);
+    let branch = state.status.branch.clone();
+    let current = if branch.is_empty() || branch == "HEAD" {
+        "HEAD".to_string()
+    } else {
+        branch.clone()
+    };
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        let width = (ui.available_width() - sidebar::PAD).max(80.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+        if resp.hovered() || state.branch_menu_open {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(space::RADIUS_S), theme.wash(8));
+        }
+        icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                pos2(rect.left() + 10.0, rect.center().y),
+                vec2(13.0, 13.0),
+            ),
+            Icon::GitBranch,
+            theme.accent,
+            1.2,
+        );
+        let name_x = rect.left() + 22.0;
+        let room = (rect.right() - name_x - 20.0).max(20.0);
+        ui.painter().text(
+            pos2(name_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            design::ellipsize(&current, room, 6.4),
+            theme::ui_medium(12.0),
+            theme.text,
+        );
+        icons::paint(
+            ui.painter(),
+            egui::Rect::from_center_size(
+                pos2(rect.right() - 12.0, rect.center().y),
+                vec2(11.0, 11.0),
+            ),
+            if state.branch_menu_open {
+                Icon::ChevronUp
+            } else {
+                Icon::ChevronDown
+            },
+            theme.text_faint,
+            1.0,
+        );
+        let resp = resp.on_hover_text("Switch branch");
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            state.branch_menu_open = !state.branch_menu_open;
+        }
+    });
+
+    if !state.branch_menu_open {
+        return;
+    }
+
+    let mut pick: Option<String> = None;
+    for name in &state.info.branches {
+        let is_current = *name == current;
+        let (rect, resp) =
+            ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+        if resp.hovered() || is_current {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                theme.wash(if is_current { 10 } else { 6 }),
+            );
+        }
+        let x = rect.left() + sidebar::PAD + 8.0;
+        if is_current {
+            icons::paint(
+                ui.painter(),
+                egui::Rect::from_center_size(pos2(x + 5.0, rect.center().y), vec2(10.0, 10.0)),
+                Icon::Check,
+                theme.accent,
+                1.2,
+            );
+        }
+        let text_x = x + 16.0;
+        let room = (rect.right() - text_x - sidebar::PAD).max(20.0);
+        ui.painter().text(
+            pos2(text_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            design::ellipsize(name, room, 6.2),
+            theme::ui_font(11.5),
+            if is_current {
+                theme.text
+            } else {
+                theme.text_dim
+            },
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            if is_current {
+                state.branch_menu_open = false;
+            } else {
+                pick = Some(name.clone());
+            }
+        }
+    }
+    if let Some(name) = pick {
+        out.checkout = Some(name);
+        state.branch_menu_open = false;
+    }
+
+    ui.add_space(space::XS);
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        let width = (ui.available_width() - sidebar::PAD).max(80.0);
+        let field_w = (width - 66.0).max(60.0);
+        let edit = crate::ui::field(
+            ui,
+            field_w,
+            &mut state.new_branch,
+            crate::ui::Field::new("git-new-branch", 11.5, theme).hint("New branch from current"),
+            theme,
+        );
+        let enter =
+            edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any());
+        let clicked = crate::ui::secondary_button(ui, "Create", theme).clicked();
+        if enter || clicked {
+            let name = state.new_branch.trim().to_string();
+            if name.is_empty() {
+                edit.request_focus();
+            } else {
+                out.create_branch = Some(name);
+            }
+        }
+    });
+    ui.add_space(space::S);
+}
+
+/// Pull / Push buttons and, once a branch tracks an upstream, how far it has
+/// drifted from it.
+fn remote_bar(ui: &mut Ui, state: &GitUi, theme: &Theme, out: &mut GitOutcome) {
+    ui.add_space(space::S);
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        if crate::ui::secondary_button_icon(ui, "Pull", Icon::ArrowDown, theme)
+            .on_hover_text("Pull from remote")
+            .clicked()
+        {
+            out.pull = true;
+        }
+        ui.add_space(space::S);
+        if crate::ui::secondary_button_icon(ui, "Push", Icon::ArrowUp, theme)
+            .on_hover_text("Push to remote")
+            .clicked()
+        {
+            out.push = true;
+        }
+    });
+    if let Some(upstream) = state.info.upstream.clone() {
+        let summary = sync_summary(&upstream, state.info.ahead, state.info.behind);
+        ui.horizontal(|ui| {
+            ui.add_space(sidebar::PAD);
+            let width = (ui.available_width() - sidebar::PAD).max(40.0);
+            ui.painter().text(
+                pos2(ui.cursor().left(), ui.cursor().top() + 6.0),
+                egui::Align2::LEFT_TOP,
+                design::ellipsize(&summary, width, 5.8),
+                theme::ui_font(10.5),
+                if state.info.ahead > 0 || state.info.behind > 0 {
+                    theme.yellow
+                } else {
+                    theme.text_faint
+                },
+            );
+            ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
+        });
+    }
+}
+
+fn sync_summary(upstream: &str, ahead: usize, behind: usize) -> String {
+    let state = match (ahead, behind) {
+        (0, 0) => "up to date".to_string(),
+        (a, 0) => format!("{a} ahead"),
+        (0, b) => format!("{b} behind"),
+        (a, b) => format!("{a} ahead, {b} behind"),
+    };
+    format!("{state} · {upstream}")
+}
+
+/// Recent commits: collapsible list of selectable rows showing the short hash,
+/// subject, author and relative time.
+fn history_section(
+    ui: &mut Ui,
+    info: &GitInfo,
+    history_open: &mut bool,
+    selected_commit: &mut Option<String>,
+    theme: &Theme,
+) {
+    let count = info.commits.len();
+    let toggle =
+        sidebar::section_title_with_count(ui, "Commits", count, *history_open, None, theme);
+    if toggle.clicked {
+        *history_open = !*history_open;
+    }
+    if !*history_open {
+        return;
+    }
+    if count == 0 {
+        sidebar::empty_near(ui, "No commits yet", theme);
+        return;
+    }
+    let mut picked: Option<String> = None;
+    for commit in &info.commits {
+        let selected = selected_commit.as_deref() == Some(commit.hash.as_str());
+        if commit_row(ui, commit, selected, theme) {
+            picked = Some(if selected {
+                String::new()
+            } else {
+                commit.hash.clone()
+            });
+        }
+    }
+    if let Some(hash) = picked {
+        *selected_commit = if hash.is_empty() { None } else { Some(hash) };
+    }
+}
+
+fn commit_row(ui: &mut Ui, commit: &GitCommit, selected: bool, theme: &Theme) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), COMMIT_H), Sense::click());
+    if selected {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, theme.wash(14));
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, theme.wash(6));
+    }
+    let left = rect.left() + sidebar::PAD + 4.0;
+    let hash_w = 6.3 * commit.hash.chars().count() as f32;
+    ui.painter().text(
+        pos2(left, rect.top() + 12.0),
+        egui::Align2::LEFT_CENTER,
+        &commit.hash,
+        theme::mono_font(10.5),
+        theme.accent,
+    );
+    let subject_x = left + hash_w + 8.0;
+    let room = (rect.right() - subject_x - sidebar::PAD).max(20.0);
+    ui.painter().text(
+        pos2(subject_x, rect.top() + 12.0),
+        egui::Align2::LEFT_CENTER,
+        design::ellipsize(&commit.subject, room, 6.0),
+        theme::ui_font(11.5),
+        theme.text_dim,
+    );
+    let meta = format!("{} · {}", commit.author, commit.when);
+    let meta_room = (rect.right() - left - sidebar::PAD).max(20.0);
+    ui.painter().text(
+        pos2(left, rect.top() + 26.0),
+        egui::Align2::LEFT_CENTER,
+        design::ellipsize(&meta, meta_room, 5.6),
+        theme::ui_font(10.0),
+        theme.text_faint,
+    );
+    let resp = resp.on_hover_text(format!(
+        "{}\n{} · {} · {}",
+        commit.subject, commit.hash, commit.author, commit.when
+    ));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
 }
 
 /// The commit message field with its full-width commit button.

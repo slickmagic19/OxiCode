@@ -9,7 +9,7 @@ use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Stroke, Ui};
 
 use crate::design;
 use crate::file_icons;
-use crate::fs_ops::{self, Entry, SearchHit};
+use crate::fs_ops::{self, Entry, ReplacePreview, SearchHit};
 use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};
 use crate::ui::sidebar;
@@ -743,11 +743,20 @@ pub struct SearchState {
     pub searched: bool,
     /// Files whose hit list is collapsed in the results.
     pub collapsed: HashSet<String>,
+    /// Whether the replacement input is revealed under the search field.
+    pub replace_open: bool,
+    pub replacement: String,
+    /// A pending replace description shown for confirmation before writing.
+    pub preview: Option<ReplacePreview>,
 }
 
 pub struct SearchOutcome {
     pub run: bool,
     pub open: Option<OpenHit>,
+    /// "Replace All" was pressed: the caller should compute a preview.
+    pub preview: bool,
+    /// "Confirm Replace" was pressed on a shown preview.
+    pub apply: bool,
 }
 
 /// A result the person clicked: file, 1-based line and column, and match width.
@@ -767,6 +776,8 @@ pub fn show_search(
     let mut out = SearchOutcome {
         run: false,
         open: None,
+        preview: false,
+        apply: false,
     };
 
     let edit = search_field(ui, state, root.is_some(), theme);
@@ -779,6 +790,14 @@ pub fn show_search(
             ui.add_space(sidebar::PAD);
             ui.label(RichText::new(err).size(10.5).color(theme.red));
         });
+    }
+
+    let replace = replace_controls(ui, state, theme);
+    if replace.preview {
+        out.preview = true;
+    }
+    if replace.apply {
+        out.apply = true;
     }
 
     if state.running {
@@ -929,6 +948,9 @@ fn search_field(
             edit.request_focus();
             state.focus = false;
         }
+        if edit.changed() {
+            state.preview = None;
+        }
         let entered = ui.input(|i| i.key_pressed(egui::Key::Enter));
         if entered && (edit.has_focus() || edit.lost_focus()) {
             out.run = true;
@@ -987,6 +1009,7 @@ fn search_field(
                         state.regex_error = None;
                     }
                 }
+                state.preview = None;
                 out.run = true;
             }
             x += TOGGLE_W;
@@ -994,6 +1017,190 @@ fn search_field(
     });
     ui.add_space(6.0);
     out
+}
+
+struct ReplaceOutcome {
+    preview: bool,
+    apply: bool,
+}
+
+enum PreviewAction {
+    None,
+    Confirm,
+    Cancel,
+}
+
+/// Replace toggle, optional replacement input, and the confirmation preview
+/// panel. The panel never writes anything itself: it only asks the caller to
+/// preview or apply, so the engine's counts can be shown before committing.
+fn replace_controls(ui: &mut Ui, state: &mut SearchState, theme: &Theme) -> ReplaceOutcome {
+    let mut out = ReplaceOutcome {
+        preview: false,
+        apply: false,
+    };
+    ui.add_space(space::S);
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        let label = if state.replace_open {
+            "Hide replace"
+        } else {
+            "Replace"
+        };
+        if crate::ui::ghost_button(ui, label, theme).clicked() {
+            state.replace_open = !state.replace_open;
+            if !state.replace_open {
+                state.preview = None;
+            }
+        }
+    });
+    if !state.replace_open {
+        return out;
+    }
+    ui.add_space(space::S);
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        let width = (ui.available_width() - sidebar::PAD).max(80.0);
+        let resp = crate::ui::field(
+            ui,
+            width,
+            &mut state.replacement,
+            crate::ui::Field::new("workspace-replace", 12.0, theme).hint("Replace with"),
+            theme,
+        );
+        if resp.changed() {
+            state.preview = None;
+        }
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            out.preview = true;
+        }
+    });
+    ui.add_space(space::S);
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        if crate::ui::secondary_button(ui, "Replace All", theme).clicked() {
+            out.preview = true;
+        }
+    });
+    if let Some(preview) = state.preview.as_ref() {
+        ui.add_space(space::S);
+        match preview_panel(ui, preview, theme) {
+            PreviewAction::Confirm => out.apply = true,
+            PreviewAction::Cancel => state.preview = None,
+            PreviewAction::None => {}
+        }
+    }
+    out
+}
+
+fn preview_clip(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn preview_panel(ui: &mut Ui, preview: &ReplacePreview, theme: &Theme) -> PreviewAction {
+    let mut action = PreviewAction::None;
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        let width = (ui.available_width() - sidebar::PAD).max(80.0);
+        ui.allocate_ui_with_layout(
+            vec2(width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::Frame::new()
+                    .fill(theme.panel_soft)
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(CornerRadius::same(space::RADIUS_S))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let files = preview.files.len();
+                        let summary = format!(
+                            "{} {} in {} {}",
+                            preview.replacements,
+                            if preview.replacements == 1 {
+                                "replacement"
+                            } else {
+                                "replacements"
+                            },
+                            files,
+                            if files == 1 { "file" } else { "files" }
+                        );
+                        ui.label(RichText::new(summary).size(11.5).color(if files == 0 {
+                            theme.text_faint
+                        } else {
+                            theme.text
+                        }));
+                        for err in &preview.errors {
+                            ui.label(
+                                RichText::new(preview_clip(err, 60))
+                                    .size(10.5)
+                                    .color(theme.red),
+                            );
+                        }
+                        if files == 0 && preview.errors.is_empty() {
+                            ui.label(
+                                RichText::new("Nothing to replace")
+                                    .size(11.0)
+                                    .color(theme.text_faint),
+                            );
+                        }
+                        const MAX_FILES: usize = 5;
+                        for file in preview.files.iter().take(MAX_FILES) {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  ·  {}",
+                                    preview_clip(&file.rel, 28),
+                                    file.replacements
+                                ))
+                                .size(11.0)
+                                .color(theme.text_dim),
+                            );
+                            for sample in file.samples.iter().take(2) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "- {}",
+                                        preview_clip(&sample.before, 36)
+                                    ))
+                                    .size(10.5)
+                                    .color(theme.red),
+                                );
+                                ui.label(
+                                    RichText::new(format!("+ {}", preview_clip(&sample.after, 36)))
+                                        .size(10.5)
+                                        .color(theme.green),
+                                );
+                            }
+                        }
+                        if files > MAX_FILES {
+                            ui.label(
+                                RichText::new(format!("+{} more files", files - MAX_FILES))
+                                    .size(10.5)
+                                    .color(theme.text_faint),
+                            );
+                        }
+                        if files > 0 {
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                if crate::ui::primary_button(ui, "Confirm Replace", None, theme)
+                                    .clicked()
+                                {
+                                    action = PreviewAction::Confirm;
+                                }
+                                if crate::ui::ghost_button(ui, "Cancel", theme).clicked() {
+                                    action = PreviewAction::Cancel;
+                                }
+                            });
+                        }
+                    });
+            },
+        );
+    });
+    action
 }
 
 fn file_group(ui: &mut Ui, rel: &str, hits: &[SearchHit], collapsed: bool, theme: &Theme) -> bool {

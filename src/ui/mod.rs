@@ -7,6 +7,8 @@ pub mod git_view;
 pub mod image_view;
 pub mod markdown;
 pub mod palette;
+pub mod preview_view;
+pub mod problems_view;
 pub mod settings_view;
 pub mod sidebar;
 pub mod terminal_view;

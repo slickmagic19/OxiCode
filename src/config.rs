@@ -100,6 +100,71 @@ pub struct Settings {
     pub indent_width: Option<usize>,
     /// Caret, column and scroll offset per workspace-relative path.
     pub caret: std::collections::BTreeMap<String, Vec<usize>>,
+    /// Reopen the workspace, tabs, active file and caret when OxiCode starts.
+    pub restore_session: bool,
+    /// Keyboard shortcut overrides keyed by action id; values are chord
+    /// strings such as `Ctrl+Shift+K`.
+    pub keybindings: std::collections::BTreeMap<String, String>,
+}
+
+/// A named prompt the user saved from the agent composer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTemplate {
+    pub name: String,
+    #[serde(default)]
+    pub prompt: String,
+}
+
+/// Prompt templates live beside the settings file in the app config dir.
+pub fn templates_path() -> PathBuf {
+    Settings::dir().join("prompt_templates.json")
+}
+
+pub fn load_templates() -> Vec<PromptTemplate> {
+    load_templates_from(&templates_path())
+}
+
+pub fn load_templates_from(path: &Path) -> Vec<PromptTemplate> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<PromptTemplate>>(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_templates(templates: &[PromptTemplate]) {
+    save_templates_to(&templates_path(), templates);
+}
+
+pub fn save_templates_to(path: &Path, templates: &[PromptTemplate]) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(templates) {
+        let _ = fs_ops_write_atomic(path, &text);
+    }
+}
+
+/// Add a template under `name`, replacing any existing one with that name.
+pub fn upsert_template(templates: &mut Vec<PromptTemplate>, name: &str, prompt: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || prompt.trim().is_empty() {
+        return false;
+    }
+    if let Some(existing) = templates.iter_mut().find(|t| t.name == name) {
+        existing.prompt = prompt.to_string();
+    } else {
+        templates.push(PromptTemplate {
+            name: name.to_string(),
+            prompt: prompt.to_string(),
+        });
+    }
+    true
+}
+
+pub fn delete_template(templates: &mut Vec<PromptTemplate>, name: &str) -> bool {
+    let before = templates.len();
+    templates.retain(|t| t.name != name);
+    templates.len() != before
 }
 
 /// Settings that belong to the window and the session rather than to a
@@ -133,6 +198,8 @@ fn workspace_owned(key: &str) -> bool {
             | "terminal_height"
             | "terminal_visible"
             | "auto_check_updates"
+            | "restore_session"
+            | "keybindings"
     )
 }
 
@@ -363,6 +430,8 @@ impl Default for Settings {
             sticky_lines: 3,
             indent_width: None,
             caret: std::collections::BTreeMap::new(),
+            restore_session: true,
+            keybindings: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -425,6 +494,67 @@ impl Settings {
         self.recent_folders.insert(0, s.clone());
         self.recent_folders.truncate(8);
         self.last_folder = Some(s);
+    }
+}
+
+/// Where the caret sat in the active file: one-based line and column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionCursor {
+    pub line: usize,
+    pub col: usize,
+}
+
+/// The last session, restored at launch: the workspace folder, its open tabs
+/// in order, the active tab with its caret, and the split editor. Paths are
+/// workspace-relative (or absolute when outside the folder). Stored next to
+/// `settings.json` in the same config folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    pub folder: Option<String>,
+    pub open_files: Vec<String>,
+    pub active_file: Option<String>,
+    pub cursor: Option<SessionCursor>,
+    pub split_open: bool,
+    pub split_file: Option<String>,
+}
+
+impl Session {
+    pub fn path() -> PathBuf {
+        Settings::dir().join("session.json")
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&Self::path()).unwrap_or_default()
+    }
+
+    pub fn load_from(path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn save(&self) {
+        let _ = self.save_to(&Self::path());
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        fs_ops_write_atomic(path, &text)
+    }
+
+    /// The saved tabs that still exist under `root`, in order. Missing files
+    /// are skipped so a moved or deleted file never blocks a restore.
+    pub fn existing_files(&self, root: &Path) -> Vec<PathBuf> {
+        self.open_files
+            .iter()
+            .map(|rel| root.join(rel))
+            .filter(|path| path.is_file())
+            .collect()
     }
 }
 
@@ -499,6 +629,129 @@ mod tests {
             model_id: "kilo/kilo-auto/free".into(),
         };
         assert_eq!(m.label(), "free");
+    }
+
+    #[test]
+    fn session_round_trip() {
+        let session = Session {
+            folder: Some("/work/project".into()),
+            open_files: vec!["src/main.rs".into(), "README.md".into()],
+            active_file: Some("src/main.rs".into()),
+            cursor: Some(SessionCursor { line: 42, col: 7 }),
+            split_open: true,
+            split_file: Some("README.md".into()),
+        };
+        let text = serde_json::to_string(&session).unwrap();
+        let back: Session = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, session);
+        assert_eq!(back.cursor.unwrap().line, 42);
+        assert_eq!(back.cursor.unwrap().col, 7);
+    }
+
+    #[test]
+    fn session_tolerates_partial_json() {
+        let back: Session = serde_json::from_str(r#"{"active_file": "a.rs"}"#).unwrap();
+        assert_eq!(back.active_file.as_deref(), Some("a.rs"));
+        assert!(back.open_files.is_empty());
+        assert_eq!(back.cursor, None);
+        assert!(!back.split_open);
+        assert_eq!(back.folder, None);
+    }
+
+    #[test]
+    fn session_file_round_trip_and_skips_missing() {
+        let root = std::env::temp_dir().join("oxicode-session-round");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ws")).unwrap();
+        std::fs::write(root.join("ws").join("a.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("ws").join("b.rs"), "fn b() {}").unwrap();
+        let session = Session {
+            folder: Some(root.join("ws").to_string_lossy().to_string()),
+            open_files: vec!["a.rs".into(), "gone.rs".into(), "b.rs".into()],
+            active_file: Some("b.rs".into()),
+            cursor: Some(SessionCursor { line: 3, col: 2 }),
+            split_open: false,
+            split_file: None,
+        };
+        let path = root.join("session.json");
+        session.save_to(&path).unwrap();
+        let loaded = Session::load_from(&path).unwrap();
+        assert_eq!(loaded, session);
+        let existing = loaded.existing_files(&root.join("ws"));
+        assert_eq!(
+            existing,
+            vec![root.join("ws").join("a.rs"), root.join("ws").join("b.rs")]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restore_session_defaults_on_and_keybindings_empty() {
+        let s = Settings::default();
+        assert!(s.restore_session);
+        assert!(s.keybindings.is_empty());
+        assert!(!workspace_key("restore_session"));
+        assert!(!workspace_key("keybindings"));
+    }
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("oxicode-templates-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("prompt_templates.json")
+    }
+
+    #[test]
+    fn templates_path_sits_in_the_config_dir() {
+        let path = templates_path();
+        assert_eq!(path.parent(), Some(Settings::dir().as_path()));
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("prompt_templates.json")
+        );
+    }
+
+    #[test]
+    fn templates_round_trip_through_json() {
+        let path = temp_path("round-trip");
+        let mut list = Vec::new();
+        assert!(upsert_template(&mut list, "Review", "Review @src/lib.rs"));
+        assert!(upsert_template(&mut list, "Tests", "Run the tests"));
+        assert!(upsert_template(&mut list, "Review", "Review the diff"));
+        assert_eq!(list.len(), 2, "same name updates in place");
+        assert_eq!(
+            list.iter().find(|t| t.name == "Review").unwrap().prompt,
+            "Review the diff"
+        );
+        save_templates_to(&path, &list);
+        let loaded = load_templates_from(&path);
+        assert_eq!(loaded, list);
+        assert!(delete_template(&mut loaded.clone(), "Tests"));
+        assert_eq!(loaded.len(), 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_or_corrupt_template_file_loads_empty() {
+        let path = temp_path("missing");
+        assert!(load_templates_from(&path).is_empty());
+        std::fs::write(&path, "not json").unwrap();
+        assert!(load_templates_from(&path).is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn blank_templates_are_rejected() {
+        let mut list = Vec::new();
+        assert!(!upsert_template(&mut list, "  ", "prompt"));
+        assert!(!upsert_template(&mut list, "name", "   "));
+        assert!(list.is_empty());
     }
 }
 
