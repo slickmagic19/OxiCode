@@ -5,6 +5,7 @@ pub mod brand;
 pub mod clipboard;
 pub mod config;
 pub mod design;
+pub mod diagnostics;
 pub mod editor;
 pub mod file_icons;
 pub mod fs_ops;

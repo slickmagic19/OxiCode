@@ -131,6 +131,7 @@ fn editor_renders_with_syntax_and_gutter() {
         rainbow: true,
         sticky: 3,
         indent: None,
+        problems: Vec::new(),
     };
     let output = frame(&ctx, size, |ui| {
         let out = editor_view::show(ui, &mut file, &DARK, &style);
@@ -292,6 +293,7 @@ fn editor_wraps_long_lines_when_asked() {
         rainbow: true,
         sticky: 3,
         indent: None,
+        problems: Vec::new(),
     };
     let output = frame(&ctx, size, |ui| {
         let _ = editor_view::show(ui, &mut file, &DARK, &style);

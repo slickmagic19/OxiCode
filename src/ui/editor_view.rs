@@ -522,6 +522,8 @@ pub struct EditorStyle {
     pub sticky: usize,
     /// Indent width the person picked; `None` detects it from the file.
     pub indent: Option<usize>,
+    /// Compiler problems for this file: `(line, col, is_error)`, 1-based.
+    pub problems: Vec<(usize, usize, bool)>,
 }
 
 /// Soft-wrap geometry for the whole buffer: where each line starts and how
@@ -1552,6 +1554,30 @@ fn paint_editor(
         }
     }
 
+    // Compiler problems under the word they point at.
+    for (line, col, is_error) in &style.problems {
+        let line = line.saturating_sub(1);
+        if line >= buffer.line_count() || folds.hidden(line) {
+            continue;
+        }
+        let chars = buffer.line_chars(line);
+        let map = char_map(&chars, 4);
+        let from = col.saturating_sub(1).min(chars.len());
+        let to = (from + 12).min(chars.len()).max(from);
+        let x0 = text_rect.left() + map[from] as f32 * char_w - view.scroll_x;
+        let x1 = text_rect.left() + map[to] as f32 * char_w - view.scroll_x;
+        let cy = row_y(folds.row_of(line));
+        if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
+            continue;
+        }
+        let color = if *is_error { theme.red } else { theme.yellow };
+        let y = cy + line_h - 1.5;
+        painter.line_segment(
+            [pos2(x0, y), pos2(x1.max(x0 + char_w * 0.6), y)],
+            Stroke::new(1.5, color),
+        );
+    }
+
     // Extra carets and their selections.
     for (start, end) in buffer.extras.iter().copied() {
         if start != end {
@@ -2089,6 +2115,24 @@ fn paint_wrapped(
                         color,
                     );
                 }
+            }
+        }
+        for (pline, pcol, perr) in &style.problems {
+            if pline.saturating_sub(1) != line {
+                continue;
+            }
+            let from = pcol.saturating_sub(1).min(chars.len());
+            let to = (from + 12).min(chars.len()).max(from);
+            let color = if *perr { theme.red } else { theme.yellow };
+            for (x0, x1, _y0, y1) in range_rows(&galley, &chars, from, to) {
+                let y = top + y1 - 2.0;
+                painter.line_segment(
+                    [
+                        pos2(text_rect.left() + x0, y),
+                        pos2(text_rect.left() + x1, y),
+                    ],
+                    Stroke::new(1.5, color),
+                );
             }
         }
 
@@ -3768,6 +3812,7 @@ target column",
             rainbow: false,
             sticky: 0,
             indent: None,
+            problems: Vec::new(),
         }
     }
 

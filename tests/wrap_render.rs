@@ -29,6 +29,7 @@ fn style(wrap: bool) -> EditorStyle {
         rainbow: true,
         sticky: 3,
         indent: None,
+        problems: Vec::new(),
     }
 }
 
