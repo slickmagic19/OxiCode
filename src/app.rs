@@ -164,6 +164,9 @@ pub struct OxiApp {
     pending_discard: Option<String>,
     diff_view: Option<(String, String)>,
     diff_ui: crate::ui::git_view::DiffUi,
+    /// Inline working-tree change markers in the editor (toggle from palette).
+    inline_changes: bool,
+    inline_key: Option<(std::path::PathBuf, u128, String)>,
     blame_key: Option<(std::path::PathBuf, u128, String)>,
     blame_lines: std::collections::HashMap<usize, crate::git::BlameLine>,
     blame: Option<crate::git::BlameLine>,
@@ -659,6 +662,8 @@ impl OxiApp {
             pending_discard: None,
             diff_view: None,
             diff_ui: crate::ui::git_view::DiffUi::default(),
+            inline_changes: true,
+            inline_key: None,
             blame_key: None,
             blame_lines: std::collections::HashMap::new(),
             blame: None,
@@ -1549,6 +1554,7 @@ _Exported from OxiCode_
         self.search = SearchState::default();
         self.git = crate::ui::git_view::GitUi::default();
         self.diff_ui = crate::ui::git_view::DiffUi::default();
+        self.inline_key = None;
         self.blame_key = None;
         self.blame_lines.clear();
         self.blame = None;
@@ -2246,9 +2252,7 @@ _Exported from OxiCode_
             if file.buffer.path.as_deref() == Some(path) {
                 file.buffer.reload(content);
                 file.buffer.mark_saved();
-                file.disk_mtime = std::fs::metadata(path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
+                file.disk_mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
                 file.preview = false;
                 reloaded = true;
             }
@@ -2261,8 +2265,7 @@ _Exported from OxiCode_
 
     fn trash_modal(&mut self, ctx: &egui::Context) {
         use crate::ui::trash_view::TrashOutcome;
-        let Some(outcome) =
-            crate::ui::trash_view::show(ctx, &mut self.trash, theme::active())
+        let Some(outcome) = crate::ui::trash_view::show(ctx, &mut self.trash, theme::active())
         else {
             return;
         };
@@ -2270,11 +2273,7 @@ _Exported from OxiCode_
             let open_paths: Vec<PathBuf> = self
                 .open
                 .iter()
-                .chain(
-                    self.second
-                        .iter()
-                        .flat_map(|pane| pane.open.iter()),
-                )
+                .chain(self.second.iter().flat_map(|pane| pane.open.iter()))
                 .filter_map(|file| file.buffer.path.clone())
                 .filter(|p| p == &path || p.starts_with(&path))
                 .collect();
@@ -4939,12 +4938,7 @@ _Exported from OxiCode_
         // "Insert Snippet…" in the command palette opens the snippet picker.
         if self.palette.open
             && self.palette.mode == PaletteMode::Commands
-            && self
-                .palette
-                .query
-                .trim()
-                .to_lowercase()
-                .contains("snippet")
+            && self.palette.query.trim().to_lowercase().contains("snippet")
         {
             self.palette.open = false;
             self.palette.query.clear();
@@ -5128,6 +5122,31 @@ _Exported from OxiCode_
                 self.refresh_git();
             }
             C::ToggleGhostText => self.toggle_ghost_text(),
+            C::ToggleInlineChanges => {
+                self.inline_changes = !self.inline_changes;
+                self.inline_key = None;
+                self.toast(
+                    format!(
+                        "Inline changes {}",
+                        if self.inline_changes { "on" } else { "off" }
+                    ),
+                    false,
+                );
+            }
+            C::StashChanges => {
+                self.sidebar_open = true;
+                self.sidebar_view = SidebarView::Git;
+                self.refresh_git();
+                self.git.stashes_open = true;
+                self.git.stash_prompt_open = true;
+                self.git.focus_stash_message = true;
+            }
+            C::PopStash => {
+                if self.git_action(|root| crate::git::stash_pop(root, 0)) {
+                    self.inline_key = None;
+                    self.toast("Popped stash@{0}", false);
+                }
+            }
             C::SuggestCompletion => {
                 if let Some(idx) = self.active {
                     if let Some(file) = self.open.get_mut(idx) {
@@ -5944,6 +5963,31 @@ _Exported from OxiCode_
                 if outcome.push {
                     self.git_action_msg(crate::git::push, "Pushed");
                 }
+                if let Some(message) = outcome.stash_push {
+                    if self.git_action(|root| crate::git::stash_push(root, &message)) {
+                        self.git.stash_message.clear();
+                        self.git.stash_prompt_open = false;
+                        self.inline_key = None;
+                        self.toast("Stashed changes", false);
+                    }
+                }
+                if let Some(index) = outcome.stash_apply {
+                    if self.git_action(|root| crate::git::stash_apply(root, index)) {
+                        self.inline_key = None;
+                        self.toast(format!("Applied stash@{{{index}}}"), false);
+                    }
+                }
+                if let Some(index) = outcome.stash_pop {
+                    if self.git_action(|root| crate::git::stash_pop(root, index)) {
+                        self.inline_key = None;
+                        self.toast(format!("Popped stash@{{{index}}}"), false);
+                    }
+                }
+                if let Some(index) = outcome.stash_drop {
+                    if self.git_action(|root| crate::git::stash_drop(root, index)) {
+                        self.toast(format!("Dropped stash@{{{index}}}"), false);
+                    }
+                }
             }
         }
         ui.add_space(space::S);
@@ -6457,6 +6501,7 @@ _Exported from OxiCode_
                 self.breadcrumbs(ui, idx);
             }
             ui.spacing_mut().item_spacing.y = gap;
+            self.refresh_inline_marks();
             let editor_path = self.open[idx].buffer.path.clone();
             let style = EditorStyle {
                 font_size: self.settings.mono_size,
@@ -6556,6 +6601,7 @@ _Exported from OxiCode_
                     EditorCommand::ToggleTerminal => self.toggle_terminal(),
                     EditorCommand::GotoDefinition => self.goto_definition(),
                     EditorCommand::InsertSnippet => self.open_snippet_palette(),
+                    EditorCommand::RevertChange(line) => self.revert_inline_change(idx, line),
                 }
             }
             if let Some(action) = out.selection_action {
@@ -7124,6 +7170,105 @@ _Exported from OxiCode_
         };
     }
 
+    /// Recomputes the active file's working-tree change markers when its path,
+    /// timestamp or HEAD changes. Untracked/unchanged files get no marks.
+    fn refresh_inline_marks(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        if idx >= self.open.len() {
+            return;
+        }
+        if !self.inline_changes {
+            if !self.open[idx].view.inline_marks.is_empty() {
+                self.open[idx].view.inline_marks.clear();
+            }
+            self.inline_key = None;
+            return;
+        }
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        if !self.git.status.repo || self.open[idx].image.is_some() {
+            if !self.open[idx].view.inline_marks.is_empty() {
+                self.open[idx].view.inline_marks.clear();
+            }
+            return;
+        }
+        let Some(path) = self.open[idx].buffer.path.clone() else {
+            return;
+        };
+        let Ok(rel) = path.strip_prefix(&root) else {
+            self.open[idx].view.inline_marks.clear();
+            return;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let head = self
+            .git
+            .info
+            .commits
+            .first()
+            .map(|c| c.hash.clone())
+            .unwrap_or_default();
+        let key = (path, mtime, head);
+        if self.inline_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.inline_key = Some(key);
+        let marks = crate::git::working_diff(&root, &rel)
+            .map(|diff| crate::git::line_marks(&diff))
+            .unwrap_or_default();
+        self.open[idx].view.inline_marks = marks;
+    }
+
+    /// Reverts the working-tree hunk containing one inline-marked line.
+    fn revert_inline_change(&mut self, idx: usize, line: usize) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let Some(path) = self.open.get(idx).and_then(|f| f.buffer.path.clone()) else {
+            return;
+        };
+        let Ok(rel) = path.strip_prefix(&root) else {
+            return;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let result = crate::git::working_diff(&root, &rel).and_then(|diff| {
+            let mark = crate::git::line_marks(&diff)
+                .into_iter()
+                .find(|m| m.line == line)
+                .ok_or_else(|| "No change to revert on this line.".to_string())?;
+            let hunk = diff
+                .hunks
+                .get(mark.hunk)
+                .ok_or_else(|| "That change is no longer available.".to_string())?;
+            crate::git::revert_working_hunk(&root, &rel, hunk)
+        });
+        match result {
+            Ok(()) => {
+                self.toast("Reverted change", false);
+                self.refresh_git();
+                self.inline_key = None;
+                self.blame_key = None;
+                self.blame = None;
+                if let Some(file) = self.open.get_mut(idx) {
+                    if !file.buffer.dirty {
+                        if let Ok(text) = std::fs::read_to_string(&path) {
+                            file.buffer.reload(&text);
+                        }
+                    }
+                }
+            }
+            Err(err) => self.toast(err, true),
+        }
+    }
+
     fn statusbar(&mut self, ui: &mut Ui) {
         let mut sign_in = false;
         let mut start_update = false;
@@ -7657,11 +7802,7 @@ _Exported from OxiCode_
         let Some(idx) = self.active else {
             return;
         };
-        let Some(path) = self
-            .open
-            .get(idx)
-            .and_then(|f| f.buffer.path.clone())
-        else {
+        let Some(path) = self.open.get(idx).and_then(|f| f.buffer.path.clone()) else {
             return;
         };
         let root = self.lsp_root_for(&path);
@@ -7679,12 +7820,7 @@ _Exported from OxiCode_
         let files: Vec<(PathBuf, String)> = self
             .open
             .iter()
-            .filter_map(|f| {
-                f.buffer
-                    .path
-                    .as_ref()
-                    .map(|p| (p.clone(), f.buffer.text()))
-            })
+            .filter_map(|f| f.buffer.path.as_ref().map(|p| (p.clone(), f.buffer.text())))
             .collect();
         for (path, text) in files {
             if crate::lsp::language_for_path(&path)
@@ -7713,10 +7849,7 @@ _Exported from OxiCode_
         let root = self.workspace.clone();
         let open = &self.open;
         crate::lsp::preview_workspace_edit(edit, root.as_deref(), &|path| {
-            if let Some(f) = open
-                .iter()
-                .find(|f| f.buffer.path.as_deref() == Some(path))
-            {
+            if let Some(f) = open.iter().find(|f| f.buffer.path.as_deref() == Some(path)) {
                 return Some(f.buffer.text());
             }
             std::fs::read_to_string(path).ok()
@@ -7758,10 +7891,8 @@ _Exported from OxiCode_
             }
             if let Some(root) = root.as_ref() {
                 if let Ok(rel) = file.path.strip_prefix(root) {
-                    self.symbol_index.update_file_text(
-                        &rel.to_string_lossy().replace('\\', "/"),
-                        &file.new,
-                    );
+                    self.symbol_index
+                        .update_file_text(&rel.to_string_lossy().replace('\\', "/"), &file.new);
                 }
             }
             let is_open = self
@@ -7913,10 +8044,7 @@ _Exported from OxiCode_
         };
         let open = &self.open;
         let files = crate::lsp::fallback_rename_preview(&root, word, new_name, &|path| {
-            if let Some(f) = open
-                .iter()
-                .find(|f| f.buffer.path.as_deref() == Some(path))
-            {
+            if let Some(f) = open.iter().find(|f| f.buffer.path.as_deref() == Some(path)) {
                 return Some(f.buffer.text());
             }
             std::fs::read_to_string(path).ok()
@@ -8056,7 +8184,11 @@ _Exported from OxiCode_
                 crate::lsp::LspEvent::Signature { help } => {
                     let title = self.word_at_caret().unwrap_or_else(|| "Signature".into());
                     let anchor = self.lsp_anchor(ctx);
-                    self.lsp_signature = Some(crate::lsp::SignatureUi { title, help, anchor });
+                    self.lsp_signature = Some(crate::lsp::SignatureUi {
+                        title,
+                        help,
+                        anchor,
+                    });
                 }
                 crate::lsp::LspEvent::RequestFailed { what, message } => {
                     self.toast(format!("LSP {what} failed: {message}"), true);
@@ -8156,9 +8288,7 @@ _Exported from OxiCode_
     fn lsp_popups(&mut self, ctx: &egui::Context) {
         let theme = *theme::active();
         if let Some(hover) = &self.lsp_hover {
-            if crate::lsp::show_hover(ctx, hover, &theme)
-                || ctx.input(|i| i.pointer.any_click())
-            {
+            if crate::lsp::show_hover(ctx, hover, &theme) || ctx.input(|i| i.pointer.any_click()) {
                 self.lsp_hover = None;
             }
         }
@@ -8201,10 +8331,7 @@ _Exported from OxiCode_
         match rename_action {
             crate::lsp::RenamePreviewAction::Apply => {
                 if let Some(preview) = self.lsp_rename_preview.take() {
-                    let label = format!(
-                        "Renamed '{}' to '{}'",
-                        preview.word, preview.new_name
-                    );
+                    let label = format!("Renamed '{}' to '{}'", preview.word, preview.new_name);
                     self.apply_file_previews(&preview.files, &label);
                 }
             }

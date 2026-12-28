@@ -7,7 +7,7 @@ use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Ui};
 
 use crate::design;
 use crate::file_icons;
-use crate::git::{GitCommit, GitEntry, GitInfo, GitStatus};
+use crate::git::{GitCommit, GitEntry, GitInfo, GitStatus, GraphRow, StashEntry};
 use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};
 use crate::ui::sidebar;
@@ -27,6 +27,11 @@ pub struct GitUi {
     pub branch_menu_open: bool,
     pub new_branch: String,
     pub selected_commit: Option<String>,
+    pub stashes_open: bool,
+    pub stash_prompt_open: bool,
+    pub stash_message: String,
+    pub focus_stash_message: bool,
+    pub confirm_drop: Option<usize>,
 }
 
 impl Default for GitUi {
@@ -43,6 +48,11 @@ impl Default for GitUi {
             branch_menu_open: false,
             new_branch: String::new(),
             selected_commit: None,
+            stashes_open: true,
+            stash_prompt_open: false,
+            stash_message: String::new(),
+            focus_stash_message: false,
+            confirm_drop: None,
         }
     }
 }
@@ -61,6 +71,10 @@ pub struct GitOutcome {
     pub create_branch: Option<String>,
     pub pull: bool,
     pub push: bool,
+    pub stash_push: Option<String>,
+    pub stash_apply: Option<usize>,
+    pub stash_pop: Option<usize>,
+    pub stash_drop: Option<usize>,
 }
 
 impl GitOutcome {
@@ -79,6 +93,10 @@ impl GitOutcome {
             create_branch: None,
             pull: false,
             push: false,
+            stash_push: None,
+            stash_apply: None,
+            stash_pop: None,
+            stash_drop: None,
         }
     }
 }
@@ -112,12 +130,19 @@ pub fn show(ui: &mut Ui, state: &mut GitUi, theme: &Theme) -> GitOutcome {
     commit_box(ui, state, theme, &mut out);
     ui.add_space(space::S);
 
-    let staged: Vec<&GitEntry> = state.status.entries.iter().filter(|e| e.staged()).collect();
-    let changed: Vec<&GitEntry> = state
+    let staged: Vec<GitEntry> = state
+        .status
+        .entries
+        .iter()
+        .filter(|e| e.staged())
+        .cloned()
+        .collect();
+    let changed: Vec<GitEntry> = state
         .status
         .entries
         .iter()
         .filter(|e| e.work != ' ')
+        .cloned()
         .collect();
 
     crate::ui::vscroll(ui, "git-changes")
@@ -184,6 +209,10 @@ pub fn show(ui: &mut Ui, state: &mut GitUi, theme: &Theme) -> GitOutcome {
                 &mut state.selected_commit,
                 theme,
             );
+
+            let stashes = state.info.stashes.clone();
+            ui.add_space(space::S);
+            stashes_section(ui, &stashes, state, theme, &mut out);
         });
     out
 }
@@ -381,8 +410,8 @@ fn sync_summary(upstream: &str, ahead: usize, behind: usize) -> String {
     format!("{state} · {upstream}")
 }
 
-/// Recent commits: collapsible list of selectable rows showing the short hash,
-/// subject, author and relative time.
+/// Recent commits drawn as a lane graph: each row carries its node, the lanes
+/// running beside it, ref badges and the usual hash, subject and author line.
 fn history_section(
     ui: &mut Ui,
     info: &GitInfo,
@@ -403,10 +432,13 @@ fn history_section(
         sidebar::empty_near(ui, "No commits yet", theme);
         return;
     }
+    let rows = crate::git::graph_rows(&info.commits);
+    let max_lanes = rows.iter().map(|r| r.lanes).max().unwrap_or(1).clamp(1, 4);
+    let graph_w = max_lanes as f32 * 9.0 + 4.0;
     let mut picked: Option<String> = None;
-    for commit in &info.commits {
+    for (commit, row) in info.commits.iter().zip(rows.iter()) {
         let selected = selected_commit.as_deref() == Some(commit.hash.as_str());
-        if commit_row(ui, commit, selected, theme) {
+        if commit_row(ui, commit, row, graph_w, selected, theme) {
             picked = Some(if selected {
                 String::new()
             } else {
@@ -419,8 +451,26 @@ fn history_section(
     }
 }
 
-fn commit_row(ui: &mut Ui, commit: &GitCommit, selected: bool, theme: &Theme) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), COMMIT_H), Sense::click());
+fn lane_color(lane: usize, theme: &Theme) -> Color32 {
+    match lane % 4 {
+        0 => theme.accent,
+        1 => theme.syn_type,
+        2 => theme.green,
+        _ => theme.yellow,
+    }
+}
+
+fn commit_row(
+    ui: &mut Ui,
+    commit: &GitCommit,
+    graph: &GraphRow,
+    graph_w: f32,
+    selected: bool,
+    theme: &Theme,
+) -> bool {
+    let has_refs = !commit.refs.is_empty();
+    let row_h = if has_refs { COMMIT_H + 15.0 } else { COMMIT_H };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
     if selected {
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, theme.wash(14));
@@ -428,7 +478,46 @@ fn commit_row(ui: &mut Ui, commit: &GitCommit, selected: bool, theme: &Theme) ->
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, theme.wash(6));
     }
-    let left = rect.left() + sidebar::PAD + 4.0;
+
+    // Graph lanes: vertical pass-throughs, joins into this commit and the node.
+    let gx = |lane: usize| rect.left() + sidebar::PAD + 3.0 + lane as f32 * 9.0;
+    let node_y = rect.top() + 12.0;
+    for &lane in &graph.lines {
+        let x = gx(lane);
+        ui.painter().line_segment(
+            [pos2(x, rect.top()), pos2(x, rect.bottom())],
+            egui::Stroke::new(1.2, lane_color(lane, theme).gamma_multiply(0.55)),
+        );
+    }
+    let node_x = gx(graph.lane);
+    if graph.continues {
+        ui.painter().line_segment(
+            [pos2(node_x, node_y + 3.0), pos2(node_x, rect.bottom())],
+            egui::Stroke::new(1.2, lane_color(graph.lane, theme).gamma_multiply(0.55)),
+        );
+    }
+    for &lane in &graph.joins {
+        let x = gx(lane);
+        ui.painter().line_segment(
+            [pos2(node_x, node_y), pos2(x, rect.top() + 22.0)],
+            egui::Stroke::new(1.2, lane_color(lane, theme).gamma_multiply(0.7)),
+        );
+        ui.painter().line_segment(
+            [pos2(x, rect.top() + 22.0), pos2(x, rect.bottom())],
+            egui::Stroke::new(1.2, lane_color(lane, theme).gamma_multiply(0.55)),
+        );
+    }
+    ui.painter()
+        .circle_filled(pos2(node_x, node_y), 3.2, lane_color(graph.lane, theme));
+    if selected {
+        ui.painter().circle_stroke(
+            pos2(node_x, node_y),
+            4.8,
+            egui::Stroke::new(1.0, theme.text),
+        );
+    }
+
+    let left = rect.left() + sidebar::PAD + graph_w + 4.0;
     let hash_w = 6.3 * commit.hash.chars().count() as f32;
     ui.painter().text(
         pos2(left, rect.top() + 12.0),
@@ -455,14 +544,210 @@ fn commit_row(ui: &mut Ui, commit: &GitCommit, selected: bool, theme: &Theme) ->
         theme::ui_font(10.0),
         theme.text_faint,
     );
-    let resp = resp.on_hover_text(format!(
+    if has_refs {
+        paint_refs(ui, commit, rect, left, rect.top() + 41.0, theme);
+    }
+    let mut tooltip = format!(
         "{}\n{} · {} · {}",
         commit.subject, commit.hash, commit.author, commit.when
-    ));
+    );
+    if !commit.refs.is_empty() {
+        tooltip.push_str(&format!("\nrefs: {}", commit.refs.join(", ")));
+    }
+    if commit.parents.len() > 1 {
+        tooltip.push_str(&format!("\nmerge of {} parents", commit.parents.len()));
+    }
+    let resp = resp.on_hover_text(tooltip);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.clicked()
+}
+
+/// Paints compact branch/tag badges on the right of a commit's meta line.
+fn paint_refs(ui: &mut Ui, commit: &GitCommit, rect: egui::Rect, left: f32, y: f32, theme: &Theme) {
+    let mut x = left;
+    let chip_h = 13.0;
+    for raw in &commit.refs {
+        let (label, color) = ref_badge(raw, theme);
+        let text = design::ellipsize(&label, 86.0, 5.3);
+        let w = 5.3 * text.chars().count() as f32 + 10.0;
+        if x + w > rect.right() - sidebar::PAD {
+            break;
+        }
+        let chip = egui::Rect::from_min_size(pos2(x, y - chip_h * 0.5), vec2(w, chip_h));
+        ui.painter()
+            .rect_filled(chip, CornerRadius::same(3), color.gamma_multiply(0.18));
+        ui.painter().rect_stroke(
+            chip,
+            CornerRadius::same(3),
+            egui::Stroke::new(1.0, color.gamma_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            chip.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            theme::ui_medium(9.5),
+            color,
+        );
+        x += w + 4.0;
+    }
+}
+
+fn ref_badge(raw: &str, theme: &Theme) -> (String, Color32) {
+    if let Some(branch) = raw.strip_prefix("HEAD -> ") {
+        return (branch.to_string(), theme.accent);
+    }
+    if let Some(tag) = raw.strip_prefix("tag: ") {
+        return (tag.to_string(), theme.yellow);
+    }
+    if raw == "HEAD" {
+        return ("HEAD".to_string(), theme.accent);
+    }
+    if raw.contains('/') {
+        return (raw.to_string(), theme.syn_type);
+    }
+    (raw.to_string(), theme.green)
+}
+
+/// Stash stack: Save Stash opens an inline message field; each entry can be
+/// applied, popped or dropped (with an inline confirmation) from its row.
+fn stashes_section(
+    ui: &mut Ui,
+    stashes: &[StashEntry],
+    state: &mut GitUi,
+    theme: &Theme,
+    out: &mut GitOutcome,
+) {
+    let toggle = sidebar::section_title_with_count(
+        ui,
+        "Stashes",
+        stashes.len(),
+        state.stashes_open,
+        None,
+        theme,
+    );
+    if toggle.clicked {
+        state.stashes_open = !state.stashes_open;
+    }
+    if !state.stashes_open {
+        return;
+    }
+
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        if crate::ui::secondary_button(ui, "Save Stash", theme).clicked() {
+            state.stash_prompt_open = true;
+            state.focus_stash_message = true;
+        }
+    });
+    if state.stash_prompt_open {
+        ui.horizontal(|ui| {
+            ui.add_space(sidebar::PAD);
+            let width = (ui.available_width() - sidebar::PAD - 52.0).max(60.0);
+            let edit = crate::ui::field(
+                ui,
+                width,
+                &mut state.stash_message,
+                crate::ui::Field::new("git-stash-message", 11.5, theme).hint("Stash message"),
+                theme,
+            );
+            if state.focus_stash_message {
+                edit.request_focus();
+                state.focus_stash_message = false;
+            }
+            let enter = edit.has_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any());
+            let clicked = crate::ui::secondary_button(ui, "Save", theme).clicked();
+            if enter || clicked {
+                out.stash_push = Some(state.stash_message.trim().to_string());
+                state.stash_prompt_open = false;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(sidebar::PAD);
+            if crate::ui::ghost_button(ui, "Cancel", theme).clicked() {
+                state.stash_prompt_open = false;
+                state.stash_message.clear();
+            }
+        });
+    }
+
+    if stashes.is_empty() {
+        sidebar::empty_near(ui, "No stashes", theme);
+        return;
+    }
+    for entry in stashes {
+        let (rect, resp) =
+            ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, theme.wash(6));
+        }
+        let x = rect.left() + sidebar::PAD + 4.0;
+        let selector = &entry.selector;
+        let sel_w = 6.1 * selector.chars().count() as f32;
+        ui.painter().text(
+            pos2(x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            selector,
+            theme::mono_font(10.0),
+            theme.accent,
+        );
+        let msg_x = x + sel_w + 6.0;
+        let room = (rect.right() - msg_x - sidebar::PAD).max(20.0);
+        ui.painter().text(
+            pos2(msg_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            design::ellipsize(&entry.message, room, 5.8),
+            theme::ui_font(11.0),
+            theme.text_dim,
+        );
+        let resp = resp.on_hover_text(entry.display());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(sidebar::PAD);
+            if crate::ui::secondary_button(ui, "Apply", theme)
+                .on_hover_text("Re-apply this stash and keep it in the list")
+                .clicked()
+            {
+                out.stash_apply = Some(entry.index);
+            }
+            if crate::ui::secondary_button(ui, "Pop", theme)
+                .on_hover_text("Apply this stash and remove it from the list")
+                .clicked()
+            {
+                out.stash_pop = Some(entry.index);
+            }
+            if crate::ui::secondary_button(ui, "Drop", theme)
+                .on_hover_text("Delete this stash entry")
+                .clicked()
+            {
+                state.confirm_drop = Some(entry.index);
+            }
+        });
+        if state.confirm_drop == Some(entry.index) {
+            ui.horizontal(|ui| {
+                ui.add_space(sidebar::PAD);
+                ui.label(
+                    RichText::new(format!("Drop {}?", entry.selector))
+                        .size(11.0)
+                        .color(theme.yellow),
+                );
+                if crate::ui::secondary_button(ui, "Drop", theme).clicked() {
+                    out.stash_drop = Some(entry.index);
+                    state.confirm_drop = None;
+                }
+                if crate::ui::ghost_button(ui, "Cancel", theme).clicked() {
+                    state.confirm_drop = None;
+                }
+            });
+        }
+        ui.add_space(2.0);
+    }
 }
 
 /// The commit message field with its full-width commit button.

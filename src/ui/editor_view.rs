@@ -421,6 +421,8 @@ pub struct ViewState {
     pub snippet_picker: Option<crate::snippets::Picker>,
     /// Inline AI suggestion painted after the caret, not yet in the buffer.
     pub ghost: crate::completion::GhostText,
+    /// Working-tree diff lines shown as green/amber inline change markers.
+    pub inline_marks: Vec<crate::git::LineMark>,
 }
 
 impl Default for ViewState {
@@ -464,6 +466,7 @@ impl Default for ViewState {
             snippet: None,
             snippet_picker: None,
             ghost: crate::completion::GhostText::default(),
+            inline_marks: Vec::new(),
         }
     }
 }
@@ -932,6 +935,47 @@ pub enum EditorCommand {
     GotoDefinition,
     /// Open the Insert Snippet palette for this file's language.
     InsertSnippet,
+    /// Revert the whole working-tree hunk touching this 0-based line.
+    RevertChange(usize),
+}
+
+/// Which line the context-menu pointer is over, or `None` when the menu was
+/// opened outside the text rows.
+fn hovered_gutter_line(
+    ui: &Ui,
+    rect: &Rect,
+    text_rect: &Rect,
+    view: &ViewState,
+    wrap: &Option<WrapLayout>,
+    line_h: f32,
+) -> Option<usize> {
+    let p = ui.ctx().pointer_latest_pos()?;
+    if p.x > rect.right() - 16.0 || p.y < text_rect.top() || p.y > text_rect.bottom() {
+        return None;
+    }
+    Some(match wrap.as_ref() {
+        Some(w) => w.line_at(p.y - text_rect.top() + view.scroll_y),
+        None => {
+            let row = ((p.y - text_rect.top() + view.scroll_y) / line_h)
+                .floor()
+                .max(0.0) as usize;
+            view.folds.line_at_row(row)
+        }
+    })
+}
+
+/// Faint row tint and gutter bar colour for an inline change marker.
+fn inline_colors(kind: crate::git::MarkKind, theme: &Theme) -> (Color32, Color32) {
+    match kind {
+        crate::git::MarkKind::Added => (
+            Color32::from_rgba_unmultiplied(0x30, 0xd1, 0x58, 22),
+            theme.green,
+        ),
+        crate::git::MarkKind::Modified => (
+            Color32::from_rgba_unmultiplied(0xe8, 0xa8, 0x3a, 22),
+            theme.yellow,
+        ),
+    }
 }
 
 pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle) -> EditorOutput {
@@ -1438,6 +1482,18 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 out.command = Some(EditorCommand::Revert);
                 ui.close();
             }
+            if let Some(line) = hovered_gutter_line(ui, &rect, &text_rect, view, &wrap, line_h) {
+                if let Some(mark) = view.inline_marks.iter().find(|m| m.line == line) {
+                    let label = match mark.kind {
+                        crate::git::MarkKind::Added => "Revert Change (added)",
+                        crate::git::MarkKind::Modified => "Revert Change",
+                    };
+                    if crate::ui::menu_item(ui, theme, label, "", true) {
+                        out.command = Some(EditorCommand::RevertChange(line));
+                        ui.close();
+                    }
+                }
+            }
             if crate::ui::menu_item(ui, theme, "Copy Path", "", true) {
                 out.command = Some(EditorCommand::CopyPath);
                 ui.close();
@@ -1787,6 +1843,30 @@ fn paint_editor(
         }
     }
 
+    // Inline working-tree change markers: green for added lines, amber for
+    // modified ones, with a matching bar at the edge of the gutter.
+    let inline: std::collections::HashMap<usize, crate::git::LineMark> = view
+        .inline_marks
+        .iter()
+        .cloned()
+        .map(|m| (m.line, m))
+        .collect();
+    if !inline.is_empty() {
+        for row in first..last {
+            let line = folds.line_at_row(row);
+            let Some(mark) = inline.get(&line) else {
+                continue;
+            };
+            let cy = row_y(row);
+            let (tint, _) = inline_colors(mark.kind, theme);
+            painter.rect_filled(
+                Rect::from_min_max(pos2(text_rect.left(), cy), pos2(rect.right(), cy + line_h)),
+                0.0,
+                tint,
+            );
+        }
+    }
+
     // Bracket matching on the bracket next to the caret.
     if let Some((a, b)) = bracket_pair(buffer, buffer.cursor.line, buffer.cursor.col) {
         for p in [a, b] {
@@ -2067,6 +2147,24 @@ fn paint_editor(
                 cy + (line_h - galley.size().y) * 0.5,
             );
             gutter_painter.galley(pos, galley, color);
+        }
+    }
+    if !inline.is_empty() {
+        for row in first..last {
+            let line = folds.line_at_row(row);
+            let Some(mark) = inline.get(&line) else {
+                continue;
+            };
+            let cy = row_y(row);
+            let (_, bar) = inline_colors(mark.kind, theme);
+            gutter_painter.rect_filled(
+                Rect::from_min_size(
+                    pos2(text_rect.left() - 5.0, cy + 2.0),
+                    vec2(3.0, line_h - 4.0),
+                ),
+                CornerRadius::same(1),
+                bar,
+            );
         }
     }
 
@@ -2352,6 +2450,12 @@ fn paint_wrapped(
     let selection = buffer.selection();
     let caret = buffer.cursor;
     let brackets = bracket_pair(buffer, caret.line, caret.col);
+    let inline: std::collections::HashMap<usize, crate::git::LineMark> = view
+        .inline_marks
+        .iter()
+        .cloned()
+        .map(|m| (m.line, m))
+        .collect();
     let top_of = |line: usize| {
         // A cached layout can trail a buffer for one frame (a revert, a tab
         // swap); clamp rather than index past the rows it knows about.
@@ -2486,6 +2590,26 @@ fn paint_wrapped(
         );
         let top = top_of(line);
         let chars = buffer.line_chars(line);
+        if let Some(mark) = inline.get(&line) {
+            let height = wrap.heights.get(line).copied().unwrap_or(row_h).max(row_h);
+            let (tint, bar) = inline_colors(mark.kind, theme);
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(text_rect.left(), top),
+                    pos2(rect.right(), top + height),
+                ),
+                0.0,
+                tint,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(
+                    pos2(text_rect.left() - 5.0, top + 2.0),
+                    vec2(3.0, height - 4.0),
+                ),
+                CornerRadius::same(1),
+                bar,
+            );
+        }
 
         if let Some((start, end)) = selection {
             if line >= start.line && line <= end.line {
@@ -3714,9 +3838,8 @@ fn tab_has_snippet_work(buffer: &Buffer, view: &ViewState) -> bool {
         return false;
     }
     let all = crate::snippets::active_for(buffer.lang);
-    all.iter().any(|s| {
-        s.prefix == word || (word.chars().count() >= 2 && s.prefix.starts_with(&word))
-    })
+    all.iter()
+        .any(|s| s.prefix == word || (word.chars().count() >= 2 && s.prefix.starts_with(&word)))
 }
 
 /// Tab with no plain indentation to do: expand the snippet whose prefix was

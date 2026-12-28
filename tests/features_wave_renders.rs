@@ -192,8 +192,11 @@ fn sample_git(open_menu: bool) -> GitUi {
                     subject: format!("Commit {i}: merge features wave seams"),
                     author: "Ada Lovelace".into(),
                     when: format!("{} hours ago", i + 1),
+                    parents: Vec::new(),
+                    refs: Vec::new(),
                 })
                 .collect(),
+            stashes: Vec::new(),
             upstream: Some("origin/integration/features-wave".into()),
             ahead: 2,
             behind: 1,
