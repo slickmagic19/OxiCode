@@ -1,9 +1,11 @@
 pub mod client;
 pub mod events;
 pub mod kilo;
+pub mod pending;
 pub mod sessions;
 pub mod types;
 pub mod worker;
+pub mod workspace_context;
 
 pub use client::KiloClient;
 pub use types::*;

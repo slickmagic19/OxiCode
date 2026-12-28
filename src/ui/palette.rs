@@ -64,6 +64,7 @@ pub enum Command {
     OpenRecentWorkspace,
     ToggleGhostText,
     SuggestCompletion,
+    ManagePromptTemplates,
 }
 
 pub struct PaletteState {
@@ -155,6 +156,11 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Run All Tests", Command::RunAllTests, "Ctrl+Shift+Alt+R"),
         ("Toggle Ghost-Text Completion", Command::ToggleGhostText, ""),
         ("Suggest Completion", Command::SuggestCompletion, "Alt+\\"),
+        (
+            "Manage Prompt Templates…",
+            Command::ManagePromptTemplates,
+            "",
+        ),
     ]
 }
 

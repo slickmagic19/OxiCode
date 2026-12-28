@@ -7,7 +7,10 @@ use super::{session_label, AgentAction, AgentData, AgentUi, UndoDelete};
 use crate::agent::sessions::{session_items, SessionListItem, SessionUsage};
 use crate::icons::Icon;
 use crate::theme::{self, Theme};
-use egui::{Align, Align2, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{
+    Align, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui,
+    Vec2,
+};
 
 pub const HEADER_H: f32 = 34.0;
 pub const USAGE_H: f32 = 20.0;
@@ -43,6 +46,7 @@ pub fn header(
     data: &AgentData,
     state: &mut AgentUi,
     theme: &Theme,
+    prefs: super::AgentPrefs<'_>,
     actions: &mut Vec<AgentAction>,
 ) {
     let rect = ui.max_rect();
@@ -100,6 +104,7 @@ pub fn header(
         theme::ui_medium(12.5),
         theme.text,
     );
+    let mut model_rect: Option<Rect> = None;
     row.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let label = if state.split { "Close" } else { "Split" };
         let resp = style::small_button(ui, label, theme, true).on_hover_text(
@@ -110,7 +115,196 @@ pub fn header(
         if resp.clicked() {
             actions.push(AgentAction::ToggleSplit);
         }
+        // Compact model picker: lists the configured / available models and
+        // switches the active conversation's model.
+        let model_label = prefs
+            .model
+            .map(|m| m.label())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| "Auto".to_string());
+        let cap = (ui.available_width().max(0.0) - 70.0).clamp(70.0, 180.0);
+        let chip = style::dd_chip(
+            ui,
+            Icon::Cpu,
+            &crate::design::ellipsize(&model_label, cap, 6.2),
+            theme,
+            state.header_model_open,
+        )
+        .on_hover_text(
+            RichText::new("Switch model for this session")
+                .size(11.0)
+                .color(theme.text_dim),
+        );
+        if chip.clicked() {
+            state.header_model_open = !state.header_model_open;
+            state.model_anchor = Some(chip.rect);
+        }
+        model_rect = Some(chip.rect);
     });
+    if state.header_model_open {
+        let anchor = state.model_anchor.or(model_rect).unwrap_or(rect);
+        header_model_picker(ui.ctx(), anchor, data, state, theme, prefs, actions);
+    }
+    let _ = model_rect;
+}
+
+/// Header model dropdown anchored under the model chip.
+fn header_model_picker(
+    ctx: &egui::Context,
+    anchor: Rect,
+    data: &AgentData,
+    state: &mut AgentUi,
+    theme: &Theme,
+    prefs: super::AgentPrefs<'_>,
+    actions: &mut Vec<AgentAction>,
+) {
+    let mut close = false;
+    let mut chosen: Option<crate::agent::types::ModelRef> = None;
+    let mut auto = false;
+    let mut popup_rect = Rect::NOTHING;
+    egui::Area::new(egui::Id::unique("header-model-picker"))
+        .order(crate::ui::MODAL_ORDER)
+        .fixed_pos(Pos2::new(anchor.right(), anchor.bottom() + 4.0))
+        .pivot(Align2::RIGHT_TOP)
+        .show(ctx, |ui| {
+            let shown = egui::Frame::new()
+                .fill(theme.surface_hi)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 10],
+                    blur: 26,
+                    spread: 0,
+                    color: Color32::from_black_alpha(90),
+                })
+                .inner_margin(Margin::symmetric(6, 6))
+                .show(ui, |ui| {
+                    ui.set_min_width(210.0);
+                    ui.set_max_width(290.0);
+                    ui.label(
+                        RichText::new("Model for this session")
+                            .size(10.0)
+                            .color(theme.text_faint),
+                    );
+                    let current_id = prefs.model.map(|m| m.model_id.as_str()).unwrap_or("");
+                    let auto_mark = if current_id.is_empty() { "✓ " } else { "" };
+                    if model_row(ui, &format!("{auto_mark}Auto (server default)"), theme).clicked()
+                    {
+                        auto = true;
+                    }
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("header-model-list")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            if data.models.is_empty() {
+                                ui.label(
+                                    RichText::new("No models fetched yet")
+                                        .size(11.0)
+                                        .color(theme.text_faint),
+                                );
+                            }
+                            let mut provider = String::new();
+                            for m in &data.models {
+                                if m.provider_label != provider {
+                                    provider = m.provider_label.clone();
+                                    if !provider.is_empty() {
+                                        ui.label(
+                                            RichText::new(&provider)
+                                                .size(10.0)
+                                                .color(theme.text_faint),
+                                        );
+                                    }
+                                }
+                                let selected = prefs.model.is_some_and(|c| {
+                                    c.provider_id == m.provider_id && c.model_id == m.model_id
+                                });
+                                let label = if selected {
+                                    format!("✓ {}", m.label)
+                                } else {
+                                    m.label.clone()
+                                };
+                                if model_row(ui, &label, theme).clicked() {
+                                    chosen = Some(m.clone());
+                                }
+                            }
+                            if let Some(cur) = prefs.model {
+                                let listed = data.models.iter().any(|m| {
+                                    m.provider_id == cur.provider_id && m.model_id == cur.model_id
+                                });
+                                if !listed && !cur.model_id.is_empty() {
+                                    ui.separator();
+                                    let m = crate::agent::types::ModelRef {
+                                        provider_id: cur.provider_id.clone(),
+                                        model_id: cur.model_id.clone(),
+                                        label: cur.label(),
+                                        provider_label: cur.provider_id.clone(),
+                                        variants: Vec::new(),
+                                        vision: false,
+                                    };
+                                    if model_row(
+                                        ui,
+                                        &format!("✓ {} (configured)", cur.label()),
+                                        theme,
+                                    )
+                                    .clicked()
+                                    {
+                                        chosen = Some(m);
+                                    }
+                                }
+                            }
+                        });
+                });
+            popup_rect = shown.response.rect;
+        });
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.any_click()
+            && i.pointer
+                .interact_pos()
+                .map(|p| !anchor.expand(4.0).contains(p) && !popup_rect.expand(4.0).contains(p))
+                .unwrap_or(false)
+    });
+    if clicked_outside {
+        close = true;
+    }
+    if auto {
+        chosen = Some(crate::agent::types::ModelRef {
+            provider_id: String::new(),
+            model_id: String::new(),
+            label: "Auto".into(),
+            provider_label: String::new(),
+            variants: Vec::new(),
+            vision: false,
+        });
+    }
+    if let Some(m) = chosen {
+        actions.push(AgentAction::SetModel(m));
+        close = true;
+    }
+    if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.header_model_open = false;
+    }
+}
+
+fn model_row(ui: &mut Ui, label: &str, theme: &Theme) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), style::hover_fill());
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 8.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        crate::design::ellipsize(label, rect.width() - 16.0, 6.2),
+        crate::theme::ui_font(12.0),
+        if resp.hovered() {
+            theme.text
+        } else {
+            theme.text_dim
+        },
+    );
+    resp
 }
 
 /// Active conversation's token/cost line below the header (single pane).

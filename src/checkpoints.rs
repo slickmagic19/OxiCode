@@ -232,6 +232,27 @@ impl Checkpoints {
         added
     }
 
+    /// What `path` held when the newest matching turn began: `None` when no
+    /// checkpoint covers it (or it was too large to snapshot).
+    pub fn pre_for(&self, session: Option<&str>, path: &Path) -> Option<PreTurn> {
+        let k = key(path);
+        for turn in self.turns.iter().rev() {
+            if let (Some(a), Some(b)) = (turn.session.as_deref(), session) {
+                if a != b {
+                    continue;
+                }
+            }
+            if let Some(bytes) = turn.pre.get(&k) {
+                return Some(PreTurn::Content(bytes.clone()));
+            }
+            if turn.existed.contains(&k) {
+                return None;
+            }
+            return Some(PreTurn::Absent);
+        }
+        None
+    }
+
     /// Checkpoints that have files to restore, for the active session.
     pub fn view_for(&self, session: Option<&str>) -> Vec<TurnCheckpointView> {
         self.turns
