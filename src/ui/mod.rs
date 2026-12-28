@@ -4,6 +4,7 @@ pub mod api_view;
 pub mod diff_view;
 pub mod editor_view;
 pub mod explorer;
+pub mod folding;
 pub mod git_view;
 pub mod history_view;
 pub mod image_view;
