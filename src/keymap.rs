@@ -298,6 +298,13 @@ pub const ACTIONS: &[Action] = &[
         default: "Ctrl+`",
     },
     Action {
+        id: "split_terminal",
+        title: "Split Terminal",
+        desc: "Show the terminal in two panes, each with its own shell tabs.",
+        category: "View",
+        default: "Ctrl+Shift+5",
+    },
+    Action {
         id: "toggle_sidebar",
         title: "Toggle Sidebar",
         desc: "Show or hide the explorer sidebar.",
