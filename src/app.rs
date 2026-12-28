@@ -572,19 +572,47 @@ impl OxiApp {
             return;
         };
         self.git.status = crate::git::status(&root);
+        self.git.info = crate::git::info(&root);
         if self.git.last_refresh.is_none() {
             crate::agent::kilo::cleanup_stale_servers(&root);
         }
         self.git.last_refresh = Some(Instant::now());
     }
 
-    fn git_action(&mut self, action: impl FnOnce(&std::path::Path) -> Result<(), String>) {
+    fn git_action(&mut self, action: impl FnOnce(&std::path::Path) -> Result<(), String>) -> bool {
         let Some(root) = self.workspace.clone() else {
-            return;
+            return false;
         };
         match action(&root) {
-            Ok(()) => self.refresh_git(),
-            Err(err) => self.toast(err, true),
+            Ok(()) => {
+                self.refresh_git();
+                true
+            }
+            Err(err) => {
+                self.toast(err, true);
+                false
+            }
+        }
+    }
+
+    fn git_action_msg(
+        &mut self,
+        action: impl FnOnce(&std::path::Path) -> Result<String, String>,
+        ok_label: &str,
+    ) -> bool {
+        let Some(root) = self.workspace.clone() else {
+            return false;
+        };
+        match action(&root) {
+            Ok(_) => {
+                self.toast(ok_label.to_string(), false);
+                self.refresh_git();
+                true
+            }
+            Err(err) => {
+                self.toast(err, true);
+                false
+            }
         }
     }
 
@@ -3891,6 +3919,24 @@ _Exported from OxiCode_
                             Err(err) => self.toast(err, true),
                         }
                     }
+                }
+                if let Some(branch) = outcome.checkout {
+                    if self.git_action(|root| crate::git::checkout_branch(root, &branch)) {
+                        self.toast(format!("Switched to {branch}"), false);
+                    }
+                }
+                if let Some(branch) = outcome.create_branch {
+                    if self.git_action(|root| crate::git::create_branch(root, &branch)) {
+                        self.git.new_branch.clear();
+                        self.git.branch_menu_open = false;
+                        self.toast(format!("Created branch {branch}"), false);
+                    }
+                }
+                if outcome.pull {
+                    self.git_action_msg(crate::git::pull, "Pulled");
+                }
+                if outcome.push {
+                    self.git_action_msg(crate::git::push, "Pushed");
                 }
             }
         }
