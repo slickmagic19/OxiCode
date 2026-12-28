@@ -965,6 +965,7 @@ struct ServerConn {
     kind: ServerKind,
     client: Client,
     ready: bool,
+    exited_logged: bool,
     pending: HashMap<i64, PendingKind>,
     diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
     raw_diagnostics: HashMap<PathBuf, Vec<Value>>,
@@ -1039,6 +1040,7 @@ impl LspManager {
             return Ok(kind);
         }
         let Some(program) = find_on_path(kind.command()) else {
+            crate::logging::warn(format!("LSP server not installed: {}", kind.command()));
             return Err(unavailable_message(kind));
         };
         let args: Vec<String> = kind.args().iter().map(|s| s.to_string()).collect();
@@ -1057,8 +1059,16 @@ impl LspManager {
     ) -> Result<(), String> {
         self.set_root(root);
         self.servers.retain(|s| s.kind != kind);
-        let mut client = Client::spawn(program, args)
-            .map_err(|e| format!("Could not start {}: {e}", kind.command()))?;
+        crate::logging::info(format!(
+            "LSP server starting: {} ({})",
+            kind.id(),
+            program.display()
+        ));
+        let mut client = Client::spawn(program, args).map_err(|e| {
+            let message = format!("Could not start {}: {e}", kind.command());
+            crate::logging::warn(format!("LSP server failed to start: {message}"));
+            message
+        })?;
         let root_uri = path_to_uri(root);
         let root_name = root
             .file_name()
@@ -1104,6 +1114,7 @@ impl LspManager {
             kind,
             client,
             ready: false,
+            exited_logged: false,
             pending,
             diagnostics: HashMap::new(),
             raw_diagnostics: HashMap::new(),
@@ -1359,6 +1370,15 @@ impl LspManager {
             docs,
         } = self;
         for server in servers.iter_mut() {
+            if !server.exited_logged {
+                if let Ok(Some(status)) = server.client.child.try_wait() {
+                    server.exited_logged = true;
+                    crate::logging::warn(format!(
+                        "LSP server {} exited ({status})",
+                        server.kind.id()
+                    ));
+                }
+            }
             while let Some(message) = server.client.try_recv() {
                 if let Some(method) = message
                     .get("method")
@@ -1418,6 +1438,10 @@ impl LspManager {
                         .unwrap_or("request failed")
                         .to_string();
                     if kind == PendingKind::Init {
+                        crate::logging::warn(format!(
+                            "LSP {} initialize failed: {text}",
+                            server.kind.id()
+                        ));
                         events.push(LspEvent::Error {
                             message: format!(
                                 "{} language server failed to initialize: {text}",
@@ -1425,6 +1449,11 @@ impl LspManager {
                             ),
                         });
                     } else {
+                        crate::logging::warn(format!(
+                            "LSP {} {} failed: {text}",
+                            server.kind.id(),
+                            kind.label()
+                        ));
                         events.push(LspEvent::RequestFailed {
                             what: kind.label(),
                             message: text,

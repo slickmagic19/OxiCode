@@ -66,10 +66,12 @@ pub enum Page {
     /// File associations and exclude patterns for search and indexing.
     Workspace,
     Keybindings,
+    /// Log file location, recent log lines and the diagnostics export.
+    Diagnostics,
 }
 
 impl Page {
-    const ALL: [Page; 9] = [
+    const ALL: [Page; 10] = [
         Page::EditorFonts,
         Page::TextEditor,
         Page::Workbench,
@@ -79,6 +81,7 @@ impl Page {
         Page::SystemIntegration,
         Page::Workspace,
         Page::Keybindings,
+        Page::Diagnostics,
     ];
 
     fn label(self) -> &'static str {
@@ -92,6 +95,7 @@ impl Page {
             Page::SystemIntegration => "System Integration",
             Page::Workspace => "Workspace & Files",
             Page::Keybindings => "Keyboard Shortcuts",
+            Page::Diagnostics => "Diagnostics & Logs",
         }
     }
 
@@ -135,7 +139,7 @@ struct State {
     offset: f32,
     sections: Vec<(Page, f32)>,
     jump: Option<Page>,
-    counts: [usize; 9],
+    counts: [usize; 10],
     total: usize,
     /// Action id whose shortcut is waiting for the next key chord.
     capture: Option<String>,
@@ -250,7 +254,7 @@ pub fn show(
 
     // Pass one while searching: count matches per category without painting
     // anything, so empty sections stay out of the rail and the list.
-    let mut counts = [0usize; 9];
+    let mut counts = [0usize; 10];
     if searching {
         let mut dry = Rows::counting(&st.query);
         let mut sink = SettingsAction::default();
@@ -301,6 +305,9 @@ pub fn show(
             &mut st.capture,
         );
         counts[8] = dry.total - mark;
+        mark = dry.total;
+        diagnostics(ui, theme, &mut dry);
+        counts[9] = dry.total - mark;
         st.counts = counts;
         st.total = dry.total;
     }
@@ -466,6 +473,10 @@ pub fn show(
                 &mut st.capture,
             );
         }
+        if shown(9) {
+            heading(ui, Page::Diagnostics);
+            diagnostics(ui, theme, &mut rows);
+        }
         ui.add_space(40.0);
     });
 
@@ -504,6 +515,19 @@ pub fn show(
     }
     ctx.data_mut(|d| d.insert_temp(state_id(), st));
     action
+}
+
+/// Diagnostics & Logs: the log file, its last lines and the export button.
+/// The section itself lives in `diagnostics_view`; this row only makes it
+/// searchable.
+fn diagnostics(ui: &mut Ui, theme: &Theme, rows: &mut Rows<'_>) {
+    if rows.hit(
+        "Diagnostics: Logs & Export",
+        "Log file location, the last 40 log lines, open the logs folder and export a diagnostics bundle (API keys and tokens are never included).",
+    ) {
+        crate::ui::diagnostics_view::show(ui, theme);
+        ui.add_space(16.0);
+    }
 }
 
 // ── Chrome ──────────────────────────────────────────────────────────────────
