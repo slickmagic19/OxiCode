@@ -1,14 +1,28 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use oxicode::app::OxiApp;
+use oxicode::cli::Launch;
 use std::sync::Arc;
 
 fn main() -> eframe::Result<()> {
-    // `OxiCode mcp` serves the API client to the IDE's agent over stdio; the
-    // same executable is the MCP server Kilo is configured to launch.
-    if std::env::args().nth(1).as_deref() == Some("mcp") {
-        oxicode::mcp::serve();
-        return Ok(());
+    // Command-line switches are answered before any window is created:
+    // `--help`/`--version` print and exit, `mcp` serves the API client to the
+    // IDE's agent over stdio, and everything else boots the editor (whose
+    // startup reads the same arguments to pick a workspace and file).
+    match oxicode::cli::parse_args(std::env::args().skip(1)) {
+        Launch::Mcp => {
+            oxicode::mcp::serve();
+            return Ok(());
+        }
+        Launch::Help => {
+            print_to_console(&oxicode::cli::help_text());
+            return Ok(());
+        }
+        Launch::Version => {
+            print_to_console(&oxicode::cli::version_text());
+            return Ok(());
+        }
+        Launch::Editor(_) => {}
     }
     let settings = oxicode::config::Settings::load();
     let (w, h) = settings
@@ -34,6 +48,25 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(OxiApp::new(cc)))),
     )
+}
+
+/// Write to stdout, joining the parent console first on Windows. The release
+/// build is a GUI-subsystem binary, so without `AttachConsole` its output
+/// would vanish when run from cmd or PowerShell.
+fn print_to_console(text: &str) {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+        }
+        // ATTACH_PARENT_PROCESS; fails harmlessly when there is no console
+        // or stdout is already redirected to a pipe or file.
+        unsafe {
+            AttachConsole(u32::MAX);
+        }
+    }
+    println!("{text}");
 }
 
 /// The brand mark from the shipped PNG, so the taskbar, alt-tab and the mark

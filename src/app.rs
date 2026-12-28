@@ -643,17 +643,30 @@ impl OxiApp {
             last_terminal_rect: egui::Rect::NOTHING,
         };
 
-        let session = if app.settings.restore_session {
+        // A path on the command line (`oxicode .`, `oxicode folder`,
+        // `oxicode file:line`) replaces whatever the last session had open;
+        // `--new` starts clean without a path. A file association launch lands
+        // here too, so the associated file opens even if a session exists.
+        let launch = match crate::cli::parse_args(std::env::args().skip(1)) {
+            crate::cli::Launch::Editor(opts) => opts,
+            _ => crate::cli::LaunchOptions::default(),
+        };
+        let from_cli = launch.target.is_some();
+        let fresh = launch.new_window || from_cli;
+        let session = if !fresh && app.settings.restore_session {
             crate::config::Session::load()
         } else {
             crate::config::Session::default()
         };
-        let restore_root = session
-            .folder
-            .as_deref()
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .or_else(|| app.settings.initial_folder());
+        let restore_root = match &launch.target {
+            Some(target) => target.workspace_root(),
+            None => session
+                .folder
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .or_else(|| app.settings.initial_folder()),
+        };
         if terminal_visible {
             let cwd = restore_root
                 .clone()
@@ -662,17 +675,18 @@ impl OxiApp {
             app.terminal.open(&cwd);
         }
         if let Some(root) = restore_root {
-            app.set_workspace(root, false);
+            app.set_workspace(root, from_cli);
             if let Some(ws) = app.workspace.clone() {
                 // The session file is written on every exit; older installs
                 // only have the tab list the settings file used to keep.
-                let session_matches = app.settings.restore_session
+                let session_matches = !fresh
+                    && app.settings.restore_session
                     && session
                         .folder
                         .as_deref()
                         .is_some_and(|folder| std::path::Path::new(folder) == ws.as_path());
                 let (files, active, cursor, split_open, split_file) =
-                    if !app.settings.restore_session {
+                    if fresh || !app.settings.restore_session {
                         (Vec::new(), None, None, false, None)
                     } else if session_matches {
                         (
@@ -725,6 +739,11 @@ impl OxiApp {
                         }
                     }
                 }
+            }
+        }
+        if let Some(crate::cli::OpenTarget::File { path, line, col }) = &launch.target {
+            if path.is_file() {
+                app.open_file(path.clone(), *line, *col);
             }
         }
         app
@@ -8400,6 +8419,23 @@ _Exported from OxiCode_
                     .map(|r| r.page.clone())
                     .unwrap_or_else(|| crate::update::releases_page(crate::update::REPO));
                 crate::update::open_url(&url);
+            }
+            if action.install_shell || action.uninstall_shell {
+                let (result, done) = if action.install_shell {
+                    (
+                        crate::shell_integration::install(),
+                        "Shell integration installed",
+                    )
+                } else {
+                    (
+                        crate::shell_integration::uninstall(),
+                        "Shell integration removed",
+                    )
+                };
+                match result {
+                    Ok(()) => self.toast(done, false),
+                    Err(e) => self.toast(format!("Shell integration: {e}"), true),
+                }
             }
             if action.sign_in || action.sign_in_again {
                 if action.sign_in_again {
