@@ -165,6 +165,8 @@ pub struct OxiApp {
     sidebar_open: bool,
     agent_open: bool,
     close_confirm: Option<usize>,
+    /// A large file waiting for the "Open anyway?" confirmation.
+    large_file_confirm: Option<PendingLargeFile>,
     pending_discard: Option<String>,
     diff_view: Option<(String, String)>,
     diff_ui: crate::ui::git_view::DiffUi,
@@ -238,6 +240,15 @@ pub struct OxiApp {
     /// The session store changed and should be flushed to disk.
     agent_store_dirty: bool,
     agent_store_saved_at: Instant,
+}
+
+/// A file past the large-file threshold, held until the person confirms.
+struct PendingLargeFile {
+    path: PathBuf,
+    line: Option<usize>,
+    col: Option<usize>,
+    preview: bool,
+    bytes: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -856,6 +867,7 @@ impl OxiApp {
             terminal: crate::ui::terminal_view::TerminalUi::new(terminal_height),
             toasts: Vec::new(),
             close_confirm: None,
+            large_file_confirm: None,
             pending_discard: None,
             diff_view: None,
             diff_ui: crate::ui::git_view::DiffUi::default(),
@@ -1738,6 +1750,11 @@ _Exported from OxiCode_
         }
         self.extra_roots = dedup.iter().skip(1).cloned().collect();
         self.workspace = Some(root.clone());
+        crate::logging::info(format!(
+            "Workspace opened: {} ({} roots)",
+            root.display(),
+            dedup.len()
+        ));
         self.open.clear();
         self.active = None;
         self.tree = TreeState::default();
@@ -2072,29 +2089,112 @@ _Exported from OxiCode_
             self.record_nav(path);
             return;
         }
+        if let Ok(meta) = std::fs::metadata(&path) {
+            match crate::fs_ops::classify_file(meta.len(), 0) {
+                crate::fs_ops::FileSizeClass::Huge => {
+                    let msg = format!(
+                        "{} is too large to open ({:.1} MB)",
+                        path.display(),
+                        meta.len() as f64 / 1_048_576.0
+                    );
+                    crate::logging::warn(&msg);
+                    self.toast(msg, true);
+                    return;
+                }
+                crate::fs_ops::FileSizeClass::Large => {
+                    self.large_file_confirm = Some(PendingLargeFile {
+                        path,
+                        line,
+                        col,
+                        preview,
+                        bytes: meta.len(),
+                    });
+                    return;
+                }
+                crate::fs_ops::FileSizeClass::Small => {}
+            }
+        }
         match fs_ops::read_text(&path) {
             Ok(text) => {
-                if let Some(root) = self.workspace.as_ref() {
-                    if let Ok(rel) = path.strip_prefix(root) {
-                        let rel = rel
-                            .to_string_lossy()
-                            .replace(std::path::MAIN_SEPARATOR, "/");
-                        self.settings.remember_file(&rel);
-                    }
+                if crate::fs_ops::needs_large_confirm(text.len() as u64, text.lines().count()) {
+                    self.large_file_confirm = Some(PendingLargeFile {
+                        path,
+                        line,
+                        col,
+                        preview,
+                        bytes: text.len() as u64,
+                    });
+                    return;
                 }
-                let buffer = Buffer::from_text(Some(path.clone()), &text);
-                let mut tab = OpenFile::new(buffer);
-                tab.preview = preview;
-                self.restore_folds(&mut tab);
-                self.place_tab(tab);
-                self.record_nav(path.clone());
-                if let Some(idx) = self.active {
-                    if let Some(line) = line {
-                        self.goto(idx, line, col.unwrap_or(1));
-                    }
-                }
+                self.open_text_tab(path, text, line, col, preview);
             }
-            Err(e) => self.toast(e, true),
+            Err(e) => {
+                crate::logging::warn(format!("Open failed: {e}"));
+                self.toast(e, true);
+            }
+        }
+    }
+
+    /// Mount a file that has already been read into a new tab. Files past
+    /// the 500 KB highlight cap open as plain text so the highlighter, ghost
+    /// text and language-server document sync all stay off for them.
+    fn open_text_tab(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        line: Option<usize>,
+        col: Option<usize>,
+        preview: bool,
+    ) {
+        if let Some(root) = self.workspace.as_ref() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel = rel
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                self.settings.remember_file(&rel);
+            }
+        }
+        let skip = crate::fs_ops::skip_highlighting(text.len());
+        let mut buffer = Buffer::from_text(Some(path.clone()), &text);
+        if skip {
+            buffer.lang = crate::lang::Lang::Plain;
+            crate::logging::info(format!(
+                "Opened large file {} ({} KB): highlighting, ghost text and LSP off",
+                path.display(),
+                text.len() / 1024
+            ));
+        }
+        let mut tab = OpenFile::new(buffer);
+        tab.preview = preview;
+        self.restore_folds(&mut tab);
+        self.place_tab(tab);
+        self.record_nav(path.clone());
+        if let Some(idx) = self.active {
+            if let Some(line) = line {
+                self.goto(idx, line, col.unwrap_or(1));
+            }
+        }
+    }
+
+    /// Read and open a large file the person explicitly confirmed.
+    fn open_large_file(&mut self, pending: PendingLargeFile) {
+        crate::logging::info(format!(
+            "Opening large file {} by request ({:.1} MB)",
+            pending.path.display(),
+            pending.bytes as f64 / 1_048_576.0
+        ));
+        match fs_ops::read_text(&pending.path) {
+            Ok(text) => self.open_text_tab(
+                pending.path,
+                text,
+                pending.line,
+                pending.col,
+                pending.preview,
+            ),
+            Err(e) => {
+                crate::logging::warn(format!("Large file open failed: {e}"));
+                self.toast(e, true);
+            }
         }
     }
 
@@ -2394,6 +2494,7 @@ _Exported from OxiCode_
                 true
             }
             Err(e) => {
+                crate::logging::warn(format!("Save failed for {}: {e}", path.display()));
                 self.toast(format!("Save failed: {e}"), true);
                 false
             }
@@ -4877,6 +4978,9 @@ _Exported from OxiCode_
             self.toast("Save your changes before closing the folder", true);
             return;
         }
+        if let Some(root) = self.workspace.clone() {
+            crate::logging::info(format!("Workspace closed: {}", root.display()));
+        }
         self.open.clear();
         self.active = None;
         if let Some(pane) = self.second.as_mut() {
@@ -7132,7 +7236,10 @@ _Exported from OxiCode_
                 return;
             }
         };
-        let buffer = Buffer::from_text(Some(path), &text);
+        let mut buffer = Buffer::from_text(Some(path), &text);
+        if crate::fs_ops::skip_highlighting(text.len()) {
+            buffer.lang = crate::lang::Lang::Plain;
+        }
         let mut tab = OpenFile::new(buffer);
         self.restore_folds(&mut tab);
         if self.second.is_none() {
@@ -8077,6 +8184,14 @@ _Exported from OxiCode_
     }
 
     fn lsp_prepare(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if self
+            .open
+            .iter()
+            .find(|f| f.buffer.path.as_deref() == Some(path))
+            .is_some_and(|f| crate::fs_ops::skip_highlighting(f.buffer.text().len()))
+        {
+            return Err("Language features are off for large files".into());
+        }
         let root = self.lsp_root_for(path);
         let result = self.lsp.ensure(&root, path);
         self.sync_lsp_documents();
@@ -8090,6 +8205,13 @@ _Exported from OxiCode_
         let Some(path) = self.open.get(idx).and_then(|f| f.buffer.path.clone()) else {
             return;
         };
+        let large = self
+            .open
+            .get(idx)
+            .is_some_and(|f| crate::fs_ops::skip_highlighting(f.buffer.text().len()));
+        if large {
+            return;
+        }
         let root = self.lsp_root_for(&path);
         if let Err(message) = self.lsp.ensure(&root, &path) {
             if crate::lsp::language_for_path(&path).is_some()
@@ -8105,7 +8227,13 @@ _Exported from OxiCode_
         let files: Vec<(PathBuf, String)> = self
             .open
             .iter()
-            .filter_map(|f| f.buffer.path.as_ref().map(|p| (p.clone(), f.buffer.text())))
+            .filter_map(|f| {
+                f.buffer
+                    .path
+                    .as_ref()
+                    .map(|p| (p.clone(), f.buffer.text()))
+            })
+            .filter(|(_, text)| !crate::fs_ops::skip_highlighting(text.len()))
             .collect();
         for (path, text) in files {
             if crate::lsp::language_for_path(&path)
@@ -9695,6 +9823,85 @@ _Exported from OxiCode_
         }
     }
 
+    fn large_file_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.large_file_confirm.take() else {
+            return;
+        };
+        let name = pending
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+        let prompt = crate::fs_ops::large_file_prompt(pending.bytes);
+        let mut decided: Option<bool> = None;
+        let screen = ctx.content_rect();
+        egui::Area::new(Id::unique("large-file-scrim"))
+            .order(Order::Foreground)
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(130));
+            });
+        egui::Area::new(Id::unique("large-file-modal"))
+            .order(crate::ui::MODAL_ORDER)
+            .fixed_pos(screen.center() - vec2(230.0, 80.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::active().surface)
+                    .stroke(Stroke::new(1.0, theme::active().border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .inner_margin(Margin::same(space::XL as i8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 18],
+                        blur: 48,
+                        spread: 0,
+                        color: Color32::from_black_alpha(200),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(460.0);
+                        ui.label(
+                            RichText::new(format!("Open {name}?"))
+                                .font(theme::ui_medium(14.0))
+                                .color(theme::active().text),
+                        );
+                        ui.add_space(space::XS);
+                        ui.label(
+                            RichText::new(prompt)
+                                .size(12.5)
+                                .color(theme::active().text_dim),
+                        );
+                        ui.add_space(space::S);
+                        ui.label(
+                            RichText::new(
+                                "Opening it may be slow while it loads. Files over 500 KB open without syntax highlighting, ghost text or language-server features.",
+                            )
+                            .size(11.5)
+                            .color(theme::active().text_faint),
+                        );
+                        ui.add_space(space::XL);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = space::M;
+                            if crate::ui::primary_button(ui, "Open anyway", None, theme::active())
+                                .clicked()
+                            {
+                                decided = Some(true);
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if crate::ui::ghost_button(ui, "Cancel", theme::active()).clicked() {
+                                    decided = Some(false);
+                                }
+                            });
+                        });
+                    });
+            });
+        match decided {
+            Some(true) => self.open_large_file(pending),
+            Some(false) => {}
+            None => self.large_file_confirm = Some(pending),
+        }
+    }
+
     fn toasts(&mut self, ctx: &egui::Context) {
         self.toasts.retain(|t| t.at.elapsed() < t.ttl());
         if self.toasts.is_empty() {
@@ -10456,6 +10663,7 @@ impl eframe::App for OxiApp {
             }
         }
         self.modals(&ctx);
+        self.large_file_modal(&ctx);
         if (self.pending_discard.is_some() || self.diff_view.is_some())
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {

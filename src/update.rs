@@ -644,6 +644,11 @@ impl Updater {
             changed = true;
             match msg {
                 Msg::Checked(Ok(Some(release))) => {
+                    crate::logging::info(format!(
+                        "Update available: {} (running {})",
+                        release.version,
+                        current_version()
+                    ));
                     self.phase = Phase::Available;
                     self.note = String::new();
                     self.release = Some(release);
@@ -653,6 +658,7 @@ impl Updater {
                     self.note = format!("Version {} is the latest", current_version());
                 }
                 Msg::Checked(Err(err)) => {
+                    crate::logging::warn(format!("Update check failed: {err}"));
                     self.phase = Phase::Failed;
                     self.note = err;
                 }
@@ -663,6 +669,7 @@ impl Updater {
                     }
                 }
                 Msg::Downloaded(Ok(path)) => {
+                    crate::logging::info(format!("Update downloaded: {}", path.display()));
                     self.staged = Some(path);
                     self.phase = Phase::Ready;
                     self.progress = 1.0;
@@ -672,14 +679,17 @@ impl Updater {
                     }
                 }
                 Msg::Installed(Ok(())) => {
+                    crate::logging::info("Update installed; restarting into the new build");
                     self.handoff = true;
                     self.note = "Restarting into the new build".into();
                 }
                 Msg::Installed(Err(err)) => {
+                    crate::logging::warn(format!("Update install failed: {err}"));
                     self.phase = Phase::Failed;
                     self.note = err;
                 }
                 Msg::Downloaded(Err(err)) => {
+                    crate::logging::warn(format!("Update download failed: {err}"));
                     self.phase = Phase::Failed;
                     self.note = err;
                 }

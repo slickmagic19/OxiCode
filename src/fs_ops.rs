@@ -6,6 +6,51 @@ pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_SEARCH_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_INDEX_FILES: usize = 25_000;
 
+/// Opening a file past this size or line count asks for confirmation first.
+pub const LARGE_FILE_BYTES: u64 = 1_500_000;
+pub const LARGE_FILE_LINES: usize = 100_000;
+/// Files past this size open without syntax highlighting, ghost text or LSP.
+pub const HIGHLIGHT_CAP_BYTES: usize = 500_000;
+
+/// How an open request should treat a file of this size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileSizeClass {
+    /// Ordinary file: load immediately.
+    Small,
+    /// Big enough to slow the editor: ask before loading.
+    Large,
+    /// Past the hard read limit: refuse.
+    Huge,
+}
+
+pub fn classify_file(bytes: u64, lines: usize) -> FileSizeClass {
+    if bytes > MAX_READ_BYTES {
+        FileSizeClass::Huge
+    } else if bytes > LARGE_FILE_BYTES || lines > LARGE_FILE_LINES {
+        FileSizeClass::Large
+    } else {
+        FileSizeClass::Small
+    }
+}
+
+pub fn needs_large_confirm(bytes: u64, lines: usize) -> bool {
+    classify_file(bytes, lines) == FileSizeClass::Large
+}
+
+/// Confirmation text shown before a large file is opened.
+pub fn large_file_prompt(bytes: u64) -> String {
+    format!(
+        "This file is large ({:.1} MB). Open anyway?",
+        bytes as f64 / 1_048_576.0
+    )
+}
+
+/// Large opened files skip editor language features (syntax colours, ghost
+/// text and LSP document sync).
+pub fn skip_highlighting(bytes: usize) -> bool {
+    bytes > HIGHLIGHT_CAP_BYTES
+}
+
 pub const IGNORED_DIRS: &[&str] = &[
     ".git",
     ".hg",
@@ -1558,5 +1603,52 @@ mod fs_menu_tests {
             "deep"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod large_file_tests {
+    use super::*;
+
+    #[test]
+    fn classifies_small_large_and_huge_files() {
+        assert_eq!(classify_file(1024, 10), FileSizeClass::Small);
+        assert_eq!(
+            classify_file(LARGE_FILE_BYTES, LARGE_FILE_LINES),
+            FileSizeClass::Small
+        );
+        // Just past 1.5 MB asks for confirmation.
+        assert_eq!(
+            classify_file(LARGE_FILE_BYTES + 1, 10),
+            FileSizeClass::Large
+        );
+        assert_eq!(classify_file(2_000_000, 100), FileSizeClass::Large);
+        // A compact file with more than 100k short lines is large too.
+        assert_eq!(
+            classify_file(300_000, LARGE_FILE_LINES + 1),
+            FileSizeClass::Large
+        );
+        // Past the hard 8 MB read limit is refused outright.
+        assert_eq!(classify_file(MAX_READ_BYTES + 1, 10), FileSizeClass::Huge);
+        assert_eq!(classify_file(9_000_000, 0), FileSizeClass::Huge);
+    }
+
+    #[test]
+    fn confirmation_helpers_and_prompt_text() {
+        assert!(!needs_large_confirm(500_000, 1_000));
+        assert!(needs_large_confirm(1_600_000, 1_000));
+        assert!(needs_large_confirm(10_000, 100_001));
+        assert!(!needs_large_confirm(MAX_READ_BYTES + 1, 0));
+        let prompt = large_file_prompt(3 * 1024 * 1024);
+        assert_eq!(prompt, "This file is large (3.0 MB). Open anyway?");
+    }
+
+    #[test]
+    fn highlight_cap_is_500_kb() {
+        assert_eq!(HIGHLIGHT_CAP_BYTES, 500_000);
+        assert!(!skip_highlighting(500_000));
+        assert!(skip_highlighting(500_001));
+        assert!(skip_highlighting(2_000_000));
+        assert!(!skip_highlighting(0));
     }
 }
