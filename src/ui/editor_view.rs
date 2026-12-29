@@ -1,7 +1,7 @@
 use crate::editor::{Buffer, Move, Pos};
 use crate::highlight::{Highlighter, Span};
 use crate::icons::Icon;
-use crate::theme::{self, Theme};
+use crate::theme::{self, space, Theme};
 use egui::{
     pos2, vec2, Color32, CornerRadius, CursorIcon, Event, FontId, Key, Margin, PointerButton, Rect,
     RichText, Sense, Stroke, Ui,
@@ -18,6 +18,8 @@ pub struct OpenFile {
     /// Preview tabs are replaced by the next single-clicked file, until the
     /// person edits them or opens them deliberately.
     pub preview: bool,
+    /// Pinned tabs sort to the left and survive Close Others and Close All.
+    pub pinned: bool,
     spans: Vec<Vec<Span>>,
     spans_rev: u64,
     pub view: ViewState,
@@ -34,6 +36,200 @@ pub fn place_tab(open: &mut Vec<OpenFile>, active: &mut Option<usize>, tab: Open
     }
     open.push(tab);
     *active = Some(open.len() - 1);
+}
+
+/// Reorder the strip so pinned tabs sit left-most, keeping each group's
+/// relative order; `active` follows the tab it pointed at.
+pub fn sort_pins(open: &mut Vec<OpenFile>, active: &mut Option<usize>) {
+    let n = open.len();
+    let order: Vec<usize> = (0..n)
+        .filter(|&i| open[i].pinned)
+        .chain((0..n).filter(|&i| !open[i].pinned))
+        .collect();
+    if order.iter().enumerate().all(|(new, &old)| new == old) {
+        return;
+    }
+    let mut old: Vec<Option<OpenFile>> = open.drain(..).map(Some).collect();
+    for i in order.iter() {
+        if let Some(tab) = old[*i].take() {
+            open.push(tab);
+        }
+    }
+    if let Some(a) = active.as_mut() {
+        if let Some(pos) = order.iter().position(|&from| from == *a) {
+            *a = pos;
+        }
+    }
+}
+
+/// Pin or unpin tab `idx`; pinning also promotes a preview tab and the tab
+/// moves into the pinned group at the left edge of the strip.
+pub fn set_pinned(open: &mut Vec<OpenFile>, active: &mut Option<usize>, idx: usize, pinned: bool) {
+    if let Some(tab) = open.get_mut(idx) {
+        tab.pinned = pinned;
+        if pinned {
+            tab.preview = false;
+        }
+    }
+    sort_pins(open, active);
+}
+
+/// Close Others keeps the clicked tab plus every pinned tab.
+pub fn close_others_keeps(open: &[OpenFile], keep: usize, idx: usize) -> bool {
+    idx == keep || open.get(idx).is_some_and(|f| f.pinned)
+}
+
+/// Close All closes unpinned tabs; pinned ones stay until closed explicitly.
+pub fn close_all_closes(tab: &OpenFile) -> bool {
+    !tab.pinned
+}
+
+/// A preview tab becomes permanent once its buffer holds unsaved edits.
+pub fn promote_dirty(open: &mut [OpenFile]) {
+    for file in open {
+        if file.preview && file.buffer.dirty {
+            file.preview = false;
+        }
+    }
+}
+
+/// A closed tab kept for Ctrl+Shift+T: its file, caret and scroll offset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClosedTab {
+    pub path: std::path::PathBuf,
+    pub line: usize,
+    pub col: usize,
+    pub scroll: f32,
+}
+
+impl ClosedTab {
+    pub fn from_tab(tab: &OpenFile) -> Option<Self> {
+        let path = tab.buffer.path.clone()?;
+        Some(Self {
+            path,
+            line: tab.buffer.cursor.line,
+            col: tab.buffer.cursor.col,
+            scroll: tab.view.scroll_y,
+        })
+    }
+}
+
+/// Bounded stack of recently closed tabs; the newest close reopens first.
+#[derive(Default, Clone, Debug)]
+pub struct ClosedTabs {
+    stack: Vec<ClosedTab>,
+}
+
+/// How many closed tabs are kept for Reopen Closed Tab.
+pub const CLOSED_TAB_LIMIT: usize = 15;
+
+impl ClosedTabs {
+    pub fn push(&mut self, tab: ClosedTab) {
+        self.stack.push(tab);
+        if self.stack.len() > CLOSED_TAB_LIMIT {
+            self.stack.remove(0);
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<ClosedTab> {
+        self.stack.pop()
+    }
+
+    pub fn len(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    /// Point stacked entries at the new path after a rename or move.
+    pub fn remap(&mut self, from: &std::path::Path, to: &std::path::Path) {
+        for tab in &mut self.stack {
+            if let Some(updated) = crate::fs_ops::remap_path(&tab.path, from, to) {
+                tab.path = updated;
+            }
+        }
+    }
+}
+
+/// A small pushpin glyph for a pinned tab's title bar.
+pub fn paint_pin(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let head = Rect::from_center_size(center + vec2(-1.0, -2.5), vec2(7.0, 4.5));
+    painter.rect_filled(head, CornerRadius::same(1), color);
+    painter.line_segment(
+        [center + vec2(-3.5, 0.5), center + vec2(3.5, 0.5)],
+        Stroke::new(1.6, color),
+    );
+    painter.line_segment(
+        [center + vec2(0.0, 0.5), center + vec2(0.0, 4.5)],
+        Stroke::new(1.4, color),
+    );
+}
+
+/// Slot width of a tab title: the design width plus room for the pin glyph.
+pub fn tab_slot_width(file: &OpenFile, name: &str) -> f32 {
+    crate::design::tab_width(name) + if file.pinned { 13.0 } else { 0.0 }
+}
+
+/// Paint one tab's file icon, pin glyph and title inside `rect`. The close
+/// control stays with the caller; preview titles are drawn italic.
+pub fn paint_tab(ui: &mut Ui, rect: Rect, file: &OpenFile, active: bool, name: &str) {
+    let t = theme::active();
+    let icon = file
+        .buffer
+        .path
+        .as_ref()
+        .map(|p| crate::file_icons::for_path(p))
+        .unwrap_or_else(|| crate::file_icons::FileIcon {
+            icon: Icon::File,
+            color: t.text_faint,
+        });
+    let icon_color = crate::file_icons::tab_icon_color(icon, active);
+    crate::icons::paint(
+        ui.painter(),
+        Rect::from_min_size(rect.min + vec2(space::M, 12.0), vec2(14.0, 14.0)),
+        icon.icon,
+        icon_color,
+        1.1,
+    );
+    let pin_width = if file.pinned {
+        paint_pin(
+            ui.painter(),
+            pos2(rect.right() - 30.0, rect.center().y),
+            if active { t.accent } else { t.text_dim },
+        );
+        13.0
+    } else {
+        0.0
+    };
+    let label = crate::design::ellipsize(name, rect.width() - 56.0 - pin_width, 6.8);
+    let font = if active {
+        theme::ui_medium(12.5)
+    } else {
+        theme::ui_font(12.5)
+    };
+    let color = if active { t.text } else { t.text_dim };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &label,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color,
+            italics: file.preview,
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        pos2(
+            rect.left() + space::M + 19.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        color,
+    );
 }
 
 /// Collapsed regions, keyed by the line that opens them.
@@ -641,6 +837,7 @@ impl OpenFile {
             buffer,
             image: None,
             preview: false,
+            pinned: false,
             spans: Vec::new(),
             spans_rev: 0,
             view: ViewState::default(),
