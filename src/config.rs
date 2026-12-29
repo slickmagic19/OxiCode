@@ -89,6 +89,8 @@ pub struct Settings {
     /// Shell profile id for new terminal sessions (`pwsh`, `powershell`,
     /// `cmd`, `bash`, `zsh`, `fish`, `wsl`); `None` picks the platform default.
     pub terminal_shell: Option<String>,
+    /// Running a task again reuses its terminal tab instead of opening another.
+    pub reuse_task_terminals: bool,
     pub open_files: Vec<String>,
     pub active_file: Option<String>,
     /// Collapsed regions per workspace-relative path, so folds come back with
@@ -263,6 +265,8 @@ fn workspace_owned(key: &str) -> bool {
             | "caret"
             | "terminal_height"
             | "terminal_visible"
+            | "terminal_shell"
+            | "reuse_task_terminals"
             | "auto_check_updates"
             | "restore_session"
             | "keybindings"
@@ -519,6 +523,7 @@ impl Default for Settings {
             terminal_height: 190.0,
             terminal_visible: true,
             terminal_shell: None,
+            reuse_task_terminals: true,
             open_files: Vec::new(),
             active_file: None,
             folded: std::collections::BTreeMap::new(),

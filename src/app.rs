@@ -1574,8 +1574,13 @@ impl OxiApp {
             }
             _ => root,
         };
-        if self.terminal.open_task(&cwd, &task.label, &task.command) {
+        let reuse = self.settings.reuse_task_terminals;
+        if self
+            .terminal
+            .open_task_reuse(&cwd, &task.label, &task.command, reuse)
+        {
             self.settings.terminal_visible = true;
+            self.terminal.poll_tasks();
         } else {
             self.toast("Could not start a shell for the task", true);
         }
@@ -8682,6 +8687,7 @@ _Exported from OxiCode_
             self.problems.clone(),
             self.lsp_problems.clone(),
             self.lint_problems.clone(),
+            self.terminal.task_problems(),
         ])
     }
 
@@ -10991,6 +10997,10 @@ impl eframe::App for OxiApp {
         }
         self.poll_lsp(&ctx);
         self.poll_debug(&ctx);
+        self.terminal.poll_tasks();
+        if self.terminal.has_running_task() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
         if self.tests_open && self.workspace.is_some() && self.test_tree_root != self.workspace {
             self.refresh_test_tree();
         }
@@ -11192,6 +11202,10 @@ impl eframe::App for OxiApp {
                 }
                 if outcome.run_task {
                     self.open_task_palette();
+                }
+                if outcome.show_problems {
+                    self.problems_open = true;
+                    self.diag_pending = true;
                 }
                 if outcome.toggle_size {
                     self.terminal.height = if self.terminal.height > 300.0 {

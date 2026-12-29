@@ -1,6 +1,7 @@
 //! Workspace task discovery for the Run Task picker: Cargo, npm scripts and
 //! Makefile targets found at the folder root.
 
+use crate::terminal::ShellProfile;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +47,36 @@ impl Task {
             cwd: None,
         }
     }
+}
+
+/// The program and arguments that run `command` as a one-shot process in the
+/// given shell profile (so the task's exit code is observable).
+pub fn task_invocation(shell: &ShellProfile, command: &str) -> (String, Vec<String>) {
+    let program = shell.program.clone();
+    if let Some(pos) = shell.args.iter().position(|a| a == "-Command") {
+        let mut args: Vec<String> = shell.args[..=pos].to_vec();
+        args.push(command.to_string());
+        return (program, args);
+    }
+    if shell
+        .args
+        .iter()
+        .any(|a| a == "/Q" || a == "/C" || a == "/K")
+    {
+        return (program, vec!["/C".to_string(), command.to_string()]);
+    }
+    if shell.id == "wsl" {
+        return (
+            program,
+            vec![
+                "-e".to_string(),
+                "bash".to_string(),
+                "-c".to_string(),
+                command.to_string(),
+            ],
+        );
+    }
+    (program, vec!["-c".to_string(), command.to_string()])
 }
 
 /// Every task discoverable at `root`, in Cargo, npm, Make, tasks.json order.
@@ -431,5 +462,37 @@ mod tests {
             root.join(".oxicode").join("tasks.json")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_invocation_matches_each_shell_flavour() {
+        let profile = |id: &str, program: &str, args: &[&str]| ShellProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            program: program.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        };
+        let (program, args) = task_invocation(
+            &profile(
+                "powershell",
+                "powershell.exe",
+                &["-NoLogo", "-NoProfile", "-Command", "-"],
+            ),
+            "cargo test",
+        );
+        assert_eq!(program, "powershell.exe");
+        assert_eq!(
+            args,
+            vec!["-NoLogo", "-NoProfile", "-Command", "cargo test"]
+        );
+
+        let (_, args) = task_invocation(&profile("cmd", "cmd.exe", &["/Q"]), "npm run build");
+        assert_eq!(args, vec!["/C", "npm run build"]);
+
+        let (_, args) = task_invocation(&profile("bash", "bash", &["--login", "-i"]), "make");
+        assert_eq!(args, vec!["-c", "make"]);
+
+        let (_, args) = task_invocation(&profile("wsl", "wsl", &["-e", "bash", "-i"]), "ls");
+        assert_eq!(args, vec!["-e", "bash", "-c", "ls"]);
     }
 }
