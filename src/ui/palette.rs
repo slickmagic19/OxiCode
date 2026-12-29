@@ -81,6 +81,8 @@ pub enum Command {
     DebugStop,
     ToggleBreakpoint,
     ManagePromptTemplates,
+    SettingsJson,
+    WorkspaceSettingsJson,
 }
 
 pub struct PaletteState {
@@ -167,6 +169,13 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Refresh Agent", Command::RefreshAgent, ""),
         ("Restart Kilo Kernel", Command::RestartAgent, ""),
         ("Open Settings", Command::Settings, "Ctrl+,"),
+        ("Open Settings (UI)", Command::Settings, "Ctrl+,"),
+        ("Open Settings (JSON)", Command::SettingsJson, ""),
+        (
+            "Open Workspace Settings (JSON)",
+            Command::WorkspaceSettingsJson,
+            "",
+        ),
         ("Open Trash…", Command::OpenTrash, ""),
         ("File History…", Command::FileHistory, ""),
         (
