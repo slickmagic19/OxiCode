@@ -699,7 +699,7 @@ mod tests {
             "let x = 1;"
         );
         assert_eq!(
-            text_in_range(&buf, Pos::new(0, 10), Pos::new(2, 5)),
+            text_in_range(&buf, Pos::new(0, 11), Pos::new(2, 5)),
             "\n    let x = 1;\n    x"
         );
     }
@@ -724,7 +724,12 @@ mod tests {
         let mut buf = buffer("a.txt", "  hello_world  \n");
         buf.set_cursor(Pos::new(0, 6), false);
         let (start, end) = edit_range(&buf).unwrap();
-        assert_eq!(text_in_range(&buf, start, end), "hello_world");
+        assert_eq!(
+            (start, end),
+            (Pos::new(0, 0), Pos::new(0, 15)),
+            "a line with content targets the whole line"
+        );
+        assert_eq!(text_in_range(&buf, start, end), "  hello_world  ");
     }
 
     #[test]

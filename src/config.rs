@@ -323,7 +323,6 @@ fn workspace_owned(key: &str) -> bool {
             | "caret"
             | "terminal_height"
             | "terminal_visible"
-            | "terminal_shell"
             | "reuse_task_terminals"
             | "terminal_position"
             | "terminal_integration"
