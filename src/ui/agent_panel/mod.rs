@@ -849,19 +849,7 @@ pub fn show(
     );
     let mut head_ui = child_ui(ui, header_rect);
     sessions::header(&mut head_ui, data, state, theme, prefs, &mut actions);
-    let mut top = header_rect.bottom();
-
-    // Active conversation's token/cost line (single pane; split panes carry
-    // their own line in the pane header).
-    if !state.split {
-        let strip = egui::Rect::from_min_max(
-            egui::pos2(avail.left(), top),
-            egui::pos2(avail.right(), top + sessions::USAGE_H),
-        );
-        let mut strip_ui = child_ui(ui, strip);
-        sessions::usage_strip(&mut strip_ui, data, state, theme);
-        top = strip.bottom();
-    }
+    let top = header_rect.bottom();
 
     // The chatbox spans the full panel width; chats live in the header popup.
     let content = egui::Rect::from_min_max(egui::pos2(avail.left(), top), avail.max);

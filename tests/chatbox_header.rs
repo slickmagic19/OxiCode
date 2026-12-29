@@ -27,6 +27,14 @@ fn message(role: &str, text: &str) -> Message {
     .expect("message json")
 }
 
+fn message_with_usage(role: &str, text: &str, input: u64, output: u64) -> Message {
+    serde_json::from_value(serde_json::json!({
+        "info": {"role": role, "tokens": {"input": input, "output": output}, "cost": 0.0},
+        "parts": [{"type": "text", "text": text}],
+    }))
+    .expect("message json")
+}
+
 fn sample_data() -> AgentData {
     let server: Vec<SessionInfo> = serde_json::from_value(serde_json::json!([
         {"id": "ses_a", "title": "Fix parser bug", "time": {"created": 1798441000000u64, "updated": 1798444200000u64}},
@@ -39,7 +47,12 @@ fn sample_data() -> AgentData {
         "ses_a",
         &[
             message("user", "Why does the parser choke on tabs?"),
-            message("assistant", "The tokenizer treats tabs as spaces."),
+            message_with_usage(
+                "assistant",
+                "The tokenizer treats tabs as spaces.",
+                30500,
+                11,
+            ),
         ],
         None,
         1798444400000,
@@ -83,9 +96,20 @@ fn context() -> Context {
 }
 
 fn run(ctx: &Context, events: Vec<Event>, data: &AgentData, state: &mut AgentUi) -> Frame {
-    let panel = Rect::from_min_size(pos2(SIZE.x - PANEL_W, 0.0), vec2(PANEL_W, SIZE.y));
+    run_sized(ctx, SIZE.x, SIZE.y, events, data, state)
+}
+
+fn run_sized(
+    ctx: &Context,
+    width: f32,
+    height: f32,
+    events: Vec<Event>,
+    data: &AgentData,
+    state: &mut AgentUi,
+) -> Frame {
+    let panel = Rect::from_min_size(pos2(width - PANEL_W, 0.0), vec2(PANEL_W, height));
     let input = RawInput {
-        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), SIZE)),
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height))),
         events,
         focused: true,
         ..Default::default()
@@ -321,4 +345,61 @@ fn pane_b_keeps_its_own_popups_in_split_view() {
         all.iter().any(|t| t == "Pane B template"),
         "pane B's templates popup renders its own list: {all:?}"
     );
+}
+
+#[test]
+fn usage_strip_is_not_painted_at_rest() {
+    for (w, h) in [(1280.0, 720.0), (1000.0, 620.0)] {
+        let ctx = context();
+        let data = sample_data();
+        let mut state = AgentUi::new();
+        for _ in 0..3 {
+            run_sized(&ctx, w, h, Vec::new(), &data, &mut state);
+        }
+        let frame = run_sized(&ctx, w, h, Vec::new(), &data, &mut state);
+        let painted = texts(&frame.output);
+        let labels: Vec<String> = painted.iter().map(|(t, _)| t.clone()).collect();
+        assert!(
+            !labels.iter().any(|t| t.contains(" in / ")),
+            "usage strip must not be painted at {w}x{h}: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|t| t.contains("No token usage recorded")),
+            "no usage placeholder at {w}x{h}: {labels:?}"
+        );
+        let (_, msg_rect) = painted
+            .iter()
+            .find(|(t, _)| t.contains("Why does the parser choke on tabs?"))
+            .unwrap_or_else(|| panic!("first message painted at {w}x{h}: {labels:?}"));
+        assert!(
+            msg_rect.top() < 124.0,
+            "transcript starts right under the header (no 20px strip) at {w}x{h}: top {}",
+            msg_rect.top()
+        );
+    }
+}
+
+#[test]
+fn split_panes_paint_no_usage_line_at_rest() {
+    for (w, h) in [(1280.0, 720.0), (1000.0, 620.0)] {
+        let ctx = context();
+        let data = sample_data();
+        let mut state = AgentUi::new();
+        state.split = true;
+        state.focused_pane = 0;
+        state.pane_sessions = [Some("ses_a".into()), Some("ses_b".into())];
+        for _ in 0..3 {
+            run_sized(&ctx, w, h, Vec::new(), &data, &mut state);
+        }
+        let frame = run_sized(&ctx, w, h, Vec::new(), &data, &mut state);
+        let labels: Vec<String> = texts(&frame.output).into_iter().map(|(t, _)| t).collect();
+        assert!(
+            !labels.iter().any(|t| t.contains(" in / ")),
+            "split pane headers paint no usage line at {w}x{h}: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|t| t.contains("No token usage recorded")),
+            "no usage placeholder in split view at {w}x{h}: {labels:?}"
+        );
+    }
 }

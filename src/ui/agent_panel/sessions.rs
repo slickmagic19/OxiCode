@@ -5,7 +5,7 @@
 
 use super::style;
 use super::{session_label, AgentAction, AgentData, AgentUi, UndoDelete};
-use crate::agent::sessions::{session_items, SessionListItem, SessionUsage};
+use crate::agent::sessions::{session_items, SessionListItem};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Theme};
 use egui::{
@@ -14,8 +14,7 @@ use egui::{
 };
 
 pub const HEADER_H: f32 = 34.0;
-pub const USAGE_H: f32 = 20.0;
-pub const PANE_HEADER_H: f32 = 44.0;
+pub const PANE_HEADER_H: f32 = 28.0;
 pub const ROW_H: f32 = 54.0;
 const UNDO_H: f32 = 30.0;
 const POPUP_W: f32 = 360.0;
@@ -25,22 +24,6 @@ pub fn child_ui(ui: &mut Ui, rect: Rect, layout: Layout) -> Ui {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
     child.set_clip_rect(rect);
     child
-}
-
-/// Compact usage summary for a chat header line.
-pub fn usage_line(usage: &SessionUsage, messages: usize) -> String {
-    if usage.is_empty() {
-        return String::new();
-    }
-    let mut out = usage.label();
-    if messages > 0 {
-        out.push_str(&format!(
-            " · {} {}",
-            messages,
-            if messages == 1 { "message" } else { "messages" }
-        ));
-    }
-    out
 }
 
 /// Timestamp of the active conversation's last update, empty when unknown.
@@ -549,44 +532,8 @@ fn templates_popup(
     }
 }
 
-/// Active conversation's token/cost line below the header (single pane).
-pub fn usage_strip(ui: &mut Ui, data: &AgentData, state: &mut AgentUi, theme: &Theme) {
-    let rect = ui.max_rect();
-    ui.painter()
-        .rect_filled(rect, CornerRadius::ZERO, theme.panel);
-    let id = state.pane_sessions[0]
-        .clone()
-        .or_else(|| data.active.clone());
-    let usage = data.session_usage(id.as_deref());
-    let count = data.session_message_count(id.as_deref());
-    let text = if usage.is_empty() {
-        "No token usage recorded".to_string()
-    } else {
-        usage_line(&usage, count)
-    };
-    let color = if usage.is_empty() {
-        theme.text_faint
-    } else {
-        theme.text_dim
-    };
-    ui.painter().text(
-        Pos2::new(rect.left() + 14.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        crate::design::ellipsize(&text, rect.width() - 24.0, 5.8),
-        theme::ui_font(10.8),
-        color,
-    );
-    ui.painter().line_segment(
-        [
-            Pos2::new(rect.left(), rect.bottom() - 0.5),
-            Pos2::new(rect.right(), rect.bottom() - 0.5),
-        ],
-        Stroke::new(1.0, theme.border_soft),
-    );
-}
-
 /// Split-pane header: focus badge, per-pane session picker, its own Chats
-/// and Templates popup buttons, and the pane's usage line.
+/// and Templates popup buttons.
 pub fn pane_header(
     ui: &mut Ui,
     data: &AgentData,
@@ -712,26 +659,6 @@ pub fn pane_header(
         }
         chats_anchor = Some(chats.rect);
     });
-
-    // Usage line for this pane's conversation.
-    let usage = data.session_usage(data.active.as_deref());
-    let count = data.session_message_count(data.active.as_deref());
-    let line = if usage.is_empty() {
-        "No token usage recorded".to_string()
-    } else {
-        usage_line(&usage, count)
-    };
-    ui.painter().text(
-        Pos2::new(rect.left() + 8.0, rect.top() + 35.0),
-        Align2::LEFT_CENTER,
-        crate::design::ellipsize(&line, rect.width() - 16.0, 5.8),
-        theme::ui_font(10.5),
-        if usage.is_empty() {
-            theme.text_faint
-        } else {
-            theme.text_dim
-        },
-    );
 
     let ctx = ui.ctx().clone();
     if state.templates_popup_open {
