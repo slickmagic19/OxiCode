@@ -11,6 +11,8 @@ pub struct ProblemsOutput {
     pub close: bool,
     pub jump: Option<(std::path::PathBuf, usize, usize)>,
     pub rerun: bool,
+    /// Index into the problems list whose row asked for "Fix this diagnostic".
+    pub fix: Option<usize>,
 }
 
 pub fn show(
@@ -24,6 +26,7 @@ pub fn show(
         close: false,
         jump: None,
         rerun: false,
+        fix: None,
     };
     let head = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 30.0));
     ui.allocate_rect(head, Sense::hover());
@@ -131,7 +134,7 @@ pub fn show(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let mut last_file: Option<std::path::PathBuf> = None;
-            for problem in problems {
+            for (index, problem) in problems.iter().enumerate() {
                 if last_file.as_deref() != Some(problem.path.as_path()) {
                     last_file = Some(problem.path.clone());
                     let (head_rect, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
@@ -200,7 +203,41 @@ pub fn show(
                     theme::mono_font(10.5),
                     theme.text_faint,
                 );
-                if resp.clicked() {
+                // Hover action: a Fix pill just left of the position label.
+                // Enter on a hovered row does the same.
+                let mut fix_clicked = false;
+                if resp.hovered() {
+                    let chip = Rect::from_min_size(
+                        pos2(rect.right() - 92.0, rect.center().y - 9.0),
+                        vec2(40.0, 18.0),
+                    );
+                    let chip_hit = ui.interact(
+                        chip,
+                        ui.scope_id().with(("problem-fix", index)),
+                        Sense::click(),
+                    );
+                    ui.painter()
+                        .rect_filled(chip, CornerRadius::same(4), theme.wash(20));
+                    ui.painter().text(
+                        chip.center(),
+                        Align2::CENTER_CENTER,
+                        "Fix",
+                        theme::ui_medium(10.5),
+                        theme.blue,
+                    );
+                    if chip_hit.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if chip_hit.clicked() {
+                        out.fix = Some(index);
+                        fix_clicked = true;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        out.fix = Some(index);
+                        fix_clicked = true;
+                    }
+                }
+                if resp.clicked() && !fix_clicked {
                     out.jump = Some((problem.path.clone(), problem.line, problem.col));
                 }
             }

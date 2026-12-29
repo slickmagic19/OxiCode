@@ -114,6 +114,14 @@ pub struct OxiApp {
     ghost: crate::completion::GhostController,
     /// Set by Suggest Completion so the next editor frame asks manually.
     ghost_manual: bool,
+    /// Inline AI edit ("Edit with AI…") and AI diagnostic fix popup.
+    ai_edit: crate::ai_edit::AiEdit,
+    /// Open-file index the current AI edit applies to.
+    ai_edit_idx: Option<usize>,
+    /// Selection anchor reported by the focused editor for popup placement.
+    editor_anchor: Option<egui::Rect>,
+    /// Diagnostic whose LSP quick fix was requested by "Fix this diagnostic".
+    lsp_fix_problem: Option<crate::diagnostics::Diagnostic>,
     settings_open: bool,
     settings_page: settings_view::Page,
     /// The HTTP client, open over the editor area like Thunder Client's panel.
@@ -830,6 +838,10 @@ impl OxiApp {
             preview: crate::ui::preview_view::PreviewState::default(),
             ghost: crate::completion::GhostController::new(app_dir.clone()),
             ghost_manual: false,
+            ai_edit: crate::ai_edit::AiEdit::new(app_dir.clone()),
+            ai_edit_idx: None,
+            editor_anchor: None,
+            lsp_fix_problem: None,
             settings_open: false,
             api_open: false,
             api: crate::api::Api::new(crate::api::store_path(None)),
@@ -4285,6 +4297,9 @@ _Exported from OxiCode_
         if consume("format_document") {
             self.format_active();
         }
+        if hit("edit_with_ai") {
+            self.begin_ai_edit();
+        }
         if Self::consume_shortcut(ctx, egui::Key::Backslash, false, false, true) {
             if let Some(idx) = self.active {
                 if let Some(file) = self.open.get_mut(idx) {
@@ -5668,6 +5683,7 @@ _Exported from OxiCode_
                 self.agent_open = true;
             }
             C::ToggleGhostText => self.toggle_ghost_text(),
+            C::EditWithAi => self.begin_ai_edit(),
             C::ToggleInlineChanges => {
                 self.inline_changes = !self.inline_changes;
                 self.inline_key = None;
@@ -7223,12 +7239,14 @@ _Exported from OxiCode_
                     EditorCommand::GotoDefinition => self.goto_definition(),
                     EditorCommand::InsertSnippet => self.open_snippet_palette(),
                     EditorCommand::RevertChange(line) => self.revert_inline_change(idx, line),
+                    EditorCommand::EditWithAi => self.begin_ai_edit(),
                 }
             }
             if let Some(action) = out.selection_action {
                 self.selection_agent_action(idx, action);
             }
             if focused {
+                self.editor_anchor = out.selection_anchor;
                 if out.ghost_done {
                     let caret = crate::completion::Caret::of(&self.open[idx].buffer);
                     self.ghost.dismiss(caret);
@@ -8673,6 +8691,152 @@ _Exported from OxiCode_
         }
     }
 
+    /// "Edit with AI…": open the instruction box above the selection (or the
+    /// current line) of the active editor.
+    fn begin_ai_edit(&mut self) {
+        let Some(idx) = self.active else {
+            self.toast("Open a file to edit with AI", true);
+            return;
+        };
+        self.ai_edit.model = self.settings.model.clone();
+        let anchor = self.editor_anchor;
+        if !self.ai_edit.begin_edit(&self.open[idx].buffer, anchor) {
+            self.toast(
+                "Select some code or place the caret on a line to edit",
+                true,
+            );
+            return;
+        }
+        self.ai_edit_idx = Some(idx);
+    }
+
+    /// Ask the AI to fix the line a diagnostic points at.
+    fn ai_fix_problem(&mut self, problem: &crate::diagnostics::Diagnostic) {
+        let same = self
+            .active
+            .and_then(|idx| self.open.get(idx))
+            .and_then(|f| f.buffer.path.clone())
+            .as_deref()
+            == Some(problem.path.as_path());
+        if !same {
+            self.open_file(problem.path.clone(), Some(problem.line), Some(problem.col));
+        }
+        let Some(idx) = self.active else {
+            return;
+        };
+        self.ai_edit.model = self.settings.model.clone();
+        let line = problem.line.saturating_sub(1);
+        let message = format!("{}: {}", problem.severity.label(), problem.message);
+        let anchor = if same { self.editor_anchor } else { None };
+        if !self
+            .ai_edit
+            .begin_fix(&self.open[idx].buffer, line, &message, anchor)
+        {
+            self.toast("That line has nothing for the AI to fix", true);
+            return;
+        }
+        self.ai_edit_idx = Some(idx);
+    }
+
+    /// "Fix this diagnostic": use an LSP quick fix when one is offered,
+    /// otherwise fall back to an AI rewrite of the line behind a diff preview.
+    fn fix_problem(&mut self, problem: &crate::diagnostics::Diagnostic) {
+        let same = self
+            .active
+            .and_then(|idx| self.open.get(idx))
+            .and_then(|f| f.buffer.path.clone())
+            .as_deref()
+            == Some(problem.path.as_path());
+        if !same {
+            self.open_file(problem.path.clone(), Some(problem.line), Some(problem.col));
+        }
+        if self.lsp_prepare(&problem.path).is_ok() {
+            if let Some(idx) = self.active {
+                let file = &self.open[idx];
+                if file.buffer.path.as_deref() == Some(problem.path.as_path()) {
+                    let line = problem
+                        .line
+                        .saturating_sub(1)
+                        .min(file.buffer.line_count().saturating_sub(1));
+                    let line_text = file.buffer.line(line).to_string();
+                    let len = line_text.chars().count();
+                    if self
+                        .lsp
+                        .code_actions(&problem.path, line, len, &line_text)
+                        .is_ok()
+                    {
+                        self.lsp_fix_problem = Some(problem.clone());
+                        return;
+                    }
+                }
+            }
+        }
+        self.ai_fix_problem(problem);
+    }
+
+    /// Apply the preferred (or first) quick fix for a problem. Returns false
+    /// when the server offered nothing so the caller can fall back to the AI.
+    fn apply_problem_quick_fix(&mut self, actions: &[crate::lsp::CodeAction]) -> bool {
+        let Some(action) = actions
+            .iter()
+            .find(|a| a.preferred)
+            .or_else(|| actions.first())
+        else {
+            return false;
+        };
+        if let Some(edit) = action.edit.clone() {
+            let files = self.lsp_preview(&edit);
+            if !files.is_empty() {
+                self.apply_file_previews(&files, &action.title);
+                return true;
+            }
+        }
+        self.toast(format!("{} needs no edit", action.title), false);
+        true
+    }
+
+    fn poll_ai_edit(&mut self, ctx: &egui::Context) {
+        self.ai_edit.poll();
+        if matches!(self.ai_edit.stage, crate::ai_edit::Stage::Requesting) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn ai_edit_popup(&mut self, ctx: &egui::Context) {
+        let action = crate::ui::ai_edit_view::show(ctx, &mut self.ai_edit, theme::active());
+        use crate::ui::ai_edit_view::AiEditAction as A;
+        match action {
+            A::None => {}
+            A::Submit => {
+                self.ai_edit.submit();
+            }
+            A::Regenerate => {
+                self.ai_edit.regenerate();
+            }
+            A::Reject | A::Dismiss => {
+                self.ai_edit.dismiss();
+                self.ai_edit_idx = None;
+            }
+            A::Accept => self.accept_ai_edit(),
+        }
+    }
+
+    fn accept_ai_edit(&mut self) {
+        let Some(idx) = self.ai_edit_idx.or(self.active) else {
+            self.ai_edit.dismiss();
+            return;
+        };
+        let Some(file) = self.open.get_mut(idx) else {
+            self.ai_edit.dismiss();
+            return;
+        };
+        if self.ai_edit.accept(&mut file.buffer) {
+            file.preview = false;
+            self.ai_edit_idx = None;
+            self.toast("Applied AI edit", false);
+        }
+    }
+
     fn rename_symbol(&mut self) {
         let Some((path, line, col, line_text)) = self.lsp_active_context() else {
             return;
@@ -9099,12 +9263,18 @@ _Exported from OxiCode_
                     }
                 }
                 crate::lsp::LspEvent::CodeActions { actions } => {
-                    let anchor = self.lsp_anchor(ctx);
-                    self.lsp_quick_fix = Some(crate::lsp::QuickFixUi {
-                        actions,
-                        selected: 0,
-                        anchor,
-                    });
+                    if let Some(problem) = self.lsp_fix_problem.take() {
+                        if !self.apply_problem_quick_fix(&actions) {
+                            self.ai_fix_problem(&problem);
+                        }
+                    } else {
+                        let anchor = self.lsp_anchor(ctx);
+                        self.lsp_quick_fix = Some(crate::lsp::QuickFixUi {
+                            actions,
+                            selected: 0,
+                            anchor,
+                        });
+                    }
                 }
                 crate::lsp::LspEvent::Signature { help } => {
                     let title = self.word_at_caret().unwrap_or_else(|| "Signature".into());
@@ -9116,6 +9286,12 @@ _Exported from OxiCode_
                     });
                 }
                 crate::lsp::LspEvent::RequestFailed { what, message } => {
+                    if what == "quick fix" {
+                        if let Some(problem) = self.lsp_fix_problem.take() {
+                            self.ai_fix_problem(&problem);
+                            continue;
+                        }
+                    }
                     self.toast(format!("LSP {what} failed: {message}"), true);
                 }
                 crate::lsp::LspEvent::Error { message } => self.toast(message, true),
@@ -10631,6 +10807,7 @@ impl eframe::App for OxiApp {
         self.poll_jobs();
         let ghost_now = ctx.input(|i| i.time);
         self.poll_ghost(ghost_now);
+        self.poll_ai_edit(&ctx);
         if self.ghost.gate.in_flight.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -10899,6 +11076,7 @@ impl eframe::App for OxiApp {
                 );
             let workspace = self.workspace.clone();
             let merged = self.merged_problems();
+            let mut fix_problem: Option<crate::diagnostics::Diagnostic> = None;
             panel.show(ui, |ui| {
                 let outcome = crate::ui::problems_view::show(
                     ui,
@@ -10916,7 +11094,13 @@ impl eframe::App for OxiApp {
                 if let Some((path, line, col)) = outcome.jump {
                     self.open_file(path, Some(line), Some(col));
                 }
+                if let Some(i) = outcome.fix {
+                    fix_problem = merged.get(i).cloned();
+                }
             });
+            if let Some(problem) = fix_problem {
+                self.fix_problem(&problem);
+            }
         }
 
         if self.tests_open && !self.zen {
@@ -11240,6 +11424,7 @@ impl eframe::App for OxiApp {
         self.rename_modal(&ctx);
         self.lsp_rename_modal(&ctx);
         self.lsp_popups(&ctx);
+        self.ai_edit_popup(&ctx);
         self.discard_modal(&ctx);
         self.diff_modal(&ctx);
         self.fs_prompt(&ctx);

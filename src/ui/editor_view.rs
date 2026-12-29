@@ -915,6 +915,9 @@ pub struct EditorOutput {
     /// The ghost suggestion was accepted, dismissed or invalidated this frame;
     /// the app cancels any in-flight completion request.
     pub ghost_done: bool,
+    /// Screen rect of the start of the current selection (or caret line start),
+    /// used to anchor the inline AI edit popup above it.
+    pub selection_anchor: Option<Rect>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -932,6 +935,8 @@ pub enum EditorCommand {
     InsertSnippet,
     /// Revert the whole working-tree hunk touching this 0-based line.
     RevertChange(usize),
+    /// Open the inline "Edit with AI…" instruction box for the selection.
+    EditWithAi,
 }
 
 /// Which line the context-menu pointer is over, or `None` when the menu was
@@ -959,6 +964,43 @@ fn hovered_gutter_line(
     })
 }
 
+/// Screen rect of the selection's first line, where the inline AI edit popup
+/// anchors. Falls back to the caret line when nothing is selected.
+fn selection_anchor_rect(
+    buffer: &Buffer,
+    text_rect: Rect,
+    view: &ViewState,
+    wrap: Option<&WrapLayout>,
+    char_w: f32,
+    row_h: f32,
+) -> Option<Rect> {
+    let lines = buffer.line_count();
+    if lines == 0 {
+        return None;
+    }
+    let (start, end) = match buffer.selection() {
+        Some(sel) => sel,
+        None => (buffer.cursor, buffer.cursor),
+    };
+    let line = start.line.min(lines - 1);
+    let (top, x) = match wrap {
+        Some(w) => (
+            text_rect.top() + w.tops.get(line).copied().unwrap_or(0.0) - view.scroll_y,
+            text_rect.left(),
+        ),
+        None => {
+            let chars = buffer.line_chars(line);
+            let map = char_map(&chars, 4);
+            let col = if start.line == end.line { start.col } else { 0 };
+            (
+                text_rect.top() + view.folds.row_of(line) as f32 * row_h - view.scroll_y,
+                text_rect.left() + map[col.min(chars.len())] as f32 * char_w - view.scroll_x,
+            )
+        }
+    };
+    Some(Rect::from_min_size(pos2(x, top), vec2(1.0, row_h)))
+}
+
 /// Faint row tint and gutter bar colour for an inline change marker.
 fn inline_colors(kind: crate::git::MarkKind, theme: &Theme) -> (Color32, Color32) {
     match kind {
@@ -984,6 +1026,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         run_test: None,
         toggle_breakpoint: None,
         ghost_done: false,
+        selection_anchor: None,
     };
     let font = theme::mono_font(style.font_size);
     let (row_h, char_w) = ui
@@ -1516,6 +1559,10 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 out.command = Some(EditorCommand::Revert);
                 ui.close();
             }
+            if crate::ui::menu_item(ui, theme, "Edit with AI…", "Ctrl+Alt+E", true) {
+                out.command = Some(EditorCommand::EditWithAi);
+                ui.close();
+            }
             if let Some(line) = hovered_gutter_line(ui, &rect, &text_rect, view, &wrap, line_h) {
                 if let Some(mark) = view.inline_marks.iter().find(|m| m.line == line) {
                     let label = match mark.kind {
@@ -1709,6 +1756,8 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
 
         find_matches(buffer, view);
         view.ensure_depths(buffer);
+        out.selection_anchor =
+            selection_anchor_rect(buffer, text_rect, view, wrap.as_ref(), char_w, row_h);
 
         let ghost_paint = view
             .ghost
@@ -5142,6 +5191,7 @@ target column",
             run_test: None,
             toggle_breakpoint: None,
             ghost_done: false,
+            selection_anchor: None,
         };
         let mut frame = ctx.run_ui(raw(events), |ui| {
             handle_keys(

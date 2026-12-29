@@ -535,6 +535,7 @@ fn gutter_click_reports_the_line_to_toggle_a_breakpoint() {
         run_test: None,
         toggle_breakpoint: None,
         ghost_done: false,
+        selection_anchor: None,
     };
     // Two frames first so the layout settles, then click in the gutter on the
     // breakpoint-dot column of the third text row (0-based line 2).

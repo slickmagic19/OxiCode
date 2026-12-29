@@ -289,6 +289,13 @@ pub const ACTIONS: &[Action] = &[
         category: "Editing",
         default: "Alt+\\",
     },
+    Action {
+        id: "edit_with_ai",
+        title: "Edit with AI",
+        desc: "Rewrite the selection (or current line) from an instruction.",
+        category: "Editing",
+        default: "Ctrl+Alt+E",
+    },
     // View
     Action {
         id: "toggle_terminal",
@@ -633,6 +640,7 @@ pub fn action_id_for_command(cmd: crate::ui::palette::Command) -> &'static str {
         C::RunAllTests => "run_all_tests",
         C::ToggleGhostText => "toggle_ghost_text",
         C::SuggestCompletion => "suggest_completion",
+        C::EditWithAi => "edit_with_ai",
         C::FormatSelection => "format_selection",
         C::RunLint => "run_lint",
         C::SplitTerminal => "split_terminal",
