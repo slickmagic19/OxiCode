@@ -520,6 +520,27 @@ pub const ACTIONS: &[Action] = &[
         default: "Ctrl+Shift+Alt+P",
     },
     Action {
+        id: "generate_commit_message",
+        title: "Generate Commit Message",
+        desc: "Ask the AI to draft a conventional commit message from the diff.",
+        category: "Git",
+        default: "Ctrl+Alt+M",
+    },
+    Action {
+        id: "push_open_pr",
+        title: "Push & Open PR",
+        desc: "Push the branch, then draft and open a pull request.",
+        category: "Git",
+        default: "Ctrl+Alt+U",
+    },
+    Action {
+        id: "open_pull_requests",
+        title: "Open Pull Requests",
+        desc: "Open the current branch's pull request in the browser.",
+        category: "Git",
+        default: "Ctrl+Alt+L",
+    },
+    Action {
         id: "debug_step_into",
         title: "Step Into",
         desc: "Step into the call on the current line.",
@@ -675,6 +696,9 @@ pub fn action_id_for_command(cmd: crate::ui::palette::Command) -> &'static str {
         C::SettingsJson => "settings",
         C::WorkspaceSettingsJson => "settings",
         C::SelectTheme => "select_theme",
+        C::GenerateCommitMessage => "generate_commit_message",
+        C::PushOpenPr => "push_open_pr",
+        C::OpenPullRequests => "open_pull_requests",
     }
 }
 

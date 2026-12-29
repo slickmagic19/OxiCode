@@ -276,6 +276,12 @@ enum JobResult {
     Index(Vec<String>),
     Search(Vec<SearchHit>),
     Symbols(PathBuf, crate::symbols::SymbolIndex),
+    /// Result of checking whether the pushed branch already has a pull request.
+    GitPrChecked(Result<Option<crate::git::GhPrInfo>, String>),
+    /// Result of the Open Pull Requests command's `gh pr view` lookup.
+    GitOpenPr(Result<Option<crate::git::GhPrInfo>, String>),
+    /// Result of `gh pr create` from the Push & Open PR dialog.
+    GitPrCreated(Result<String, String>),
 }
 
 use crate::ui::sidebar::{self, View as SidebarView};
@@ -636,11 +642,19 @@ struct Toast {
     text: String,
     error: bool,
     at: Instant,
+    /// When set, the toast text is a link that opens this URL.
+    url: Option<String>,
 }
 
 impl Toast {
     fn ttl(&self) -> Duration {
-        Duration::from_secs(if self.error { 8 } else { 4 })
+        Duration::from_secs(if self.url.is_some() {
+            12
+        } else if self.error {
+            8
+        } else {
+            4
+        })
     }
 }
 
@@ -1862,9 +1876,20 @@ _Exported from OxiCode_
             text,
             error,
             at: Instant::now(),
+            url: None,
         });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
+        }
+    }
+
+    /// Toast whose text is a link: clicking it opens `url` in the browser.
+    fn toast_link(&mut self, text: impl Into<String>, url: impl Into<String>) {
+        self.toast(text, false);
+        if let Some(last) = self.toasts.last_mut() {
+            last.url = Some(url.into());
+            last.error = false;
+            last.at = Instant::now();
         }
     }
 
@@ -3211,6 +3236,7 @@ _Exported from OxiCode_
     }
 
     fn poll_jobs(&mut self) {
+        self.git.poll_ai();
         while let Ok(job) = self.jobs_rx.try_recv() {
             match job {
                 JobResult::Index(mut files) => {
@@ -3229,8 +3255,300 @@ _Exported from OxiCode_
                         self.ws_symbols_pending = false;
                     }
                 }
+                JobResult::GitPrChecked(result) => self.pr_checked(result),
+                JobResult::GitOpenPr(result) => self.pr_open_result(result),
+                JobResult::GitPrCreated(result) => self.pr_created(result),
             }
         }
+    }
+
+    /// Check whether the branch that was just pushed already has a pull
+    /// request; a branch without one opens the draft dialog.
+    fn spawn_pr_check(&self, root: PathBuf) {
+        let tx = self.jobs_tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::git::gh_pr_for_branch(&root, None);
+            let _ = tx.send(JobResult::GitPrChecked(result));
+        });
+    }
+
+    fn pr_checked(&mut self, result: Result<Option<crate::git::GhPrInfo>, String>) {
+        match result {
+            Ok(None) => self.open_pr_dialog(),
+            Ok(Some(info)) => {
+                self.toast_link(
+                    format!("Pull request #{} is already open: {}", info.number, info.url),
+                    info.url.clone(),
+                );
+            }
+            Err(err) => {
+                if err == crate::git::GH_MISSING_HELP {
+                    self.toast(err, true);
+                } else {
+                    self.toast(format!("Pushed, but could not check pull requests: {err}"), true);
+                }
+            }
+        }
+    }
+
+    fn pr_open_result(&mut self, result: Result<Option<crate::git::GhPrInfo>, String>) {
+        match result {
+            Ok(Some(info)) => {
+                crate::update::open_url(&info.url);
+                self.toast_link(
+                    format!("Opened pull request #{}: {}", info.number, info.url),
+                    info.url.clone(),
+                );
+            }
+            Ok(None) => self.toast(
+                "No pull request exists for this branch yet. Push & Open PR creates one.",
+                false,
+            ),
+            Err(err) => self.toast(err, true),
+        }
+    }
+
+    fn pr_created(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(url) => {
+                self.git.pr_dialog = None;
+                self.toast_link(format!("Pull request created: {url}"), url);
+            }
+            Err(err) => {
+                if let Some(dialog) = self.git.pr_dialog.as_mut() {
+                    dialog.creating = false;
+                    dialog.error = Some(err);
+                } else {
+                    self.toast(err, true);
+                }
+            }
+        }
+    }
+
+    /// Ask the assistant for a commit message from the staged (or working)
+    /// diff. The reply fills the message box for review; nothing is committed.
+    fn generate_commit_message(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            self.git.commit_ai = crate::ui::git_view::AiState::Error(
+                "Open a folder inside a git repository first.".into(),
+            );
+            return;
+        };
+        let status = crate::git::status(&root);
+        if !status.repo {
+            self.git.commit_ai = crate::ui::git_view::AiState::Error(
+                "This folder is not a git repository.".into(),
+            );
+            return;
+        }
+        match crate::git::commit_diff_text(&root) {
+            Ok(diff) => {
+                let files: Vec<String> = status
+                    .entries
+                    .iter()
+                    .map(|e| format!("{} ({})", e.path, e.label()))
+                    .collect();
+                let prompt = crate::git::build_commit_prompt(&status.branch, &files, &diff);
+                let model = self.settings.model.clone();
+                self.git
+                    .start_commit_message(
+                        std::sync::Arc::new(crate::ui::git_view::KiloAssistant { model }),
+                        prompt,
+                    );
+            }
+            Err(err) => {
+                self.git.commit_ai = crate::ui::git_view::AiState::Error(err);
+            }
+        }
+    }
+
+    /// Push the current branch and then check for an existing pull request.
+    fn push_branch(&mut self, offer_pr: bool) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        match crate::git::push(&root) {
+            Ok(msg) => {
+                self.toast(msg, false);
+                self.refresh_git();
+                if offer_pr {
+                    self.spawn_pr_check(root);
+                }
+            }
+            Err(err) => self.toast(err, true),
+        }
+    }
+
+    /// Open the Push & Open PR dialog with a fallback draft and start the AI
+    /// draft for the branch's commits and diff.
+    fn open_pr_dialog(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let branch = self.git.status.branch.clone();
+        if branch.is_empty() || branch == "HEAD" {
+            self.toast("Check out a branch first, then open a pull request.", true);
+            return;
+        }
+        let bases = crate::git::branches(&root).unwrap_or_default();
+        let base = crate::git::pr_base_default(&bases);
+        let commits = crate::git::branch_commits(&root, &base).unwrap_or_default();
+        let draft = crate::git::fallback_pr_draft(&branch, &commits);
+        self.git.open_pr_dialog(&branch, bases, draft);
+        let diff = crate::git::branch_diff_text(&root, &base).unwrap_or_default();
+        let prompt = crate::git::build_pr_prompt(&branch, &base, &commits, &diff);
+        let model = self.settings.model.clone();
+        self.git
+            .start_pr_draft(
+                std::sync::Arc::new(crate::ui::git_view::KiloAssistant { model }),
+                prompt,
+            );
+    }
+
+    /// Run `gh pr create` off the UI thread for the dialog's draft.
+    fn create_pull_request(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let Some(dialog) = self.git.pr_dialog.as_mut() else {
+            return;
+        };
+        if dialog.creating {
+            return;
+        }
+        let title = dialog.title.trim().to_string();
+        if title.is_empty() {
+            dialog.error = Some("Write a pull request title first.".into());
+            return;
+        }
+        dialog.creating = true;
+        dialog.error = None;
+        let base = dialog.base.clone();
+        let body = dialog.body.clone();
+        let branch = dialog.branch.clone();
+        let tx = self.jobs_tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::git::gh_pr_create(&root, &base, &title, &body, Some(&branch));
+            let _ = tx.send(JobResult::GitPrCreated(result));
+        });
+    }
+
+    /// Open the current branch's pull request in the browser, or report
+    /// gracefully that it has none.
+    fn open_pull_requests(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            self.toast("Open a folder inside a GitHub repository first.", true);
+            return;
+        };
+        let tx = self.jobs_tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::git::gh_pr_for_branch(&root, None);
+            let _ = tx.send(JobResult::GitOpenPr(result));
+        });
+    }
+
+    fn pr_modal(&mut self, ctx: &egui::Context) {
+        if self.git.pr_dialog.is_none() {
+            return;
+        }
+        let outcome = crate::ui::git_view::pr_dialog(ctx, &mut self.git, theme::active());
+        if outcome.create {
+            self.create_pull_request();
+        } else if outcome.close {
+            self.git.pr_dialog = None;
+        }
+    }
+
+    /// Collect a finished completion request and paint it into the active
+    /// editor when it still lines up with the caret.
+    fn poll_ghost(&mut self, now: f64) {
+        if let Some((caret, text)) = self.ghost.poll(now) {
+            if let Some(idx) = self.active {
+                if let Some(file) = self.open.get_mut(idx) {
+                    if crate::completion::Caret::of(&file.buffer) == caret {
+                        file.view.ghost.show(text, caret);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Per-frame ghost-text policy for the focused editor: track edits, ask
+    /// for a suggestion after a typing pause, and keep a wake-up scheduled so
+    /// the debounce fires without waiting for a mouse move.
+    fn ghost_frame(&mut self, ctx: &egui::Context, idx: usize, now: f64, manual: bool) {
+        self.ghost.sync(
+            self.settings.ghost_text_enabled,
+            self.settings.ghost_text_disabled_languages.clone(),
+        );
+        let (caret, lang, focused, context) = {
+            let Some(file) = self.open.get(idx) else {
+                return;
+            };
+            (
+                crate::completion::Caret::of(&file.buffer),
+                file.buffer.lang,
+                file.view.keyboard,
+                crate::completion::context_at(&file.buffer),
+            )
+        };
+        let changed = self.ghost.gate.observe(now, caret);
+        if !focused {
+            return;
+        }
+        let gate = &self.ghost.gate;
+        if !gate.allowed(lang) {
+            return;
+        }
+        let empty = self
+            .open
+            .get(idx)
+            .is_none_or(|f| f.buffer.text().trim().is_empty());
+        if empty {
+            return;
+        }
+        let model = self.settings.model.clone();
+        if manual {
+            self.ghost
+                .maybe_request(now, caret, lang, context, model, true);
+        } else if !changed {
+            self.ghost
+                .maybe_request(now, caret, lang, context, model, false);
+        }
+        if self.ghost.gate.in_flight.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else if !manual
+            && self.ghost.gate.shown.is_none()
+            && self.ghost.gate.dismissed_at != Some(caret)
+        {
+            let wait = self.ghost.gate.debounce - (now - self.ghost.gate.last_edit_at);
+            if wait > -0.5 {
+                ctx.request_repaint_after(Duration::from_secs_f64(wait.max(0.0) + 0.02));
+            }
+        }
+    }
+
+    fn toggle_ghost_text(&mut self) {
+        self.settings.ghost_text_enabled = !self.settings.ghost_text_enabled;
+        if !self.settings.ghost_text_enabled {
+            if let Some(idx) = self.active {
+                let caret = crate::completion::Caret::of(&self.open[idx].buffer);
+                self.ghost.dismiss(caret);
+                self.open[idx].view.ghost.clear();
+            }
+        }
+        self.save_user_settings();
+        self.toast(
+            format!(
+                "Ghost-text completion {}",
+                if self.settings.ghost_text_enabled {
+                    "on"
+                } else {
+                    "off"
+                }
+            ),
+            false,
+        );
     }
 
     fn poll_agent(&mut self) {
@@ -5907,7 +6225,6 @@ _Exported from OxiCode_
                 self.agent_open = true;
             }
             C::SelectTheme => self.open_palette(PaletteMode::Themes),
-            C::ToggleGhostText => self.toggle_ghost_text(),
             C::EditWithAi => self.begin_ai_edit(),
             C::ToggleInlineChanges => {
                 self.inline_changes = !self.inline_changes;
@@ -5934,6 +6251,19 @@ _Exported from OxiCode_
                     self.toast("Popped stash@{0}", false);
                 }
             }
+            C::GenerateCommitMessage => {
+                self.sidebar_open = true;
+                self.sidebar_view = SidebarView::Git;
+                self.refresh_git();
+                self.generate_commit_message();
+            }
+            C::PushOpenPr => {
+                self.sidebar_open = true;
+                self.sidebar_view = SidebarView::Git;
+                self.refresh_git();
+                self.push_branch(true);
+            }
+            C::OpenPullRequests => self.open_pull_requests(),
             C::ToggleFullAuto => {
                 self.settings.full_auto = !self.settings.full_auto;
                 self.save_user_settings();
@@ -6743,6 +7073,7 @@ _Exported from OxiCode_
                     match result {
                         Ok(()) => {
                             self.git.message.clear();
+                            self.git.commit_ai = crate::ui::git_view::AiState::Idle;
                             self.toast("Committed".to_string(), false);
                             self.refresh_git();
                         }
@@ -6790,7 +7121,16 @@ _Exported from OxiCode_
                     self.git_action_msg(crate::git::pull, "Pulled");
                 }
                 if outcome.push {
-                    self.git_action_msg(crate::git::push, "Pushed");
+                    self.push_branch(true);
+                }
+                if outcome.push_open_pr {
+                    self.push_branch(true);
+                }
+                if outcome.open_pull_requests {
+                    self.open_pull_requests();
+                }
+                if outcome.generate_commit_message {
+                    self.generate_commit_message();
                 }
                 if let Some(message) = outcome.stash_push {
                     if self.git_action(|root| crate::git::stash_push(root, &message)) {
@@ -10806,6 +11146,7 @@ _Exported from OxiCode_
         let theme = *theme::active();
         let mut dismiss: Option<usize> = None;
         let mut hovered: Option<usize> = None;
+        let mut open_url: Option<String> = None;
         let area = egui::Area::new(Id::unique("toasts"))
             .order(crate::ui::MODAL_ORDER)
             .anchor(
@@ -10819,7 +11160,13 @@ _Exported from OxiCode_
                     let fade_in = (age / 0.15).clamp(0.0, 1.0);
                     let fade_out = ((toast.ttl().as_secs_f32() - age) / 0.25).clamp(0.0, 1.0);
                     ui.set_opacity((fade_in * fade_out).clamp(0.0, 1.0));
-                    let color = if toast.error { theme.red } else { theme.text };
+                    let color = if toast.error {
+                        theme.red
+                    } else if toast.url.is_some() {
+                        theme.accent
+                    } else {
+                        theme.text
+                    };
                     let galley = ui.painter().layout(
                         toast.text.clone(),
                         FontId::proportional(12.0),
@@ -10858,6 +11205,23 @@ _Exported from OxiCode_
                         galley,
                         color,
                     );
+                    if let Some(url) = &toast.url {
+                        let text_rect = egui::Rect::from_min_max(
+                            egui::pos2(rect.left() + PAD, rect.top()),
+                            egui::pos2(rect.right() - PAD - CLOSE - space::S, rect.bottom()),
+                        );
+                        let link = ui.interact(
+                            text_rect,
+                            Id::unique(("toast-link", i)),
+                            Sense::click(),
+                        );
+                        if link.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if link.clicked() {
+                            open_url = Some(url.clone());
+                        }
+                    }
                     let close_rect = egui::Rect::from_center_size(
                         egui::pos2(rect.right() - PAD - CLOSE / 2.0 + 4.0, rect.center().y),
                         Vec2::splat(CLOSE),
@@ -10891,6 +11255,9 @@ _Exported from OxiCode_
                 }
             });
         ctx.move_to_top(area.response.layer_id);
+        if let Some(url) = open_url {
+            crate::update::open_url(&url);
+        }
         if let Some(i) = hovered.filter(|_| dismiss.is_none()) {
             if let Some(toast) = self.toasts.get_mut(i) {
                 toast.at = Instant::now();
@@ -11648,6 +12015,7 @@ impl eframe::App for OxiApp {
         self.ai_edit_popup(&ctx);
         self.discard_modal(&ctx);
         self.diff_modal(&ctx);
+        self.pr_modal(&ctx);
         self.fs_prompt(&ctx);
         self.trash_modal(&ctx);
         self.history_modal(&ctx);
@@ -11668,6 +12036,7 @@ impl eframe::App for OxiApp {
         } else if self.agent.is_busy()
             || matches!(self.agent.status, crate::agent::AgentStatus::Starting)
             || !self.toasts.is_empty()
+            || self.git.busy()
         {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else {

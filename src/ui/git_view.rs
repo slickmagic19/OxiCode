@@ -4,10 +4,14 @@
 //! and a status letter, and a recent-commit history list.
 
 use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Ui};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 
 use crate::design;
 use crate::file_icons;
-use crate::git::{GitCommit, GitEntry, GitInfo, GitStatus, GraphRow, StashEntry};
+use crate::git::{
+    GhPrInfo, GitCommit, GitEntry, GitInfo, GitStatus, GraphRow, PrDraft, StashEntry,
+};
 use crate::icons::{self, Icon};
 use crate::theme::{self, space, Theme};
 use crate::ui::sidebar;
@@ -32,6 +36,14 @@ pub struct GitUi {
     pub stash_message: String,
     pub focus_stash_message: bool,
     pub confirm_drop: Option<usize>,
+    /// Status of the AI commit-message draft shown under the commit box.
+    pub commit_ai: AiState,
+    #[doc(hidden)]
+    pub commit_task: Option<AiTask>,
+    #[doc(hidden)]
+    pub pr_task: Option<AiTask>,
+    /// The Push & Open PR dialog, when it is showing.
+    pub pr_dialog: Option<PrDialog>,
 }
 
 impl Default for GitUi {
@@ -53,6 +65,10 @@ impl Default for GitUi {
             stash_message: String::new(),
             focus_stash_message: false,
             confirm_drop: None,
+            commit_ai: AiState::Idle,
+            commit_task: None,
+            pr_task: None,
+            pr_dialog: None,
         }
     }
 }
@@ -75,6 +91,9 @@ pub struct GitOutcome {
     pub stash_apply: Option<usize>,
     pub stash_pop: Option<usize>,
     pub stash_drop: Option<usize>,
+    pub generate_commit_message: bool,
+    pub push_open_pr: bool,
+    pub open_pull_requests: bool,
 }
 
 impl GitOutcome {
@@ -97,7 +116,229 @@ impl GitOutcome {
             stash_apply: None,
             stash_pop: None,
             stash_drop: None,
+            generate_commit_message: false,
+            push_open_pr: false,
+            open_pull_requests: false,
         }
+    }
+}
+
+/// Where the AI commit-message draft stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum AiState {
+    #[default]
+    Idle,
+    Running,
+    Error(String),
+}
+
+/// One-shot text assistant used for commit messages and pull request drafts.
+pub trait Assistant: Send + Sync {
+    fn ask(&self, prompt: &str) -> Result<String, String>;
+}
+
+/// The Kilo kernel: the same sign-in the agent panel and ghost text use.
+pub struct KiloAssistant {
+    pub model: Option<crate::config::ModelChoice>,
+}
+
+impl Assistant for KiloAssistant {
+    fn ask(&self, prompt: &str) -> Result<String, String> {
+        crate::agent::client::one_shot(prompt, self.model.as_ref())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskKind {
+    CommitMessage,
+    PrDraft,
+}
+
+/// A one-shot AI request running off the UI thread.
+pub struct AiTask {
+    kind: TaskKind,
+    rx: Receiver<Result<String, String>>,
+}
+
+impl AiTask {
+    fn spawn(kind: TaskKind, assistant: Arc<dyn Assistant>, prompt: String) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("oxicode-git-ai".into())
+            .spawn(move || {
+                let _ = tx.send(assistant.ask(&prompt));
+            });
+        if let Err(err) = spawned {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(Err(format!("Could not start the AI request: {err}")));
+            return Self { kind, rx };
+        }
+        Self { kind, rx }
+    }
+
+    fn try_take(&self) -> Option<Result<String, String>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("The AI request stopped before replying.".into()))
+            }
+        }
+    }
+}
+
+/// State of the Push & Open PR dialog: branch, base choice, editable draft and
+/// the create/spinner/error lines.
+#[derive(Clone, Debug, Default)]
+pub struct PrDialog {
+    pub branch: String,
+    pub base: String,
+    pub bases: Vec<String>,
+    pub title: String,
+    pub body: String,
+    pub drafting: bool,
+    pub creating: bool,
+    /// True once the person typed into the title or description, so a late AI
+    /// draft does not overwrite their edits.
+    pub edited: bool,
+    pub ai_note: Option<String>,
+    pub error: Option<String>,
+    pub focus_title: bool,
+    /// Pull request that already exists for this branch, when the dialog was
+    /// opened from a branch that has one.
+    pub existing: Option<GhPrInfo>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrDialogOutcome {
+    pub create: bool,
+    pub close: bool,
+}
+
+impl GitUi {
+    /// Ask the assistant for a commit message; the reply lands in
+    /// `self.message` via [`GitUi::poll_ai`].
+    pub fn start_commit_message(&mut self, assistant: Arc<dyn Assistant>, prompt: String) {
+        self.commit_ai = AiState::Running;
+        self.commit_task = Some(AiTask::spawn(TaskKind::CommitMessage, assistant, prompt));
+    }
+
+    /// Ask the assistant for a PR title and description for the open dialog.
+    pub fn start_pr_draft(&mut self, assistant: Arc<dyn Assistant>, prompt: String) {
+        if let Some(dialog) = self.pr_dialog.as_mut() {
+            dialog.drafting = true;
+            dialog.ai_note = None;
+        }
+        self.pr_task = Some(AiTask::spawn(TaskKind::PrDraft, assistant, prompt));
+    }
+
+    /// Open the PR dialog with a fallback draft (heuristic title and commit
+    /// list) so the person can edit and create even without AI.
+    pub fn open_pr_dialog(
+        &mut self,
+        branch: &str,
+        bases: Vec<String>,
+        draft: PrDraft,
+    ) -> &mut PrDialog {
+        let base = crate::git::pr_base_default(&bases);
+        let mut dialog = PrDialog {
+            branch: branch.to_string(),
+            base,
+            bases,
+            title: draft.title,
+            body: draft.body,
+            drafting: false,
+            creating: false,
+            edited: false,
+            ai_note: None,
+            error: None,
+            focus_title: true,
+            existing: None,
+        };
+        if dialog.bases.is_empty() {
+            dialog.bases.push(dialog.base.clone());
+        }
+        if !dialog.bases.iter().any(|b| b == &dialog.base) {
+            dialog.bases.insert(0, dialog.base.clone());
+        }
+        self.pr_dialog = Some(dialog);
+        self.pr_dialog.as_mut().expect("dialog was just set")
+    }
+
+    /// Collect finished AI work and fold it into the panel state. Returns true
+    /// when something changed and the UI should repaint.
+    pub fn poll_ai(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(task) = self.commit_task.take() {
+            match task.try_take() {
+                Some(result) => {
+                    changed = true;
+                    match result {
+                        Ok(raw) => {
+                            let message = crate::git::clean_commit_message(&raw);
+                            if message.is_empty() {
+                                self.commit_ai = AiState::Error(
+                                    "The model returned an empty commit message. Try again.".into(),
+                                );
+                            } else {
+                                self.message = message;
+                                self.commit_ai = AiState::Idle;
+                            }
+                        }
+                        Err(err) => self.commit_ai = AiState::Error(err),
+                    }
+                }
+                None => {
+                    if task.kind == TaskKind::CommitMessage {
+                        self.commit_task = Some(task);
+                    }
+                }
+            }
+        }
+        if let Some(task) = self.pr_task.take() {
+            match task.try_take() {
+                Some(result) => {
+                    changed = true;
+                    if let Some(dialog) = self.pr_dialog.as_mut() {
+                        dialog.drafting = false;
+                        match result {
+                            Ok(raw) => {
+                                let draft = crate::git::parse_pr_draft(&raw);
+                                if !dialog.edited {
+                                    if !draft.title.is_empty() {
+                                        dialog.title = draft.title;
+                                    }
+                                    if !draft.body.is_empty() {
+                                        dialog.body = draft.body;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                dialog.ai_note = Some(format!(
+                                    "AI draft unavailable: {err} Edit the title and description yourself."
+                                ));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if task.kind == TaskKind::PrDraft {
+                        self.pr_task = Some(task);
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// True while any background AI or dialog work still needs frames.
+    pub fn busy(&self) -> bool {
+        self.commit_task.is_some()
+            || self.pr_task.is_some()
+            || self
+                .pr_dialog
+                .as_ref()
+                .is_some_and(|d| d.drafting || d.creating)
     }
 }
 
@@ -377,6 +618,24 @@ fn remote_bar(ui: &mut Ui, state: &GitUi, theme: &Theme, out: &mut GitOutcome) {
             .clicked()
         {
             out.push = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        if crate::ui::secondary_button_icon(ui, "Push & Open PR", Icon::Sparkle, theme)
+            .on_hover_text("Push this branch, then draft and open a pull request")
+            .clicked()
+        {
+            out.push_open_pr = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        if crate::ui::secondary_button(ui, "Open Pull Requests", theme)
+            .on_hover_text("Open the pull request for this branch in the browser")
+            .clicked()
+        {
+            out.open_pull_requests = true;
         }
     });
     if let Some(upstream) = state.info.upstream.clone() {
@@ -790,6 +1049,33 @@ fn commit_box(ui: &mut Ui, state: &mut GitUi, theme: &Theme, out: &mut GitOutcom
     });
     if commit {
         out.commit = true;
+    }
+
+    ui.add_space(4.0);
+    let running = state.commit_ai == AiState::Running;
+    let label = if running {
+        "Generating…"
+    } else {
+        "Generate Commit Message"
+    };
+    ui.horizontal(|ui| {
+        ui.add_space(sidebar::PAD);
+        let resp = crate::ui::secondary_button_icon(ui, label, Icon::Sparkle, theme).on_hover_text(
+            "Ask the AI to draft a conventional commit message from the staged diff",
+        );
+        if resp.clicked() && !running {
+            out.generate_commit_message = true;
+        }
+        if running {
+            ui.spinner();
+        }
+    });
+    if let AiState::Error(err) = &state.commit_ai {
+        let err = err.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(sidebar::PAD);
+            ui.label(RichText::new(err).size(10.5).color(theme.red));
+        });
     }
 }
 
@@ -1299,4 +1585,225 @@ fn status_badge(entry: &GitEntry, staged: bool, theme: &Theme) -> (String, Color
         ),
     };
     (letter.to_string(), color)
+}
+
+// ---------------------------------------------------------------------------
+// Push & Open PR dialog
+// ---------------------------------------------------------------------------
+
+/// Modal that shows the drafted pull request title/description with a base
+/// branch picker before `gh pr create` runs.
+pub fn pr_dialog(ctx: &egui::Context, state: &mut GitUi, theme: &Theme) -> PrDialogOutcome {
+    let mut out = PrDialogOutcome::default();
+    if state.pr_dialog.is_none() {
+        return out;
+    }
+    let screen = ctx.content_rect();
+    let width = 620.0f32.min((screen.width() - 48.0).max(300.0));
+    let body_rows = ((screen.height() - 360.0) / 18.0).clamp(4.0, 9.0) as usize;
+
+    egui::Area::new(egui::Id::unique("pr-scrim"))
+        .order(crate::ui::SCRIM_ORDER)
+        .fixed_pos(screen.left_top())
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            if resp.clicked() {
+                out.close = true;
+            }
+        });
+
+    let mut create_clicked = false;
+    let busy;
+    {
+        let Some(dialog) = state.pr_dialog.as_mut() else {
+            return out;
+        };
+        busy = dialog.drafting || dialog.creating;
+        let inner_w = width - space::M * 2.0;
+        egui::Area::new(egui::Id::unique("pr-modal"))
+            .order(crate::ui::MODAL_ORDER)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme.panel)
+                    .stroke(egui::Stroke::new(1.0, theme.border_strong))
+                    .corner_radius(CornerRadius::same(space::RADIUS_L))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 16],
+                        blur: 40,
+                        spread: 0,
+                        color: Color32::from_black_alpha(120),
+                    })
+                    .inner_margin(space::M)
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("OPEN PULL REQUEST")
+                                    .size(11.0)
+                                    .color(theme.text_faint)
+                                    .extra_letter_spacing(0.6),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if crate::ui::icon_button(ui, Icon::Close, 22.0, "Close", theme)
+                                        .clicked()
+                                    {
+                                        out.close = true;
+                                    }
+                                },
+                            );
+                        });
+                        crate::ui::hline(ui, theme);
+                        ui.add_space(space::S);
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Branch").size(11.0).color(theme.text_faint));
+                            ui.label(
+                                RichText::new(design::ellipsize(
+                                    &dialog.branch,
+                                    inner_w * 0.45,
+                                    6.4,
+                                ))
+                                .font(theme::mono_font(11.5))
+                                .color(theme.accent),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    egui::ComboBox::from_id_salt("pr-base-select")
+                                        .selected_text(
+                                            RichText::new(&dialog.base)
+                                                .size(11.5)
+                                                .color(theme.text),
+                                        )
+                                        .width(150.0)
+                                        .show_ui(ui, |ui| {
+                                            for base in &dialog.bases {
+                                                ui.selectable_value(
+                                                    &mut dialog.base,
+                                                    base.clone(),
+                                                    base,
+                                                );
+                                            }
+                                        });
+                                    ui.label(
+                                        RichText::new("Base").size(11.0).color(theme.text_faint),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(space::S);
+
+                        ui.label(RichText::new("Title").size(11.0).color(theme.text_faint));
+                        let title_edit = crate::ui::field(
+                            ui,
+                            inner_w,
+                            &mut dialog.title,
+                            crate::ui::Field::new("pr-title", 12.0, theme)
+                                .hint("Pull request title"),
+                            theme,
+                        );
+                        if dialog.focus_title {
+                            title_edit.request_focus();
+                            dialog.focus_title = false;
+                        }
+                        if title_edit.changed() {
+                            dialog.edited = true;
+                        }
+                        ui.add_space(space::S);
+
+                        ui.label(
+                            RichText::new("Description")
+                                .size(11.0)
+                                .color(theme.text_faint),
+                        );
+                        let body_edit = ui.add(
+                            egui::TextEdit::multiline(&mut dialog.body)
+                                .id_salt("pr-body")
+                                .hint_text(
+                                    RichText::new("Describe the change")
+                                        .size(12.0)
+                                        .color(theme.text_faint),
+                                )
+                                .desired_width(inner_w)
+                                .desired_rows(body_rows)
+                                .margin(vec2(space::S, 5.0)),
+                        );
+                        if body_edit.changed() {
+                            dialog.edited = true;
+                        }
+
+                        if dialog.drafting {
+                            ui.add_space(space::XS);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Drafting title and description with AI…")
+                                        .size(11.0)
+                                        .color(theme.text_dim),
+                                );
+                            });
+                        }
+                        if let Some(note) = &dialog.ai_note {
+                            ui.add_space(space::XS);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(note).size(11.0).color(theme.yellow));
+                            });
+                        }
+                        if let Some(err) = &dialog.error {
+                            ui.add_space(space::XS);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(err).size(11.0).color(theme.red));
+                            });
+                        }
+
+                        ui.add_space(space::M);
+                        ui.horizontal(|ui| {
+                            let label = if dialog.creating {
+                                "Creating…"
+                            } else {
+                                "Create Pull Request"
+                            };
+                            let ready = !dialog.creating && !dialog.title.trim().is_empty();
+                            let resp = crate::ui::primary_button(ui, label, None, theme);
+                            if resp.clicked() && ready {
+                                create_clicked = true;
+                            }
+                            if dialog.creating {
+                                ui.spinner();
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if crate::ui::ghost_button(ui, "Cancel", theme).clicked()
+                                        && !dialog.creating
+                                    {
+                                        out.close = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+    }
+    if busy {
+        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+    }
+    if create_clicked {
+        out.create = true;
+    }
+    if out.create {
+        out.close = false;
+    }
+    if !out.close
+        && !state.pr_dialog.as_ref().is_some_and(|d| d.creating)
+        && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        out.close = true;
+    }
+    out
 }

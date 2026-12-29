@@ -88,6 +88,9 @@ pub enum Command {
     SettingsJson,
     WorkspaceSettingsJson,
     SelectTheme,
+    GenerateCommitMessage,
+    PushOpenPr,
+    OpenPullRequests,
 }
 
 pub struct PaletteState {
@@ -237,6 +240,17 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
             "",
         ),
         ("Select Color Theme…", Command::SelectTheme, "Ctrl+K Ctrl+T"),
+        (
+            "Generate Commit Message",
+            Command::GenerateCommitMessage,
+            "Ctrl+Alt+M",
+        ),
+        ("Push & Open PR", Command::PushOpenPr, "Ctrl+Alt+U"),
+        (
+            "Open Pull Requests",
+            Command::OpenPullRequests,
+            "Ctrl+Alt+L",
+        ),
     ]
 }
 

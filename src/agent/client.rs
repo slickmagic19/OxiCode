@@ -381,6 +381,62 @@ pub fn map_sign_out_error(raw: &str) -> String {
     }
 }
 
+/// One-shot prompt against the running Kilo kernel: opens a throwaway
+/// session, waits for the reply text and deletes the session. Used for short
+/// helpers like commit messages and pull request drafts; call it from a
+/// background thread, never from the UI thread.
+pub fn one_shot(
+    prompt: &str,
+    model: Option<&crate::config::ModelChoice>,
+) -> Result<String, String> {
+    let base = crate::agent::endpoint::kilo_base().ok_or_else(|| {
+        "Kilo is not connected. Sign in from the agent panel, then try again.".to_string()
+    })?;
+    let client = KiloClient::new(base, auth_from_env());
+    let session = client
+        .create_session(Some("OxiCode helper"))
+        .map_err(sign_in_hint)?;
+    let result = (|| {
+        let mut payload = json!({
+            "parts": [{ "type": "text", "text": prompt }],
+        });
+        if let Some(model) = model {
+            if !model.provider_id.is_empty() && !model.model_id.is_empty() {
+                payload["model"] = json!({
+                    "providerID": model.provider_id,
+                    "modelID": model.model_id,
+                });
+            }
+        }
+        let reply = client
+            .prompt_sync(&session.id, &payload)
+            .map_err(sign_in_hint)?;
+        let text = crate::agent::endpoint::extract_reply_text(&reply);
+        if text.trim().is_empty() {
+            return Err("The model returned an empty reply. Try again.".to_string());
+        }
+        Ok(text)
+    })();
+    let _ = client.delete_session(&session.id);
+    result
+}
+
+fn sign_in_hint(err: String) -> String {
+    let lower = err.to_lowercase();
+    if lower.contains("http 401")
+        || lower.contains("unauthor")
+        || lower.contains("sign in")
+        || lower.contains("not signed")
+        || lower.contains("not connected")
+        || lower.contains("auth")
+    {
+        return format!(
+            "Not signed in to Kilo. Sign in from the agent panel, then try again. ({err})"
+        );
+    }
+    err
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
