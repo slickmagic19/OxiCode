@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod ai_edit;
 pub mod api;
 pub mod app;
 pub mod brand;
