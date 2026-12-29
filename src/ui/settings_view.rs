@@ -1853,6 +1853,148 @@ fn application(
         );
         action.edited |= out.changed;
     }
+    let ollama_probe = crate::agent::ollama::cached_probe();
+    if ollama_probe.running {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    let ollama_base_desc = "Ollama server URL for the local model provider. Default: http://127.0.0.1:11434.";
+    if rows.hit("Ollama: Server", ollama_base_desc) {
+        let base = crate::agent::ollama::normalize_base(&s.ollama_base_url);
+        let status = if ollama_probe.running && ollama_probe.base == base {
+            "Checking…".to_string()
+        } else if ollama_probe.checked && ollama_probe.base == base {
+            if ollama_probe.reachable {
+                format!(
+                    "Reachable at {} · {} model{}",
+                    base,
+                    ollama_probe.models.len(),
+                    if ollama_probe.models.len() == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "Not reachable at {} — {}",
+                    base,
+                    ollama_probe.error.clone().unwrap_or_default()
+                )
+            }
+        } else {
+            "Click Detect to check whether Ollama is running and list its models.".to_string()
+        };
+        let desc = format!("{ollama_base_desc} {status}");
+        let out = setting(
+            ui,
+            theme,
+            "Ollama: Server",
+            &desc,
+            s.ollama_base_url != d.ollama_base_url,
+            248.0,
+            26.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let changed = text_field(
+                    ui,
+                    theme,
+                    "ollama-base-url",
+                    &mut s.ollama_base_url,
+                    164.0,
+                    "http://127.0.0.1:11434",
+                );
+                if crate::ui::secondary_button(ui, "Detect", theme).clicked() {
+                    crate::agent::ollama::probe_async(&s.ollama_base_url);
+                }
+                changed
+            },
+        );
+        if out.reset {
+            s.ollama_base_url = d.ollama_base_url.clone();
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    let ollama_buf = crate::agent::ollama::OllamaClient::new(&s.ollama_base_url);
+    let ollama_models: Vec<String> = if ollama_probe.checked
+        && ollama_probe.base == ollama_buf.base()
+        && ollama_probe.reachable
+    {
+        ollama_probe.models.clone()
+    } else {
+        Vec::new()
+    };
+    let ollama_model_desc = "The local Ollama model the agent and completions use. Type a name or pick one the server reports.";
+    if rows.hit("Ollama: Model", ollama_model_desc) {
+        let height = if ollama_models.is_empty() {
+            26.0
+        } else {
+            26.0 + 22.0 * ollama_models.len().min(4) as f32
+        };
+        let models = ollama_models.clone();
+        let out = setting(
+            ui,
+            theme,
+            "Ollama: Model",
+            ollama_model_desc,
+            s.ollama_model != d.ollama_model,
+            300.0,
+            height,
+            |ui| {
+                let mut changed = false;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    changed |= text_field(
+                        ui,
+                        theme,
+                        "ollama-model",
+                        &mut s.ollama_model,
+                        220.0,
+                        "qwen2.5-coder:7b",
+                    );
+                    if !models.is_empty() {
+                        for chunk in models.chunks(2) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for name in chunk {
+                                    let selected = s.ollama_model.trim() == name;
+                                    let label =
+                                        RichText::new(name).size(10.5).color(if selected {
+                                            theme.accent_text
+                                        } else {
+                                            theme.text_dim
+                                        });
+                                    let button = egui::Button::new(label)
+                                        .fill(if selected {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.surface_hi
+                                        })
+                                        .stroke(Stroke::new(1.0, theme.border))
+                                        .corner_radius(CornerRadius::same(10));
+                                    if ui.add(button).clicked() {
+                                        s.ollama_model = name.clone();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+                if changed {
+                    let trimmed = s.ollama_model.trim();
+                    if !trimmed.is_empty() {
+                        s.model = Some(crate::agent::ollama::choice_for(trimmed));
+                    } else if s.model.as_ref().is_some_and(|m| m.is_ollama()) {
+                        s.model = None;
+                    }
+                }
+                changed
+            },
+        );
+        if out.reset {
+            s.ollama_model = d.ollama_model.clone();
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+
     let usage_desc = format!(
         "{} in · {} out · {} total · {} — counted from every message in the active session.",
         format_tokens(usage.input),

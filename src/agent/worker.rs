@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use crate::agent::client::KiloClient;
 use crate::agent::events::SseParser;
 use crate::agent::kilo::{find_kilo, start_server, KiloServer};
+use crate::agent::ollama::{normalize_base, route_for, ChatMessage, OllamaClient, Route};
 use crate::agent::types::*;
 use crate::config::ModelChoice;
 
@@ -46,6 +47,10 @@ pub enum Cmd {
     CancelSignIn,
     SignOut,
     InstallKilo,
+    /// Update the Ollama server base URL used by the local provider.
+    ConfigureOllama {
+        base_url: String,
+    },
     Shutdown,
 }
 
@@ -348,6 +353,47 @@ fn empty_run_message(errors: &[String]) -> String {
     message
 }
 
+/// A chat conversation kept locally for the Ollama provider. Kilo sessions
+/// live on the kernel; Ollama has no server-side session store.
+#[derive(Clone, Debug)]
+struct LocalSession {
+    id: String,
+    title: String,
+    messages: Vec<Message>,
+    created: u64,
+    updated: u64,
+}
+
+struct OllamaReply {
+    session: String,
+    generation: u64,
+    result: Result<String, String>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn local_message(id: String, role: &str, text: &str) -> Message {
+    Message {
+        info: MessageInfo {
+            id,
+            role: role.to_string(),
+            ..Default::default()
+        },
+        parts: vec![Part {
+            kind: "text".into(),
+            text: Some(text.to_string()),
+            ..Default::default()
+        }],
+    }
+}
+
+const OLLAMA_SYSTEM_PROMPT: &str = "You are OxiCode's coding assistant running on a local Ollama model. Answer concisely and show code when it helps. You cannot run tools or edit files; describe the change instead.";
+
 struct Worker {
     ev: Sender<Ev>,
     notices: Sender<crate::notify::Notice>,
@@ -381,11 +427,21 @@ struct Worker {
     last_signin_check: Instant,
     install_until: Option<Instant>,
     last_install_check: Instant,
+    /// Ollama provider state: base URL, local chats and the result channel.
+    ollama_base: String,
+    ollama_sessions: Vec<LocalSession>,
+    ollama_active: bool,
+    ollama_busy: bool,
+    ollama_generation: u64,
+    ollama_next: u64,
+    ollama_tx: Sender<OllamaReply>,
+    ollama_rx: Receiver<OllamaReply>,
 }
 
 impl Worker {
     fn new(ev: Sender<Ev>, notices: Sender<crate::notify::Notice>) -> Self {
         let (raw_tx, raw_rx) = channel();
+        let (ollama_tx, ollama_rx) = channel();
         Self {
             ev,
             notices,
@@ -416,6 +472,14 @@ impl Worker {
             last_signin_check: Instant::now(),
             install_until: None,
             last_install_check: Instant::now(),
+            ollama_base: crate::agent::ollama::DEFAULT_BASE_URL.to_string(),
+            ollama_sessions: Vec::new(),
+            ollama_active: false,
+            ollama_busy: false,
+            ollama_generation: 0,
+            ollama_next: 0,
+            ollama_tx,
+            ollama_rx,
         }
     }
 
@@ -523,8 +587,17 @@ impl Worker {
                 self.signin_until = None;
             }
             Cmd::InstallKilo => self.install_kilo(),
+            Cmd::ConfigureOllama { base_url } => {
+                self.ollama_base = normalize_base(&base_url);
+            }
             Cmd::NewSession => self.new_session(),
             Cmd::SelectSession(id) => {
+                if self.is_local_session(&id) {
+                    self.track = None;
+                    self.active = Some(id.clone());
+                    self.emit_local_messages(&id);
+                    return;
+                }
                 // Only the transcript changes; re-listing sessions here would
                 // loop with the UI that selects them.
                 if self.track.as_ref().is_some_and(|track| track.session != id) {
@@ -860,6 +933,10 @@ impl Worker {
     }
 
     fn refresh_sessions(&mut self) {
+        if self.ollama_active {
+            self.emit_local_sessions();
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -889,10 +966,14 @@ impl Worker {
     }
 
     fn refresh_active(&mut self) {
-        let Some(client) = self.client.clone() else {
+        let Some(sid) = self.active.clone() else {
             return;
         };
-        let Some(sid) = self.active.clone() else {
+        if self.is_local_session(&sid) {
+            self.emit_local_messages(&sid);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
             return;
         };
         let statuses = client.statuses().unwrap_or_default();
@@ -939,6 +1020,14 @@ impl Worker {
     }
 
     fn new_session(&mut self) {
+        if self.ollama_active {
+            self.track = None;
+            let id = self.new_local_session("New chat");
+            self.active = Some(id.clone());
+            self.emit(Ev::SessionCreated(id));
+            self.emit_local_sessions();
+            return;
+        }
         let Some(client) = self.client.clone() else {
             self.emit(Ev::Error("Kilo is not connected yet".into()));
             return;
@@ -952,6 +1041,193 @@ impl Worker {
                 self.dirty = true;
             }
             Err(e) => self.emit(Ev::Error(format!("Could not create a session: {e}"))),
+        }
+    }
+
+    fn is_local_session(&self, id: &str) -> bool {
+        self.ollama_sessions.iter().any(|s| s.id == id)
+    }
+
+    fn new_local_session(&mut self, title: &str) -> String {
+        self.ollama_next += 1;
+        let id = format!("ollama-{}", self.ollama_next);
+        let now = now_ms();
+        self.ollama_sessions.push(LocalSession {
+            id: id.clone(),
+            title: title.chars().take(48).collect(),
+            messages: Vec::new(),
+            created: now,
+            updated: now,
+        });
+        id
+    }
+
+    fn local_infos(&self) -> Vec<SessionInfo> {
+        let mut sessions: Vec<SessionInfo> = self
+            .ollama_sessions
+            .iter()
+            .map(|s| SessionInfo {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                time: SessionTime {
+                    created: s.created,
+                    updated: s.updated,
+                },
+                tokens: None,
+                parent_id: None,
+            })
+            .collect();
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.time.updated));
+        sessions
+    }
+
+    fn emit_local_sessions(&mut self) {
+        self.emit(Ev::Sessions(self.local_infos()));
+        self.sessions_dirty = false;
+        self.last_sessions = Instant::now();
+    }
+
+    fn emit_local_messages(&mut self, sid: &str) {
+        let Some(session) = self.ollama_sessions.iter().find(|s| s.id == sid) else {
+            return;
+        };
+        let messages = session.messages.clone();
+        let status = if self.ollama_busy {
+            RunStatus::Busy
+        } else {
+            RunStatus::Idle
+        };
+        self.emit(Ev::Messages {
+            session: sid.to_string(),
+            messages,
+            todos: Vec::new(),
+            status,
+        });
+    }
+
+    fn local_chat_messages(&self, sid: &str) -> Vec<ChatMessage> {
+        let mut out = vec![ChatMessage {
+            role: "system".into(),
+            content: OLLAMA_SYSTEM_PROMPT.into(),
+        }];
+        if let Some(session) = self.ollama_sessions.iter().find(|s| s.id == sid) {
+            for msg in &session.messages {
+                let role = if msg.is_user() {
+                    "user"
+                } else if msg.is_assistant() {
+                    "assistant"
+                } else {
+                    continue;
+                };
+                out.push(ChatMessage {
+                    role: role.into(),
+                    content: msg.plain_text(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Send a prompt to the local Ollama server, outside the Kilo session
+    /// machinery. The conversation is stored locally so the UI sees the exact
+    /// same `Messages` / `Busy` / `RunFailed` events Kilo produces.
+    fn send_ollama(&mut self, text: String, model: ModelChoice) {
+        let model_id = model.model_id.trim().to_string();
+        if model_id.is_empty() {
+            self.emit(Ev::Error(
+                "Pick an Ollama model in Settings → Models before sending.".into(),
+            ));
+            return;
+        }
+        self.ollama_active = true;
+        let sid = match self
+            .active
+            .clone()
+            .filter(|id| self.is_local_session(id))
+        {
+            Some(id) => id,
+            None => {
+                let title: String = text.lines().next().unwrap_or("").chars().take(48).collect();
+                let title = if title.trim().is_empty() {
+                    "Ollama chat"
+                } else {
+                    title.trim()
+                };
+                let id = self.new_local_session(title);
+                self.active = Some(id.clone());
+                self.emit(Ev::SessionCreated(id.clone()));
+                self.emit_local_sessions();
+                id
+            }
+        };
+        let now = now_ms();
+        if let Some(session) = self.ollama_sessions.iter_mut().find(|s| s.id == sid) {
+            session
+                .messages
+                .push(local_message(format!("msg_{now}_u"), "user", &text));
+            session.updated = now;
+        }
+        let chat = self.local_chat_messages(&sid);
+        self.ollama_busy = true;
+        self.ollama_generation += 1;
+        let generation = self.ollama_generation;
+        self.run_busy.set(true);
+        self.emit(Ev::Busy {
+            session: sid.clone(),
+            status: RunStatus::Busy,
+        });
+        self.emit_local_messages(&sid);
+        let base = self.ollama_base.clone();
+        let tx = self.ollama_tx.clone();
+        let thread_sid = sid.clone();
+        let _ = std::thread::Builder::new()
+            .name("oxicode-ollama".into())
+            .spawn(move || {
+                let result = OllamaClient::new(base).chat(&model_id, &chat);
+                let _ = tx.send(OllamaReply {
+                    session: thread_sid,
+                    generation,
+                    result,
+                });
+            });
+    }
+
+    fn poll_ollama(&mut self) {
+        while let Ok(reply) = self.ollama_rx.try_recv() {
+            if reply.generation != self.ollama_generation {
+                continue;
+            }
+            self.ollama_busy = false;
+            match reply.result {
+                Ok(text) => {
+                    let now = now_ms();
+                    if let Some(session) =
+                        self.ollama_sessions.iter_mut().find(|s| s.id == reply.session)
+                    {
+                        session
+                            .messages
+                            .push(local_message(format!("msg_{now}_a"), "assistant", &text));
+                        session.updated = now;
+                    }
+                    self.emit_local_messages(&reply.session);
+                    self.emit(Ev::Busy {
+                        session: reply.session.clone(),
+                        status: RunStatus::Idle,
+                    });
+                    self.emit_local_sessions();
+                }
+                Err(message) => {
+                    self.run_busy.set(false);
+                    self.emit(Ev::RunFailed {
+                        session: reply.session.clone(),
+                        message,
+                    });
+                    self.emit(Ev::Busy {
+                        session: reply.session,
+                        status: RunStatus::Idle,
+                    });
+                }
+            }
         }
     }
 
@@ -988,6 +1264,22 @@ impl Worker {
         variant: Option<String>,
         images: Vec<(String, Vec<u8>)>,
     ) {
+        if route_for(model.as_ref()) == Route::Ollama {
+            if let Some(model) = model {
+                self.send_ollama(text, model);
+                return;
+            }
+        }
+        // Switching back to Kilo: drop the local Ollama session as the active
+        // one so a Kilo session is created for this prompt.
+        if self
+            .active
+            .as_deref()
+            .is_some_and(|id| self.is_local_session(id))
+        {
+            self.active = None;
+        }
+        self.ollama_active = false;
         if self.client.is_none() {
             self.emit(Ev::Error("Kilo is not connected yet".into()));
             return;
@@ -1099,6 +1391,22 @@ impl Worker {
     }
 
     fn abort(&mut self) {
+        if self
+            .active
+            .as_deref()
+            .is_some_and(|id| self.is_local_session(id))
+            || (self.ollama_busy && self.client.is_none())
+        {
+            self.ollama_generation += 1;
+            self.ollama_busy = false;
+            if let Some(sid) = self.active.clone().filter(|id| self.is_local_session(id)) {
+                self.emit(Ev::Busy {
+                    session: sid,
+                    status: RunStatus::Idle,
+                });
+            }
+            return;
+        }
         let (Some(client), Some(sid)) = (self.client.clone(), self.active.clone()) else {
             return;
         };
@@ -1115,6 +1423,17 @@ impl Worker {
     }
 
     fn delete_session(&mut self, id: String) {
+        if self.is_local_session(&id) {
+            self.ollama_sessions.retain(|s| s.id != id);
+            if self.active.as_deref() == Some(id.as_str()) {
+                self.active = None;
+                self.ollama_generation += 1;
+                self.ollama_busy = false;
+                self.emit(Ev::SessionGone(id));
+            }
+            self.emit_local_sessions();
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1217,6 +1536,7 @@ impl Worker {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        self.poll_ollama();
         if let Some(bin) = self.signin_bin.clone() {
             if now.duration_since(self.last_signin_check) > Duration::from_secs(2) {
                 self.last_signin_check = now;

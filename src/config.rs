@@ -15,6 +15,11 @@ impl ModelChoice {
         let id = id.strip_suffix(":free").unwrap_or(id);
         id.to_string()
     }
+
+    /// True when this selection targets the local Ollama provider.
+    pub fn is_ollama(&self) -> bool {
+        self.provider_id.eq_ignore_ascii_case(crate::agent::ollama::PROVIDER_ID)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -118,6 +123,10 @@ pub struct Settings {
     pub exclude_patterns: Vec<String>,
     /// Most-recently opened workspaces (one or more root folders each).
     pub recent_workspaces: Vec<RecentWorkspace>,
+    /// Ollama server base URL for the local model provider.
+    pub ollama_base_url: String,
+    /// The Ollama model used when the Ollama provider is selected.
+    pub ollama_model: String,
 }
 
 /// A named prompt the user saved from the agent composer.
@@ -506,6 +515,8 @@ impl Default for Settings {
             file_associations: std::collections::BTreeMap::new(),
             exclude_patterns: Vec::new(),
             recent_workspaces: Vec::new(),
+            ollama_base_url: crate::agent::ollama::DEFAULT_BASE_URL.to_string(),
+            ollama_model: String::new(),
         }
     }
 }
