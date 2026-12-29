@@ -110,6 +110,17 @@ impl SignInState {
         self.succeeded_at = None;
     }
 
+    /// Another status path (profile refresh, kernel ready, account poll)
+    /// reported the account signed in: drop any stale failure state and close
+    /// the card. A flow still starting or waiting flips to the success card.
+    pub fn confirm_signed_in(&mut self) {
+        if self.has_failed() {
+            *self = SignInState::default();
+        } else if self.is_waiting() {
+            self.succeed();
+        }
+    }
+
     pub fn is_starting(&self) -> bool {
         self.phase == SignInPhase::Starting
     }
@@ -957,5 +968,43 @@ world"
         );
         state.fail("Sign-in failed: refused");
         assert_eq!(state.error.as_deref(), Some("Sign-in failed: refused"));
+    }
+
+    #[test]
+    fn failure_is_dropped_when_success_lands_for_the_same_attempt() {
+        let mut state = SignInState::default();
+        state.begin();
+        state.challenge(
+            Some("https://uts.kiloapps.io/device".into()),
+            Some("ABCD-EFGH".into()),
+        );
+        state.fail("Sign-in failed: --auto auto-approve permissions that are not explicitly denied (dangerous!)");
+        assert!(state.has_failed());
+        state.succeed();
+        assert!(state.is_succeeded());
+        assert!(state.error.is_none());
+        assert!(state.succeeded_at.is_some());
+        state.fail("Sign-in failed: late duplicate");
+        assert!(state.is_succeeded(), "late failure cannot override success");
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn signed_in_status_from_another_path_clears_stale_failure() {
+        let mut failed = SignInState::default();
+        failed.begin();
+        failed.fail("Sign-in failed: --auto auto-approve permissions that are not explicitly denied (dangerous!)");
+        assert!(failed.has_failed());
+        failed.confirm_signed_in();
+        assert_eq!(failed.phase, SignInPhase::Idle);
+        assert!(failed.error.is_none());
+        assert!(!failed.is_open());
+
+        let mut waiting = SignInState::default();
+        waiting.begin();
+        waiting.challenge(Some("https://uts.kiloapps.io/device".into()), None);
+        waiting.confirm_signed_in();
+        assert!(waiting.is_succeeded());
+        assert!(waiting.error.is_none());
     }
 }

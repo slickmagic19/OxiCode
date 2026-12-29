@@ -2396,6 +2396,27 @@ _Exported from OxiCode_
         }
     }
 
+    /// Drop queued red sign-in failure toasts from the current attempt.
+    fn drop_signin_failure_toasts(&mut self) {
+        self.toasts
+            .retain(|t| !(t.error && t.text.starts_with("Sign-in failed")));
+    }
+
+    /// An account status check reported signed in by another path (profile
+    /// refresh, kernel ready): clear stale sign-in error state and close the
+    /// card instead of leaving a failure on screen.
+    fn clear_stale_signin_error(&mut self) {
+        let had_failure = self.agent.signin.has_failed();
+        let was_waiting = self.agent.signin.is_waiting();
+        self.agent.signin.confirm_signed_in();
+        if had_failure {
+            self.drop_signin_failure_toasts();
+        }
+        if was_waiting {
+            self.toast("Signed in to Kilo Code", false);
+        }
+    }
+
     fn workspace_name(&self) -> String {
         self.workspace
             .as_ref()
@@ -3996,6 +4017,9 @@ _Exported from OxiCode_
                                 names.into_iter().next()
                             };
                         }
+                        if self.agent.profile.is_some() {
+                            self.clear_stale_signin_error();
+                        }
                     }
                 }
                 Ev::Connected(ok) => self.agent.connected = ok,
@@ -4015,6 +4039,7 @@ _Exported from OxiCode_
                             | crate::agent::types::SignInPhase::Failed
                             | crate::agent::types::SignInPhase::TimedOut
                     );
+                    self.drop_signin_failure_toasts();
                     self.agent.signin.succeed();
                     self.agent.signout_error = None;
                     if was_open {
@@ -4023,22 +4048,38 @@ _Exported from OxiCode_
                     self.agent_cmd.send(Cmd::Refresh);
                 }
                 Ev::Profile(profile) => {
+                    let signed_in = profile.is_some();
                     self.agent.profile = profile;
+                    if signed_in {
+                        self.agent.signout_error = None;
+                        self.agent.signout_pending = false;
+                        self.clear_stale_signin_error();
+                    }
                 }
                 Ev::SignInFailed(text) => {
-                    let duplicate = self.agent.signin.error.as_deref() == Some(text.as_str());
-                    self.agent.signin.fail(text.clone());
                     self.agent.installing = false;
-                    if !duplicate {
-                        self.toast(text, true);
+                    if self.agent.profile.is_some() {
+                        self.clear_stale_signin_error();
+                        self.agent_cmd.send(Cmd::Refresh);
+                    } else {
+                        let duplicate = self.agent.signin.error.as_deref() == Some(text.as_str());
+                        self.agent.signin.fail(text.clone());
+                        if !duplicate {
+                            self.toast(text, true);
+                        }
+                        self.agent_open = true;
                     }
-                    self.agent_open = true;
                 }
                 Ev::SignInTimedOut(text) => {
-                    self.agent.signin.timeout(text.clone());
                     self.agent.installing = false;
-                    self.toast(text, true);
-                    self.agent_open = true;
+                    if self.agent.profile.is_some() {
+                        self.clear_stale_signin_error();
+                        self.agent_cmd.send(Cmd::Refresh);
+                    } else {
+                        self.agent.signin.timeout(text.clone());
+                        self.toast(text, true);
+                        self.agent_open = true;
+                    }
                 }
                 Ev::SignedOut => {
                     self.agent.profile = None;
