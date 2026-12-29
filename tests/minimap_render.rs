@@ -212,7 +212,7 @@ fn paint_mesh(buf: &mut [u8], width: usize, height: usize, mesh: &Mesh, clip: Re
 
 fn render_dir() -> PathBuf {
     let dir = std::env::var("MINIMAP_RENDER_DIR").unwrap_or_else(|_| {
-        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\OXIC-71".into()
+        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\OXIC-79".into()
     });
     fs::create_dir_all(&dir).expect("create render dir");
     PathBuf::from(dir)
@@ -249,9 +249,20 @@ fn capture(
     events: Vec<Event>,
     name: &str,
 ) -> egui::FullOutput {
+    capture_frames(ctx, size, file, events, name, 3)
+}
+
+fn capture_frames(
+    ctx: &Context,
+    size: Vec2,
+    file: &mut OpenFile,
+    events: Vec<Event>,
+    name: &str,
+    frames: usize,
+) -> egui::FullOutput {
     let mut textures = TexMap::new();
     let mut shapes = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..frames {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
             events: events.clone(),
@@ -323,9 +334,9 @@ fn minimap_canvas(output: &egui::FullOutput, size: Vec2) -> Rect {
     rect_shapes(output)
         .into_iter()
         .find(|(r, f)| {
-            *f == DARK.panel_soft
+            *f == minimap::canvas_color(&DARK)
                 && (r.width() - minimap::WIDTH).abs() < 1.0
-                && r.left() > size.x - 200.0
+                && r.left() > size.x - 150.0
                 && r.height() > 100.0
         })
         .map(|(r, _)| r)
@@ -388,7 +399,12 @@ fn minimap_bars_read_like_text_with_syntax_colours() {
         let inner = minimap::inner_rect(canvas);
         assert!(
             (canvas.width() - minimap::WIDTH).abs() < 0.6,
-            "{label}: minimap is ~90pt wide, got {}",
+            "{label}: minimap is ~60pt wide, got {}",
+            canvas.width()
+        );
+        assert!(
+            canvas.width() <= 61.0,
+            "{label}: minimap reads as a slim sliver ({}pt)",
             canvas.width()
         );
         assert!(
@@ -454,7 +470,12 @@ fn minimap_bars_read_like_text_with_syntax_colours() {
         }
         assert!(
             !fills.contains(&DARK.syn_kw.to_array()),
-            "{label}: bars are dimmed to ~0.55 alpha, not full syntax colour"
+            "{label}: bars are dimmed to ~0.45 alpha, not full syntax colour"
+        );
+        let alpha = (255.0 * minimap::BAR_ALPHA + 0.5) as u8;
+        assert!(
+            fills.iter().all(|f| f[3] == alpha),
+            "{label}: every bar uses the soft {alpha} alpha"
         );
 
         // Left separator: a 1px vertical line on the canvas edge.
@@ -500,20 +521,39 @@ fn minimap_bars_read_like_text_with_syntax_colours() {
 
 #[test]
 fn minimap_hover_highlights_line_and_shows_preview() {
-    let ctx = context();
     let size = vec2(1280.0, 720.0);
-    let mut file = fixture_file();
-    let _ = frame(&ctx, size, &mut file, Vec::new());
-    let out = frame(&ctx, size, &mut file, Vec::new());
+    let scratch = context();
+    let mut scratch_file = fixture_file();
+    let _ = frame(&scratch, size, &mut scratch_file, Vec::new());
+    let out = frame(&scratch, size, &mut scratch_file, Vec::new());
     let canvas = minimap_canvas(&out, size);
 
     let hover = pos2(canvas.center().x, canvas.top() + canvas.height() * 0.25);
-    let out = capture(
+    // The preview waits for the pointer to settle: a quick pass-through keeps
+    // the line highlight but must not open the preview card.
+    let early = frame(
+        &scratch,
+        size,
+        &mut scratch_file,
+        vec![Event::PointerMoved(hover)],
+    );
+    let early_card = rect_shapes(&early).into_iter().any(|(r, f)| {
+        f == DARK.panel_soft && r.width() >= 190.0 && r.right() < canvas.left() + 1.0
+    });
+    assert!(
+        !early_card,
+        "preview stays hidden while the pointer is still settling"
+    );
+    // Resting on the minimap for longer than HOVER_DELAY opens the preview.
+    let ctx = context();
+    let mut file = fixture_file();
+    let out = capture_frames(
         &ctx,
         size,
         &mut file,
         vec![Event::PointerMoved(hover)],
         "minimap-hover-1280x720.png",
+        24,
     );
     // Hover band: a wash(22) rect inside the canvas covering one line row.
     let band = rect_shapes(&out).into_iter().find(|(r, f)| {
@@ -524,10 +564,11 @@ fn minimap_hover_highlights_line_and_shows_preview() {
         "hovering the minimap highlights the nearest line"
     );
 
-    // Preview card sits left of the minimap and shows fixture source lines.
+    // Preview card sits left of the minimap, trimmed to ~240pt and shows
+    // fixture source lines.
     let preview_rect = rect_shapes(&out).into_iter().find(|(r, f)| {
         *f == DARK.panel_soft
-            && r.width() >= 250.0
+            && r.width() >= minimap::PREVIEW_W - 40.0
             && r.width() <= minimap::PREVIEW_W + 1.0
             && (r.right() - (canvas.left() - 8.0)).abs() < 1.0
     });
@@ -536,6 +577,16 @@ fn minimap_hover_highlights_line_and_shows_preview() {
         "hover preview card painted left of the minimap"
     );
     let preview = preview_rect.unwrap().0;
+    assert!(
+        (preview.width() - minimap::PREVIEW_W).abs() < 1.0,
+        "preview card is trimmed to {}pt, got {}",
+        minimap::PREVIEW_W,
+        preview.width()
+    );
+    assert!(
+        minimap::PREVIEW_W <= 240.0,
+        "preview stays compact left of the minimap"
+    );
     let texts = text_shapes(&out);
     let inside: Vec<&(String, Pos2, f32)> = texts
         .iter()

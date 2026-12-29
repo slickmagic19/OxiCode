@@ -315,9 +315,9 @@ fn minimap_canvas(shapes: &[egui::epaint::ClippedShape], size: Vec2) -> Rect {
     rects_of(shapes)
         .into_iter()
         .find(|(r, f)| {
-            *f == DARK.panel_soft
+            *f == minimap::canvas_color(&DARK)
                 && (r.width() - minimap::WIDTH).abs() < 1.0
-                && r.left() > size.x - 200.0
+                && r.left() > size.x - 150.0
                 && r.height() > 100.0
         })
         .map(|(r, _)| r)
@@ -399,7 +399,7 @@ fn render_minimap_with_hover_preview_at_both_sizes() {
             }
         }
         let hover = pos2(canvas.center().x, canvas.top() + canvas.height() * 0.25);
-        for _ in 0..3 {
+        for _ in 0..20 {
             shapes = s
                 .frame(size, vec![Event::PointerMoved(hover)], |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
@@ -410,7 +410,7 @@ fn render_minimap_with_hover_preview_at_both_sizes() {
         }
         let preview = rects_of(&shapes).into_iter().find(|(r, f)| {
             *f == DARK.panel_soft
-                && r.width() >= 250.0
+                && r.width() >= minimap::PREVIEW_W - 40.0
                 && r.width() <= minimap::PREVIEW_W + 1.0
                 && (r.right() - (canvas.left() - 8.0)).abs() < 1.0
         });
