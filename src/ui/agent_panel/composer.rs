@@ -15,7 +15,6 @@ pub enum Picker {
     Agent,
     Model,
     Reasoning,
-    Templates,
 }
 
 fn mention_boundary(c: char) -> bool {
@@ -466,25 +465,6 @@ pub fn composer(
         };
     }
     chip_rects.push((Picker::Agent, agent_chip.rect));
-    let templates_label = "Templates";
-    if budget >= chip_width(ui, templates_label) {
-        let templates_chip = dd_chip(
-            &mut row,
-            Icon::FileText,
-            templates_label,
-            theme,
-            state.picker == Some(Picker::Templates),
-        );
-        if templates_chip.clicked() {
-            state.picker = if state.picker == Some(Picker::Templates) {
-                None
-            } else {
-                Some(Picker::Templates)
-            };
-        }
-        chip_rects.push((Picker::Templates, templates_chip.rect));
-        budget -= templates_chip.rect.width() + 8.0;
-    }
     let model_label = prefs
         .model
         .map(|m| {
@@ -794,134 +774,6 @@ fn picker(
                             }
                             if row(ui, "Add provider…", theme).clicked() {
                                 chosen = Some(AgentAction::AddProvider);
-                            }
-                        }
-                        Some(Picker::Templates) => {
-                            ui.label(
-                                egui::RichText::new("Save current prompt")
-                                    .size(10.0)
-                                    .color(theme.text_faint),
-                            );
-                            crate::ui::field(
-                                ui,
-                                ui.available_width(),
-                                &mut state.template_name,
-                                crate::ui::Field::new("composer-template-name", 11.5, theme)
-                                    .hint("Template name"),
-                                theme,
-                            );
-                            let can_save = !state.composer.trim().is_empty();
-                            if row(ui, "Save template", theme).clicked() && can_save {
-                                let prompt = state.composer.trim().to_string();
-                                let name = if state.template_name.trim().is_empty() {
-                                    prompt
-                                        .lines()
-                                        .next()
-                                        .unwrap_or("Template")
-                                        .chars()
-                                        .take(40)
-                                        .collect::<String>()
-                                } else {
-                                    state.template_name.trim().to_string()
-                                };
-                                if crate::config::upsert_template(
-                                    &mut state.templates,
-                                    &name,
-                                    &prompt,
-                                ) {
-                                    crate::config::save_templates(&state.templates);
-                                    state.template_name.clear();
-                                }
-                            }
-                            ui.separator();
-                            if state.templates.is_empty() {
-                                ui.label(
-                                    egui::RichText::new("No saved templates yet")
-                                        .size(11.0)
-                                        .color(theme.text_faint),
-                                );
-                            }
-                            let mut delete: Option<String> = None;
-                            let mut apply: Option<usize> = None;
-                            egui::ScrollArea::vertical()
-                                .id_salt("composer-templates")
-                                .max_height(200.0)
-                                .show(ui, |ui| {
-                                    for (i, t) in state.templates.iter().enumerate() {
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            egui::vec2(ui.available_width(), 26.0),
-                                            Sense::click(),
-                                        );
-                                        if resp.hovered() {
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                CornerRadius::same(5),
-                                                super::style::hover_fill(),
-                                            );
-                                        }
-                                        ui.painter().text(
-                                            egui::pos2(rect.left() + 8.0, rect.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            crate::design::ellipsize(
-                                                &t.name,
-                                                rect.width() - 40.0,
-                                                6.2,
-                                            ),
-                                            crate::theme::ui_font(12.0),
-                                            if resp.hovered() {
-                                                theme.text
-                                            } else {
-                                                theme.text_dim
-                                            },
-                                        );
-                                        let del_rect = egui::Rect::from_center_size(
-                                            egui::pos2(rect.right() - 14.0, rect.center().y),
-                                            Vec2::splat(18.0),
-                                        );
-                                        let del = ui.interact(
-                                            del_rect,
-                                            ui.scope_id().with(("template-del", i)),
-                                            Sense::click(),
-                                        );
-                                        if del.hovered() {
-                                            ui.painter().rect_filled(
-                                                del_rect,
-                                                CornerRadius::same(4),
-                                                super::style::hover_fill(),
-                                            );
-                                        }
-                                        icons::paint(
-                                            ui.painter(),
-                                            egui::Rect::from_center_size(
-                                                del_rect.center(),
-                                                Vec2::splat(10.0),
-                                            ),
-                                            Icon::Close,
-                                            theme.text_faint,
-                                            1.0,
-                                        );
-                                        if del.clicked() {
-                                            delete = Some(t.name.clone());
-                                        } else if resp.clicked() {
-                                            apply = Some(i);
-                                        }
-                                    }
-                                });
-                            if let Some(name) = delete {
-                                crate::config::delete_template(&mut state.templates, &name);
-                                crate::config::save_templates(&state.templates);
-                            }
-                            if let Some(i) = apply {
-                                if let Some(t) = state.templates.get(i) {
-                                    state.composer = t.prompt.clone();
-                                    state.focus_composer = true;
-                                    close = true;
-                                }
-                            }
-                            ui.separator();
-                            if row(ui, "Manage templates…", theme).clicked() {
-                                state.templates_open = true;
-                                close = true;
                             }
                         }
                         None => {}

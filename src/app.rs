@@ -3707,9 +3707,6 @@ _Exported from OxiCode_
                     self.save_agent_store();
                     self.agent_cmd.send(Cmd::DeleteSession(id));
                 }
-                AgentAction::ToggleSessionSidebar => {
-                    self.agent_ui.sidebar_open = !self.agent_ui.sidebar_open;
-                }
                 AgentAction::ToggleSplit => {
                     if !self.agent_ui.split {
                         let active = self.agent.active.clone();
@@ -3727,7 +3724,6 @@ _Exported from OxiCode_
                         if let Some(second) = self.agent_ui.second.as_deref_mut() {
                             second.templates = templates;
                             second.mention_files = mention_files;
-                            second.sidebar_open = false;
                         }
                     } else {
                         self.agent_ui.toggle_split(None, None);

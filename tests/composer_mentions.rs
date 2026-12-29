@@ -5,7 +5,7 @@ use egui::{pos2, vec2, Context, Event, Modifiers, RawInput, Rect};
 use oxicode::agent::types::AgentStatus;
 use oxicode::config::PromptTemplate;
 use oxicode::theme::{self, DARK};
-use oxicode::ui::agent_panel::composer::{active_mention, apply_mention, mention_matches, Picker};
+use oxicode::ui::agent_panel::composer::{active_mention, apply_mention, mention_matches};
 use oxicode::ui::agent_panel::{self, AgentData, AgentPrefs, AgentUi};
 
 fn prefs() -> AgentPrefs<'static> {
@@ -226,57 +226,29 @@ fn typing_at_opens_picker_and_enter_inserts_mention() {
 }
 
 #[test]
-fn templates_popover_applies_saved_template() {
+fn templates_chip_is_gone_from_the_composer_footer() {
     for (size, panel_w) in [(vec2(1280.0, 720.0), 440.0), (vec2(1000.0, 620.0), 400.0)] {
         let panel = panel_rect(size, panel_w);
         let ctx = context();
         let mut state = AgentUi::new();
         state.composer = "draft prompt".into();
-        state.templates = vec![
-            PromptTemplate {
-                name: "Review diff".into(),
-                prompt: "Review the diff and list risks".into(),
-            },
-            PromptTemplate {
-                name: "Write tests".into(),
-                prompt: "Add unit tests for this change".into(),
-            },
-        ];
-        state.picker = Some(Picker::Templates);
+        state.templates = vec![PromptTemplate {
+            name: "Review diff".into(),
+            prompt: "Review the diff and list risks".into(),
+        }];
+        state.templates_popup_open = true;
         for _ in 0..2 {
             run(&ctx, size, panel, Vec::new(), &mut state);
         }
         let frame = run(&ctx, size, panel, Vec::new(), &mut state);
         let labels = texts(&frame.output);
-        let row = labels
-            .iter()
-            .find(|(t, _)| t == "Review diff")
-            .cloned()
-            .unwrap_or_else(|| {
-                panic!(
-                    "templates popover lists saved templates: {:?}",
-                    labels.iter().map(|(t, _)| t).collect::<Vec<_>>()
-                )
-            });
-        let click = row.1.center();
-        let events = vec![
-            Event::PointerMoved(click),
-            Event::PointerButton {
-                pos: click,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: Modifiers::NONE,
-            },
-        ];
-        run(&ctx, size, panel, events, &mut state);
-        let release = vec![Event::PointerButton {
-            pos: click,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: Modifiers::NONE,
-        }];
-        run(&ctx, size, panel, release, &mut state);
-        assert_eq!(state.composer, "Review the diff and list risks");
-        assert_eq!(state.picker, None, "applying a template closes the popover");
+        assert!(
+            !labels
+                .iter()
+                .any(|(t, _)| t == "Templates" || t == "Review diff"),
+            "composer footer no longer hosts Images/Templates picker: {:?}",
+            labels.iter().map(|(t, _)| t).collect::<Vec<_>>()
+        );
+        assert_eq!(state.composer, "draft prompt");
     }
 }
