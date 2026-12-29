@@ -186,6 +186,42 @@ pub fn account_status(bin: &Path) -> Option<(bool, String)> {
     Some((signed_in, text.trim().to_string()))
 }
 
+/// `kilo account login --device` arguments, shared by the worker and tests.
+pub const LOGIN_ARGS: [&str; 3] = ["account", "login", "--device"];
+/// `kilo account logout` arguments, the force sign-out fallback.
+pub const LOGOUT_ARGS: [&str; 2] = ["account", "logout"];
+
+/// Sign out with the Kilo CLI itself, used when the server's HTTP sign-out
+/// fails. Returns the CLI's output on success, or the concrete error.
+pub fn account_logout(bin: &Path) -> Result<String, String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(LOGOUT_ARGS).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Could not run `kilo account logout`: {e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = text.trim().to_string();
+    if out.status.success() {
+        Ok(text)
+    } else if text.is_empty() {
+        Err(format!("`kilo account logout` failed ({})", out.status))
+    } else {
+        Err(format!(
+            "`kilo account logout` failed ({}): {text}",
+            out.status
+        ))
+    }
+}
+
 pub fn free_port() -> u16 {
     std::net::TcpListener::bind(("127.0.0.1", 0))
         .and_then(|l| l.local_addr())

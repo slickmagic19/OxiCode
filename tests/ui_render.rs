@@ -5,7 +5,7 @@
 //! layouts that try to paint outside the window.
 
 use egui::{pos2, vec2, Context, RawInput, Rect};
-use oxicode::agent::types::{AgentStatus, SignInState};
+use oxicode::agent::types::{AgentStatus, SignInPhase, SignInState};
 use oxicode::config::Settings;
 use oxicode::editor::Buffer;
 use oxicode::theme::{self, DARK};
@@ -242,10 +242,12 @@ fn agent_signin_card_fits_at_minimum_width() {
         },
         connected: true,
         signin: SignInState {
+            phase: SignInPhase::Waiting,
             waiting: true,
             url: Some("https://uts.kiloapps.io/device".into()),
             code: Some("ZGPQ-KCXS".into()),
             error: None,
+            browser_error: None,
         },
         ..AgentData::default()
     };
