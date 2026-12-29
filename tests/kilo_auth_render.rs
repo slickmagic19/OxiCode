@@ -46,7 +46,7 @@ fn ready_data() -> AgentData {
 
 fn render_dir() -> PathBuf {
     let dir = std::env::var("KILO_AUTH_RENDER_DIR").unwrap_or_else(|_| {
-        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\kilo-auth".into()
+        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\W5F-3".into()
     });
     fs::create_dir_all(&dir).expect("create render dir");
     PathBuf::from(dir)
@@ -68,10 +68,38 @@ fn assert_inside(out: &egui::FullOutput, size: egui::Vec2) {
     }
 }
 
-fn capture(size: egui::Vec2, name: &str, mut build: impl FnMut(&mut egui::Ui)) {
+fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+    match shape {
+        egui::epaint::Shape::Text(t) => out.push(t.galley.text().to_string()),
+        egui::epaint::Shape::Vec(items) => {
+            for item in items {
+                collect_texts(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_text_rects(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+    match shape {
+        egui::epaint::Shape::Text(t) => out.push((
+            t.galley.text().to_string(),
+            Rect::from_min_size(t.pos, t.galley.size()),
+        )),
+        egui::epaint::Shape::Vec(items) => {
+            for item in items {
+                collect_text_rects(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn capture(size: egui::Vec2, name: &str, mut build: impl FnMut(&mut egui::Ui)) -> Vec<String> {
     let ctx = context();
     let mut textures = TexMap::new();
     let mut shapes = Vec::new();
+    let mut texts = Vec::new();
     for _ in 0..3 {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
@@ -82,6 +110,10 @@ fn capture(size: egui::Vec2, name: &str, mut build: impl FnMut(&mut egui::Ui)) {
         apply_deltas(&mut textures, &out.textures_delta);
         assert_inside(&out, size);
         out.textures_delta.clear();
+        texts.clear();
+        for shape in &out.shapes {
+            collect_texts(&shape.shape, &mut texts);
+        }
         shapes = out.shapes;
     }
     let prims = ctx.tessellate(shapes, 1.0);
@@ -105,6 +137,7 @@ fn capture(size: egui::Vec2, name: &str, mut build: impl FnMut(&mut egui::Ui)) {
     let path = render_dir().join(name);
     save_png(&path, w, h, &buf);
     println!("wrote {}", path.display());
+    texts
 }
 
 fn sizes() -> [(&'static str, egui::Vec2); 2] {
@@ -114,8 +147,9 @@ fn sizes() -> [(&'static str, egui::Vec2); 2] {
     ]
 }
 
-fn render_agent_card(size: egui::Vec2, name: &str, data: &AgentData) {
+fn render_agent_card(size: egui::Vec2, name: &str, data: &AgentData) -> Vec<String> {
     let mut state = AgentUi::new();
+    state.stick_bottom = true;
     let panel_w = if size.x >= 1200.0 { 560.0 } else { 480.0 };
     capture(size, name, |ui| {
         egui::Panel::right("kilo-auth-card-render")
@@ -127,7 +161,7 @@ fn render_agent_card(size: egui::Vec2, name: &str, data: &AgentData) {
             .show(ui, |ui| {
                 let _ = agent_panel::show(ui, data, &mut state, &DARK, prefs());
             });
-    });
+    })
 }
 
 #[test]
@@ -141,6 +175,7 @@ fn render_signin_waiting_with_code_at_both_sizes() {
             code: Some("DVTT-RMMK".into()),
             error: None,
             browser_error: None,
+            succeeded_at: None,
         };
         render_agent_card(size, &format!("signin-waiting-{label}.png"), &data);
     }
@@ -157,8 +192,9 @@ fn render_signin_error_with_retry_at_both_sizes() {
             code: Some("DVTT-RMMK".into()),
             error: None,
             browser_error: None,
+            succeeded_at: None,
         };
-        state.fail("Sign-in timed out after 5 minutes. Try again, or run `kilo account login --device` in a terminal.");
+        state.fail("Sign-in failed: timed out after 5 minutes. Try again, or run `kilo account login --device` in a terminal.");
         state.browser_error = Some("ShellExecuteW failed with code 5".into());
         data.signin = state;
         render_agent_card(size, &format!("signin-error-{label}.png"), &data);
@@ -268,6 +304,265 @@ fn render_signed_in_account_badge_at_both_sizes() {
         let path = render_dir().join(format!("signed-in-badge-{label}.png"));
         save_png(&path, w, h, &buf);
         println!("wrote {}", path.display());
+    }
+}
+
+#[test]
+fn render_signin_idle_card_at_both_sizes() {
+    for (label, size) in sizes() {
+        let data = ready_data();
+        assert!(data.profile.is_none());
+        let texts = render_agent_card(size, &format!("signin-idle-{label}.png"), &data);
+        assert!(
+            texts.iter().any(|t| t == "Sign in to Kilo Code"),
+            "title: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Sign in"),
+            "one Sign in button: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("without a terminal")),
+            "calm description: {texts:?}"
+        );
+    }
+}
+
+#[test]
+fn render_signin_starting_card_at_both_sizes() {
+    for (label, size) in sizes() {
+        let mut data = ready_data();
+        data.signin.begin();
+        let texts = render_agent_card(size, &format!("signin-starting-{label}.png"), &data);
+        assert!(
+            texts.iter().any(|t| t == "Starting Kilo sign-in…"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Cancel"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t == "Sign-in failed"),
+            "no error while starting"
+        );
+    }
+}
+
+#[test]
+fn render_signin_signed_in_card_at_both_sizes() {
+    for (label, size) in sizes() {
+        let mut data = ready_data();
+        data.profile = Some(Profile {
+            name: "Achi".into(),
+            email: "achi@example.com".into(),
+        });
+        data.signin.begin();
+        data.signin.challenge(
+            Some("https://uts.kiloapps.io/device".into()),
+            Some("XBKM-NBFM".into()),
+        );
+        data.signin.succeed();
+        let texts = render_agent_card(size, &format!("signin-signed-in-{label}.png"), &data);
+        assert!(
+            texts.iter().any(|t| t == "Signed in to Kilo Code"),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Done"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t.contains("Achi")),
+            "the account name is shown: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Sign-in failed")),
+            "a signed-in flow never shows an error: {texts:?}"
+        );
+    }
+}
+
+#[test]
+fn render_signin_plain_error_card_at_both_sizes() {
+    for (label, size) in sizes() {
+        let mut data = ready_data();
+        data.signin.begin();
+        data.signin.challenge(
+            Some("https://uts.kiloapps.io/device".into()),
+            Some("XBKM-NBFM".into()),
+        );
+        data.signin.fail("Sign-in failed: device code expired");
+        let texts = render_agent_card(size, &format!("signin-failed-{label}.png"), &data);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Sign-in failed: device code expired")),
+            "plain reason: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Retry"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "kilo account login --device"),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Open browser & sign in"),
+            "no stale primary action"
+        );
+    }
+}
+
+fn render_account_card(
+    size: egui::Vec2,
+    name: &str,
+    profile: Option<&Profile>,
+) -> Vec<(String, Rect)> {
+    let ctx = context();
+    let mut settings = Settings::default();
+    let update = oxicode::update::Updater::new();
+    let mut textures = TexMap::new();
+    let mut shapes = Vec::new();
+    let mut labelled: Vec<(String, Rect)> = Vec::new();
+    for frame in 0..3 {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            focused: true,
+            ..Default::default()
+        };
+        let mut page = if frame == 0 {
+            Page::TextEditor
+        } else {
+            Page::Application
+        };
+        let mut scope = Scope::User;
+        let mut out = ctx.run_ui(input, |ui| {
+            let action = settings_view::show(
+                ui,
+                &mut settings,
+                View {
+                    status: &AgentStatus::Offline("Kilo Code CLI not found".into()),
+                    has_workspace: false,
+                    baseline: &Settings::default(),
+                    model_label: "kilo-auto/free",
+                    usage: Default::default(),
+                    profile,
+                    update: &update,
+                },
+                &mut page,
+                &mut scope,
+                &DARK,
+            );
+            assert!(
+                !action.sign_in && !action.sign_in_again && !action.sign_out,
+                "a render makes no account action"
+            );
+        });
+        apply_deltas(&mut textures, &out.textures_delta);
+        out.textures_delta.clear();
+        assert_inside(&out, size);
+        labelled.clear();
+        for shape in &out.shapes {
+            collect_text_rects(&shape.shape, &mut labelled);
+        }
+        shapes = out.shapes;
+    }
+    let prims = ctx.tessellate(shapes, 1.0);
+    let (w, h) = (size.x as usize, size.y as usize);
+    let mut buf = vec![0u8; w * h * 4];
+    for p in buf.chunks_exact_mut(4) {
+        p[0] = DARK.bg.r();
+        p[1] = DARK.bg.g();
+        p[2] = DARK.bg.b();
+        p[3] = 255;
+    }
+    for prim in &prims {
+        let Primitive::Mesh(mesh) = &prim.primitive else {
+            continue;
+        };
+        if let Some(tex) = textures.get(&mesh.texture_id) {
+            paint_mesh(&mut buf, w, h, mesh, prim.clip_rect, tex);
+        }
+    }
+    let path = render_dir().join(name);
+    save_png(&path, w, h, &buf);
+    println!("wrote {}", path.display());
+    labelled
+}
+
+fn text_rect(labelled: &[(String, Rect)], text: &str) -> Option<Rect> {
+    labelled
+        .iter()
+        .find(|(t, _)| t == text)
+        .map(|(_, rect)| *rect)
+}
+
+#[test]
+fn account_card_layout_is_aligned_at_both_sizes() {
+    let profile = Profile {
+        name: "Achi".into(),
+        email: "achi@example.com".into(),
+    };
+    let bounds = |size: egui::Vec2| Rect::from_min_size(pos2(0.0, 0.0), size);
+    for (label, size) in sizes() {
+        let labelled =
+            render_account_card(size, &format!("account-card-{label}.png"), Some(&profile));
+        let names: Vec<&str> = labelled.iter().map(|(t, _)| t.as_str()).collect();
+        let heading = text_rect(&labelled, "Kilo Code: Account")
+            .unwrap_or_else(|| panic!("account heading missing at {label}: {names:?}"));
+        let name = text_rect(&labelled, "Achi")
+            .unwrap_or_else(|| panic!("account name missing at {label}: {names:?}"));
+        let again = text_rect(&labelled, "Sign in again")
+            .unwrap_or_else(|| panic!("Sign in again missing at {label}: {names:?}"));
+        let out = text_rect(&labelled, "Sign out")
+            .unwrap_or_else(|| panic!("Sign out missing at {label}: {names:?}"));
+        let initial = text_rect(&labelled, "A")
+            .unwrap_or_else(|| panic!("avatar initial missing at {label}: {names:?}"));
+        let window = bounds(size);
+        for (what, rect) in [
+            ("heading", heading),
+            ("name", name),
+            ("initial", initial),
+            ("Sign in again", again),
+            ("Sign out", out),
+        ] {
+            assert!(
+                window.contains_rect(rect),
+                "{what} at {label} escapes the window: {rect:?} in {window:?}"
+            );
+        }
+        assert!(
+            (again.center().y - out.center().y).abs() <= 1.0,
+            "buttons share one row at {label}: {again:?} vs {out:?}"
+        );
+        assert!(
+            (again.height() - out.height()).abs() <= 1.0,
+            "buttons share one height at {label}: {again:?} vs {out:?}"
+        );
+        assert!(
+            again.left() < out.left(),
+            "Sign in again sits before Sign out at {label}: {again:?} vs {out:?}"
+        );
+        assert!(
+            name.bottom() <= again.top() + 1.0,
+            "the name has its own line above the buttons at {label}: name {name:?}, buttons {again:?}"
+        );
+        assert!(
+            initial.right() <= name.left() + 1.0,
+            "the avatar sits beside the name at {label}: {initial:?} vs {name:?}"
+        );
+        assert!(
+            again.left() >= heading.left(),
+            "the account control stays in the right column at {label}"
+        );
+    }
+}
+
+#[test]
+fn account_card_signed_out_variant_at_both_sizes() {
+    for (label, size) in sizes() {
+        let labelled =
+            render_account_card(size, &format!("account-card-signed-out-{label}.png"), None);
+        let names: Vec<&str> = labelled.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(text_rect(&labelled, "Sign in").is_some(), "{names:?}");
+        assert!(text_rect(&labelled, "Sign out").is_none(), "{names:?}");
+        assert!(
+            text_rect(&labelled, "Kilo Code: Account").is_some(),
+            "{names:?}"
+        );
     }
 }
 

@@ -356,24 +356,28 @@ fn find_overlays(output: &egui::FullOutput, size: Vec2) -> Overlays {
         .map(|(r, _)| *r);
     let minimap_canvas = rects
         .iter()
-        .find(|(r, f)| *f == DARK.bg && (r.width() - 80.0).abs() < 1.0 && r.left() > size.x - 140.0)
+        .find(|(r, f)| {
+            *f == DARK.panel_soft
+                && (r.width() - oxicode::ui::minimap::WIDTH).abs() < 1.0
+                && r.left() > size.x - 150.0
+        })
         .map(|(r, _)| *r);
     let canvas = minimap_canvas.unwrap_or(Rect::NOTHING);
+    let bar_alpha = (255.0 * oxicode::ui::minimap::BAR_ALPHA).round() as u8;
     let minimap_marks = rects
         .iter()
         .filter(|(r, f)| {
-            *f != DARK.bg
-                && *f != DARK.wash(34)
+            f.a() == bar_alpha
                 && r.left() >= canvas.left()
                 && r.right() <= canvas.right() + 1.0
                 && r.top() >= canvas.top() - 1.0
                 && r.bottom() <= canvas.bottom() + 1.0
-                && r.height() <= 6.0
+                && r.height() <= oxicode::ui::minimap::BAR_HEIGHT + 0.1
         })
         .count();
     let minimap_indicator = rects
         .iter()
-        .find(|(r, f)| *f == DARK.wash(34) && canvas.contains_rect(*r))
+        .find(|(r, f)| *f == DARK.wash(20) && canvas.contains_rect(*r))
         .map(|(r, _)| *r);
     Overlays {
         sticky_texts,
@@ -451,10 +455,14 @@ fn editor_overlays_render_at_both_window_sizes() {
             );
         }
         let canvas = found.minimap_canvas.expect("minimap canvas painted");
-        assert!((canvas.width() - 80.0).abs() < 1.0);
+        assert!(
+            (canvas.width() - oxicode::ui::minimap::WIDTH).abs() < 1.0,
+            "minimap canvas is {}pt wide",
+            oxicode::ui::minimap::WIDTH
+        );
         assert!(
             found.minimap_marks > 20,
-            "minimap density map painted: {} marks",
+            "minimap line bars painted: {} marks",
             found.minimap_marks
         );
         let indicator = found.minimap_indicator.expect("viewport indicator painted");
@@ -466,7 +474,9 @@ fn editor_overlays_render_at_both_window_sizes() {
         let _ = run_frame(&ctx, size, &mut file, &style, Vec::new());
         let _ = run_frame(&ctx, size, &mut file, &style, Vec::new());
         let before = file.view.scroll_y;
-        let mid = canvas.center();
+        // Click the track below the slider thumb (clicking the thumb itself
+        // keeps the scroll where it is, like VS Code's slider).
+        let mid = pos2(canvas.center().x, canvas.top() + canvas.height() * 0.85);
         let _ = run_frame(&ctx, size, &mut file, &style, click_events(mid));
         let clicked = file.view.scroll_y;
         assert!(

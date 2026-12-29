@@ -597,8 +597,10 @@ pub struct ViewState {
     pub snippet: Option<crate::snippets::Session>,
     /// Inline picker for a typed prefix that matches more than one snippet.
     pub snippet_picker: Option<crate::snippets::Picker>,
-    /// Downscaled density map for the right-side minimap, per buffer revision.
+    /// Downscaled line map for the right-side minimap, per buffer revision.
     pub minimap: crate::ui::minimap::MinimapCache,
+    /// Pointer offset inside the minimap slider while it is being dragged.
+    minimap_grab: Option<f32>,
     /// Working-tree diff lines shown as green/amber inline change markers.
     pub inline_marks: Vec<crate::git::LineMark>,
     /// Insert matching brackets and quotes as the person types.
@@ -651,6 +653,7 @@ impl Default for ViewState {
             snippet: None,
             snippet_picker: None,
             minimap: crate::ui::minimap::MinimapCache::default(),
+            minimap_grab: None,
             inline_marks: Vec::new(),
             auto_close: true,
         }
@@ -1433,10 +1436,49 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         let dragging_minimap = show_minimap
             && resp.dragged_by(PointerButton::Primary)
             && pointer.is_some_and(|p| p.x >= minimap_rect.left() - 8.0 && p.x <= rect.right());
-        if (on_minimap && resp.clicked()) || dragging_minimap {
+        if resp.drag_started_by(PointerButton::Primary) && on_minimap {
             if let Some(p) = pointer {
-                view.scroll_y = crate::ui::minimap::scroll_for_pointer(
+                view.minimap_grab = Some(crate::ui::minimap::drag_grab(
                     p.y,
+                    minimap_rect.top(),
+                    minimap_rect.height(),
+                    view.scroll_y,
+                    content_h,
+                    view_h,
+                ));
+            }
+        }
+        if resp.drag_stopped() {
+            view.minimap_grab = None;
+        }
+        if on_minimap && resp.clicked() {
+            if let Some(p) = pointer {
+                view.scroll_y = crate::ui::minimap::scroll_for_click(
+                    p.y,
+                    minimap_rect.top(),
+                    minimap_rect.height(),
+                    view.scroll_y,
+                    content_h,
+                    view_h,
+                );
+                user_scrolled = true;
+                view.last_input = now;
+            }
+        } else if dragging_minimap {
+            if let Some(p) = pointer {
+                let grab = view.minimap_grab.unwrap_or_else(|| {
+                    crate::ui::minimap::drag_grab(
+                        p.y,
+                        minimap_rect.top(),
+                        minimap_rect.height(),
+                        view.scroll_y,
+                        content_h,
+                        view_h,
+                    )
+                });
+                view.scroll_y = crate::ui::minimap::scroll_for_drag(
+                    p.y,
+                    grab,
                     minimap_rect.top(),
                     minimap_rect.height(),
                     content_h,
@@ -2022,14 +2064,21 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             wrap.as_ref(),
         );
         if show_minimap {
+            let hover = if dragging_minimap {
+                None
+            } else {
+                resp.hover_pos().filter(|p| minimap_rect.contains(*p))
+            };
             crate::ui::minimap::paint(
                 ui,
                 minimap_rect,
                 &view.minimap,
+                buffer,
                 theme,
                 view.scroll_y,
                 content_h,
                 view_h,
+                hover,
             );
         }
         view.wrap_layout = wrap;

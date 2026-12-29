@@ -471,3 +471,76 @@ fn save_png(path: &Path, width: usize, height: usize, rgba: &[u8]) {
     let mut writer = encoder.write_header().expect("png header");
     writer.write_image_data(rgba).expect("png data");
 }
+
+fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
+    match shape {
+        egui::epaint::Shape::Text(t) => out.push((
+            t.galley.text().to_string(),
+            Rect::from_min_size(t.pos, t.galley.size()),
+        )),
+        egui::epaint::Shape::Vec(v) => {
+            for s in v {
+                collect_texts(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn usage_strip_is_not_painted_at_rest_both_sizes() {
+    for (label, size) in sizes() {
+        for split in [false, true] {
+            let ctx = context();
+            let data = sample_data();
+            let mut state = AgentUi::new();
+            state.split = split;
+            state.stick_bottom = true;
+            if split {
+                state.focused_pane = 0;
+                state.pane_sessions = [Some("ses_a".into()), Some("ses_b".into())];
+                state.pane_ui_mut(1).stick_bottom = true;
+            }
+            let panel_w = if !split {
+                560.0
+            } else if size.x >= 1200.0 {
+                880.0
+            } else {
+                760.0
+            };
+            let mut last: Vec<(String, Rect)> = Vec::new();
+            for _ in 0..3 {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                    focused: true,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::Panel::right("usage-strip-render")
+                        .resizable(false)
+                        .default_size(panel_w)
+                        .min_size(panel_w)
+                        .max_size(panel_w)
+                        .frame(egui::Frame::NONE.fill(DARK.panel))
+                        .show(ui, |ui| {
+                            let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
+                        });
+                });
+                out.textures_delta.clear();
+                last.clear();
+                for s in &out.shapes {
+                    collect_texts(&s.shape, &mut last);
+                }
+            }
+            let labels: Vec<&str> = last.iter().map(|(t, _)| t.as_str()).collect();
+            assert!(
+                !labels.iter().any(|t| t.contains(" in / ")),
+                "{label} split={split}: usage strip text painted: {labels:?}"
+            );
+            assert!(
+                !labels.iter().any(|t| t.contains("No token usage recorded")),
+                "{label} split={split}: usage placeholder painted: {labels:?}"
+            );
+        }
+    }
+}
