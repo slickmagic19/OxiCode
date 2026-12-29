@@ -115,6 +115,12 @@ pub struct Settings {
     pub sticky_scroll: bool,
     /// How many pinned headers sticky scroll may show at once.
     pub sticky_lines: usize,
+    /// Draw middle dots for spaces and arrows for tabs.
+    pub render_whitespace: WhitespaceMode,
+    /// Column where the vertical ruler is drawn; zero turns it off.
+    pub editor_ruler_column: usize,
+    /// Show the right-side minimap for files under its size limit.
+    pub minimap: bool,
     /// Spaces per indent level. `None` detects it from the file.
     pub indent_width: Option<usize>,
     /// Caret, column and scroll offset per workspace-relative path.
@@ -134,6 +140,27 @@ pub struct Settings {
     pub ollama_base_url: String,
     /// The Ollama model used when the Ollama provider is selected.
     pub ollama_model: String,
+}
+
+/// When the editor marks spaces and tabs: never, inside the selection, or on
+/// every visible line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhitespaceMode {
+    #[default]
+    Off,
+    Selection,
+    All,
+}
+
+impl WhitespaceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            WhitespaceMode::Off => "off",
+            WhitespaceMode::Selection => "selection",
+            WhitespaceMode::All => "all",
+        }
+    }
 }
 
 /// A named prompt the user saved from the agent composer.
@@ -536,7 +563,10 @@ impl Default for Settings {
             auto_close_brackets: true,
             render_whitespace: false,
             sticky_scroll: true,
-            sticky_lines: 3,
+            sticky_lines: 2,
+            render_whitespace: WhitespaceMode::Off,
+            editor_ruler_column: 0,
+            minimap: true,
             indent_width: None,
             caret: std::collections::BTreeMap::new(),
             restore_session: true,

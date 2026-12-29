@@ -1062,6 +1062,19 @@ impl OxiApp {
         );
     }
 
+    fn toggle_minimap(&mut self) {
+        self.settings.minimap = !self.settings.minimap;
+        self.save_user_settings();
+        self.toast(
+            if self.settings.minimap {
+                "Minimap on"
+            } else {
+                "Minimap off"
+            },
+            false,
+        );
+    }
+
     fn toggle_problems(&mut self) {
         self.problems_open = !self.problems_open;
         if self.problems_open {
@@ -4850,6 +4863,9 @@ _Exported from OxiCode_
         if consume("word_wrap") {
             self.toggle_word_wrap();
         }
+        if consume("toggle_minimap") {
+            self.toggle_minimap();
+        }
         if hit("close_tab") && self.active.is_some() {
             if let Some(idx) = self.active {
                 self.request_close(idx);
@@ -6104,6 +6120,7 @@ _Exported from OxiCode_
                 self.terminal.search_in_mut(pane).open();
             }
             C::ToggleWrap => self.toggle_word_wrap(),
+            C::ToggleMinimap => self.toggle_minimap(),
             C::MarkdownPreview => self.preview.toggle(),
             C::ShowGit => {
                 self.sidebar_open = true;
@@ -7544,6 +7561,9 @@ _Exported from OxiCode_
                 } else {
                     0
                 },
+                whitespace: self.settings.render_whitespace,
+                ruler: self.settings.editor_ruler_column,
+                minimap: self.settings.minimap,
                 indent: self.settings.indent_width,
                 problems: self
                     .merged_problems()
@@ -12385,6 +12405,9 @@ mod tests {
             wrap: *wrap,
             rainbow: false,
             sticky: 0,
+            whitespace: crate::config::WhitespaceMode::Off,
+            ruler: 0,
+            minimap: false,
             indent: None,
             problems: Vec::new(),
             breakpoints: Vec::new(),
