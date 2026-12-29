@@ -251,6 +251,7 @@ fn agent_signin_card_fits_at_minimum_width() {
             code: Some("ZGPQ-KCXS".into()),
             error: None,
             browser_error: None,
+            succeeded_at: None,
         },
         ..AgentData::default()
     };

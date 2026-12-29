@@ -10,7 +10,7 @@ use crate::notify;
 use crate::theme::{self, Theme};
 use crate::update::{Phase, Updater};
 use egui::{
-    pos2, vec2, Color32, CornerRadius, Layout, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 #[derive(Default)]
@@ -2010,6 +2010,83 @@ fn features(
     }
 }
 
+/// Round initial badge for the signed-in Kilo account.
+fn account_avatar(ui: &mut Ui, theme: &Theme, name: &str) {
+    let size = 22.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), size * 0.5, theme.accent_soft);
+    ui.painter().circle_stroke(
+        rect.center(),
+        size * 0.5,
+        Stroke::new(1.0, theme.accent_line),
+    );
+    let initial = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "K".to_string());
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        initial,
+        theme::ui_medium(10.5),
+        theme.accent_text,
+    );
+}
+
+/// One compact 28px-high button for the account row, so both buttons share
+/// the same height and spacing whether primary or secondary.
+fn account_button(ui: &mut Ui, label: &str, primary: bool, theme: &Theme) -> egui::Response {
+    let font = theme::ui_medium(11.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE);
+    let pad = if primary { 13.0 } else { 11.0 };
+    let size = vec2(galley.size().x + pad * 2.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let painter = ui.painter();
+    if primary {
+        let fill = if resp.is_pointer_button_down_on() {
+            theme.accent_pressed
+        } else if resp.hovered() {
+            theme.accent_hover
+        } else {
+            theme.accent
+        };
+        painter.rect_filled(rect, CornerRadius::same(6), fill);
+    } else {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(6),
+            if resp.hovered() {
+                theme.surface_hi
+            } else {
+                theme.surface
+            },
+        );
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, theme.border_strong),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = if primary {
+        Color32::WHITE
+    } else if resp.hovered() {
+        theme.text
+    } else {
+        theme.text_dim
+    };
+    let galley = painter.layout_no_wrap(label.to_owned(), font, color);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 #[allow(clippy::too_many_arguments)]
 fn application(
     ui: &mut Ui,
@@ -2024,36 +2101,52 @@ fn application(
     rows: &mut Rows<'_>,
     action: &mut SettingsAction,
 ) {
-    if rows.hit(
-        "Kilo Code: Account",
-        "Sign in to Kilo Code so the agent can run without a terminal.",
-    ) {
+    let account_desc = "Sign in to Kilo Code so the agent can run without a terminal.";
+    if rows.hit("Kilo Code: Account", account_desc) {
+        let control_h = if profile.is_some() { 52.0 } else { 30.0 };
         let out = setting(
             ui,
             theme,
             "Kilo Code: Account",
-            "Sign in to Kilo Code so the agent can run without a terminal.",
+            account_desc,
             false,
-            290.0,
-            26.0,
+            300.0,
+            control_h,
             |ui| {
-                match profile {
+                ui.with_layout(Layout::left_to_right(Align::Min), |ui| match profile {
                     Some(profile) => {
-                        let name = crate::design::ellipsize(profile.display(), 96.0, 6.5);
-                        if crate::ui::primary_button(ui, "Sign in again", None, theme).clicked() {
-                            action.sign_in_again = true;
-                        }
-                        if crate::ui::secondary_button(ui, "Sign out", theme).clicked() {
-                            action.sign_out = true;
-                        }
-                        ui.label(RichText::new(name).size(12.5).color(theme.text_dim));
+                        let name = profile.display().to_string();
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                account_avatar(ui, theme, &name);
+                                let room = (ui.available_width() - 4.0).max(40.0);
+                                ui.label(
+                                    RichText::new(crate::design::ellipsize(&name, room, 6.4))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme.text),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if account_button(ui, "Sign in again", true, theme).clicked() {
+                                    action.sign_in_again = true;
+                                }
+                                if account_button(ui, "Sign out", false, theme).clicked() {
+                                    action.sign_out = true;
+                                }
+                            });
+                        });
                     }
                     None => {
-                        if crate::ui::primary_button(ui, "Sign in", None, theme).clicked() {
+                        if account_button(ui, "Sign in", true, theme).clicked() {
                             action.sign_in = true;
                         }
                     }
-                }
+                });
                 false
             },
         );

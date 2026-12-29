@@ -1,5 +1,6 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 /// Where the in-app Kilo device sign-in is in its lifecycle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,6 +28,9 @@ pub struct SignInState {
     /// Set when the browser could not be launched, so the card can show the
     /// URL and copy buttons prominently instead.
     pub browser_error: Option<String>,
+    /// When the signed-in confirmation landed; the card shows it briefly and
+    /// then dismisses itself.
+    pub succeeded_at: Option<Instant>,
 }
 
 impl SignInState {
@@ -38,6 +42,7 @@ impl SignInState {
         self.code = None;
         self.error = None;
         self.browser_error = None;
+        self.succeeded_at = None;
     }
 
     /// Starting/Waiting → Waiting once the verification URL or code arrives.
@@ -60,19 +65,31 @@ impl SignInState {
     }
 
     pub fn succeed(&mut self) {
+        if matches!(
+            self.phase,
+            SignInPhase::Idle | SignInPhase::Cancelled | SignInPhase::Succeeded
+        ) {
+            return;
+        }
         self.phase = SignInPhase::Succeeded;
         self.waiting = false;
         self.error = None;
         self.browser_error = None;
+        self.succeeded_at = Some(Instant::now());
     }
 
     pub fn fail(&mut self, message: impl Into<String>) {
         if matches!(self.phase, SignInPhase::Cancelled | SignInPhase::Succeeded) {
             return;
         }
+        let message = message.into();
+        if self.phase == SignInPhase::Failed && self.error.as_deref() == Some(message.as_str()) {
+            return;
+        }
         self.phase = SignInPhase::Failed;
         self.waiting = false;
-        self.error = Some(message.into());
+        self.succeeded_at = None;
+        self.error = Some(message);
     }
 
     pub fn timeout(&mut self, message: impl Into<String>) {
@@ -81,6 +98,7 @@ impl SignInState {
         }
         self.phase = SignInPhase::TimedOut;
         self.waiting = false;
+        self.succeeded_at = None;
         self.error = Some(message.into());
     }
 
@@ -89,10 +107,15 @@ impl SignInState {
         self.waiting = false;
         self.error = None;
         self.browser_error = None;
+        self.succeeded_at = None;
     }
 
     pub fn is_starting(&self) -> bool {
         self.phase == SignInPhase::Starting
+    }
+
+    pub fn is_succeeded(&self) -> bool {
+        self.phase == SignInPhase::Succeeded
     }
 
     pub fn is_waiting(&self) -> bool {
@@ -894,5 +917,45 @@ world"
         done.succeed();
         done.fail("too late");
         assert_eq!(done.phase, SignInPhase::Succeeded);
+    }
+
+    #[test]
+    fn success_sets_the_dismiss_time_and_stays_closed() {
+        let mut state = SignInState::default();
+        state.begin();
+        state.challenge(None, Some("ABCD-EFGH".into()));
+        state.succeed();
+        assert!(state.is_succeeded());
+        assert!(!state.is_open());
+        assert!(state.succeeded_at.is_some());
+        state.fail("Sign-in failed: too late");
+        assert!(state.is_succeeded());
+        assert!(state.error.is_none());
+
+        let mut cancelled = SignInState::default();
+        cancelled.begin();
+        cancelled.cancel();
+        cancelled.succeed();
+        assert_eq!(cancelled.phase, SignInPhase::Cancelled);
+        assert!(cancelled.succeeded_at.is_none());
+        assert!(!cancelled.is_succeeded());
+    }
+
+    #[test]
+    fn duplicate_failures_keep_the_same_message() {
+        let mut state = SignInState::default();
+        state.begin();
+        state.fail("Sign-in failed: device code expired");
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Sign-in failed: device code expired")
+        );
+        state.fail("Sign-in failed: device code expired");
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Sign-in failed: device code expired")
+        );
+        state.fail("Sign-in failed: refused");
+        assert_eq!(state.error.as_deref(), Some("Sign-in failed: refused"));
     }
 }

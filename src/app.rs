@@ -3628,22 +3628,35 @@ _Exported from OxiCode_
                 Ev::SignIn { url, code } => {
                     if self.agent.signin.phase == crate::agent::types::SignInPhase::Idle {
                         self.agent.signin.begin();
+                        self.agent_ui.stick_bottom = true;
                     }
                     self.agent.signin.challenge(url, code);
                 }
                 Ev::SignedIn => {
+                    let was_open = matches!(
+                        self.agent.signin.phase,
+                        crate::agent::types::SignInPhase::Starting
+                            | crate::agent::types::SignInPhase::Waiting
+                            | crate::agent::types::SignInPhase::Failed
+                            | crate::agent::types::SignInPhase::TimedOut
+                    );
                     self.agent.signin.succeed();
                     self.agent.signout_error = None;
-                    self.toast("Signed in to Kilo Code", false);
+                    if was_open {
+                        self.toast("Signed in to Kilo Code", false);
+                    }
                     self.agent_cmd.send(Cmd::Refresh);
                 }
                 Ev::Profile(profile) => {
                     self.agent.profile = profile;
                 }
                 Ev::SignInFailed(text) => {
+                    let duplicate = self.agent.signin.error.as_deref() == Some(text.as_str());
                     self.agent.signin.fail(text.clone());
                     self.agent.installing = false;
-                    self.toast(text, true);
+                    if !duplicate {
+                        self.toast(text, true);
+                    }
                     self.agent_open = true;
                 }
                 Ev::SignInTimedOut(text) => {
@@ -4433,6 +4446,7 @@ _Exported from OxiCode_
                 }
                 AgentAction::SignIn => {
                     self.agent.signin.begin();
+                    self.agent_ui.stick_bottom = true;
                     self.agent.signout_error = None;
                     self.agent.signout_pending = false;
                     self.agent_cmd.send(Cmd::SignIn);
@@ -8663,6 +8677,7 @@ _Exported from OxiCode_
         if sign_in {
             self.agent_open = true;
             self.agent.signin.begin();
+            self.agent_ui.stick_bottom = true;
             self.agent.signout_error = None;
             self.agent_cmd.send(Cmd::SignIn);
         }
@@ -11009,6 +11024,7 @@ _Exported from OxiCode_
             }
             if action.sign_in || action.sign_in_again {
                 self.agent.signin.begin();
+                self.agent_ui.stick_bottom = true;
                 self.agent.signout_error = None;
                 self.agent.signout_pending = false;
                 self.agent_cmd.send(Cmd::SignIn);
@@ -11572,6 +11588,17 @@ impl eframe::App for OxiApp {
             self.refresh_git();
         }
         self.poll_agent();
+        if self.agent.signin.phase == crate::agent::types::SignInPhase::Succeeded {
+            match self.agent.signin.succeeded_at {
+                Some(at) if at.elapsed() >= Duration::from_secs(3) => {
+                    self.agent.signin = crate::agent::types::SignInState::default();
+                }
+                Some(at) => {
+                    ctx.request_repaint_after(Duration::from_secs(3).saturating_sub(at.elapsed()));
+                }
+                None => {}
+            }
+        }
         if self.attention {
             self.attention = false;
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(

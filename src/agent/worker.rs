@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -428,10 +428,16 @@ struct Worker {
     failed_health: u32,
     signin_bin: Option<PathBuf>,
     signin_until: Option<Instant>,
-    last_signin_check: Instant,
     /// Handle on the running `kilo account login --device` child so cancel or
     /// a fresh attempt stops the old process instead of letting it linger.
     signin_child: Option<Arc<std::sync::Mutex<Option<Child>>>>,
+    /// Flipped when a sign-in attempt is cancelled or replaced, so a child
+    /// spawned just before the cancel is still torn down.
+    signin_cancelled: Option<Arc<AtomicBool>>,
+    /// Result of the login child once it exits: `Ok(())` after a real sign-in,
+    /// `Err(message)` for a genuine failure. Drained by `tick` on the worker
+    /// thread so every event and kernel restart stays on one thread.
+    signin_outcome: Option<Arc<std::sync::Mutex<Option<Result<(), String>>>>>,
     install_until: Option<Instant>,
     last_install_check: Instant,
     /// Ollama provider state: base URL, local chats and the result channel.
@@ -476,8 +482,9 @@ impl Worker {
             failed_health: 0,
             signin_bin: None,
             signin_until: None,
-            last_signin_check: Instant::now(),
             signin_child: None,
+            signin_cancelled: None,
+            signin_outcome: None,
             install_until: None,
             last_install_check: Instant::now(),
             ollama_base: crate::agent::ollama::DEFAULT_BASE_URL.to_string(),
@@ -650,6 +657,10 @@ impl Worker {
     fn cancel_sign_in(&mut self) {
         self.signin_bin = None;
         self.signin_until = None;
+        self.signin_outcome = None;
+        if let Some(cancelled) = self.signin_cancelled.take() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
         if let Some(slot) = self.signin_child.take() {
             let child = slot.lock().ok().and_then(|mut guard| guard.take());
             if let Some(mut child) = child {
@@ -662,19 +673,24 @@ impl Worker {
         self.cancel_sign_in();
         let Some(bin) = find_kilo(self.kilo_bin.as_deref()) else {
             self.emit(Ev::SignInFailed(
-                "Kilo Code CLI is not installed yet. Install it first, then sign in.".into(),
+                "Sign-in failed: Kilo Code CLI is not installed. Install it first, then try again."
+                    .into(),
             ));
             return;
         };
         self.signin_bin = Some(bin.path.clone());
         self.signin_until = Some(Instant::now() + Duration::from_secs(300));
-        self.last_signin_check = Instant::now();
         self.emit(Ev::SignIn {
             url: None,
             code: None,
         });
         let slot: Arc<std::sync::Mutex<Option<Child>>> = Arc::new(std::sync::Mutex::new(None));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let outcome: Arc<std::sync::Mutex<Option<Result<(), String>>>> =
+            Arc::new(std::sync::Mutex::new(None));
         self.signin_child = Some(slot.clone());
+        self.signin_cancelled = Some(cancelled.clone());
+        self.signin_outcome = Some(outcome.clone());
         let ev = self.ev.clone();
         let path = bin.path.clone();
         let _ = std::thread::Builder::new()
@@ -693,29 +709,51 @@ impl Worker {
                 let mut child = match cmd.spawn() {
                     Ok(child) => child,
                     Err(e) => {
-                        let _ = ev.send(Ev::SignInFailed(format!(
-                            "Could not start Kilo sign-in: {e}"
-                        )));
+                        if let Ok(mut guard) = outcome.lock() {
+                            *guard = Some(Err(format!(
+                                "Sign-in failed: could not start Kilo sign-in: {e}"
+                            )));
+                        }
                         return;
                     }
                 };
+                let capture = Arc::new(std::sync::Mutex::new(SignInCapture::default()));
+                let mut readers = Vec::new();
                 if let Some(out) = child.stdout.take() {
                     let ev = ev.clone();
-                    let _ = std::thread::Builder::new()
+                    let capture = capture.clone();
+                    if let Ok(handle) = std::thread::Builder::new()
                         .name("kilo-signin-out".into())
-                        .spawn(move || read_signin(out, ev));
+                        .spawn(move || read_signin_out(out, ev, capture))
+                    {
+                        readers.push(handle);
+                    }
                 }
                 if let Some(err) = child.stderr.take() {
-                    let ev = ev.clone();
-                    let _ = std::thread::Builder::new()
+                    let capture = capture.clone();
+                    if let Ok(handle) = std::thread::Builder::new()
                         .name("kilo-signin-err".into())
-                        .spawn(move || read_signin(err, ev));
+                        .spawn(move || read_signin_err(err, capture))
+                    {
+                        readers.push(handle);
+                    }
+                }
+                if cancelled.load(Ordering::Relaxed) {
+                    crate::agent::kilo::stop_child(&mut child);
+                    return;
                 }
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(child);
                 }
                 let mut status = None;
                 loop {
+                    if cancelled.load(Ordering::Relaxed) {
+                        let taken = slot.lock().ok().and_then(|mut guard| guard.take());
+                        if let Some(mut child) = taken {
+                            crate::agent::kilo::stop_child(&mut child);
+                        }
+                        break;
+                    }
                     let mut guard = match slot.lock() {
                         Ok(guard) => guard,
                         Err(_) => break,
@@ -732,7 +770,7 @@ impl Worker {
                         }
                         Ok(None) => {
                             drop(guard);
-                            std::thread::sleep(Duration::from_millis(150));
+                            std::thread::sleep(Duration::from_millis(60));
                         }
                         Err(_) => {
                             *guard = None;
@@ -740,12 +778,33 @@ impl Worker {
                         }
                     }
                 }
-                if let Some(done) = status {
-                    if !done.success() {
-                        let _ = ev.send(Ev::SignInFailed(format!(
-                            "Kilo sign-in stopped ({done}). Run `kilo account login --device` in a terminal to see the details."
-                        )));
-                    }
+                let Some(done) = status else {
+                    return;
+                };
+                // The pipes close as the child exits; wait for both readers so
+                // a success or error line printed just before exit is in hand.
+                for handle in readers {
+                    let _ = handle.join();
+                }
+                let (challenge_seen, signed_in_line, reason) = capture
+                    .lock()
+                    .map(|cap| {
+                        (
+                            cap.url.is_some() || cap.code.is_some(),
+                            cap.success,
+                            cap.error.clone(),
+                        )
+                    })
+                    .unwrap_or((false, false, None));
+                let result = signin_verdict(
+                    done.success(),
+                    challenge_seen,
+                    signed_in_line,
+                    reason,
+                    done.code(),
+                );
+                if let Ok(mut guard) = outcome.lock() {
+                    *guard = Some(result);
                 }
             });
     }
@@ -1627,29 +1686,26 @@ impl Worker {
     fn tick(&mut self) {
         let now = Instant::now();
         self.poll_ollama();
-        if let Some(bin) = self.signin_bin.clone() {
-            if now.duration_since(self.last_signin_check) > Duration::from_secs(2) {
-                self.last_signin_check = now;
-                let mut done = false;
-                if let Some((signed_in, text)) = crate::agent::kilo::account_status(&bin) {
-                    if signed_in {
-                        self.log(format!("Kilo account ready: {text}"));
-                        self.cancel_sign_in();
+        if let Some(outcome) = self.signin_outcome.clone() {
+            let result = outcome.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(result) = result {
+                self.cancel_sign_in();
+                match result {
+                    Ok(()) => {
                         self.emit(Ev::SignedIn);
-                        done = true;
                         if self.root.is_some() {
                             self.stop_server();
                             self.boot();
                         }
                     }
+                    Err(message) => self.emit(Ev::SignInFailed(message)),
                 }
-                if !done && self.signin_until.map(|until| now > until).unwrap_or(false) {
-                    self.cancel_sign_in();
-                    self.emit(Ev::SignInTimedOut(
-                        "Sign-in timed out after 5 minutes. Try again, or run `kilo account login --device` in a terminal."
-                            .into(),
-                    ));
-                }
+            } else if self.signin_until.is_some_and(|until| now > until) {
+                self.cancel_sign_in();
+                self.emit(Ev::SignInTimedOut(
+                    "Sign-in failed: timed out after 5 minutes. Try again, or run `kilo account login --device` in a terminal."
+                        .into(),
+                ));
             }
         }
         if self.install_until.is_some()
@@ -2064,44 +2120,159 @@ pub fn parse_device_login(text: &str) -> (Option<String>, Option<String>) {
     (url, code)
 }
 
-fn read_signin(reader: impl Read, ev: Sender<Ev>) {
-    let mut url: Option<String> = None;
-    let mut code: Option<String> = None;
+/// Everything the two output readers and the exit watcher share about one
+/// `kilo account login --device` attempt.
+#[derive(Default)]
+struct SignInCapture {
+    url: Option<String>,
+    code: Option<String>,
+    /// The CLI printed its final "Signed in to …" line.
+    success: bool,
+    /// The most useful error line seen so far, only reported if the process
+    /// ends without a sign-in.
+    error: Option<String>,
+}
+
+/// True when a line reports a completed sign-in from `kilo account login`.
+pub fn is_signin_success(line: &str) -> bool {
+    let lower = strip_ansi(line).trim().to_lowercase();
+    if lower.is_empty() || lower.contains("not signed in") || lower.contains("sign-out") {
+        return false;
+    }
+    lower.starts_with("signed in to")
+        || lower.starts_with("selected kilo")
+        || lower.contains("signed in as")
+        || lower.contains("login successful")
+        || lower.contains("successfully signed in")
+}
+
+/// Pull a plain reason out of a CLI error line, ignoring benign stderr chatter
+/// and the device-code instructions themselves.
+pub fn signin_error_reason(line: &str) -> Option<String> {
+    let clean = strip_ansi(line);
+    let text = clean.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    if lower.starts_with("open ") || lower.starts_with("enter code") || text.contains("://") {
+        return None;
+    }
+    let benign = lower.starts_with("warning")
+        || lower.starts_with("warn")
+        || lower.starts_with("deprecated")
+        || lower.starts_with("debug")
+        || lower.starts_with("info")
+        || lower.contains("experimentalwarning")
+        || lower.contains("punycode");
+    if benign {
+        return None;
+    }
+    let looks_like_error = lower.starts_with("error")
+        || lower.starts_with("fatal")
+        || lower.contains("failed")
+        || lower.contains("denied")
+        || lower.contains("refused")
+        || lower.contains("expired")
+        || lower.contains("already exists")
+        || lower.contains("not authorized")
+        || lower.contains("another kilo account operation")
+        || lower.contains("not signed in")
+        || lower.contains("cancelled")
+        || lower.contains("account operation");
+    looks_like_error.then(|| text.to_string())
+}
+
+/// Decide the outcome of a finished login process. A success line or an exit 0
+/// after the code was shown always wins over stderr noise, so a signed-in user
+/// never sees an error.
+fn signin_verdict(
+    success_exit: bool,
+    challenge_seen: bool,
+    signed_in_line: bool,
+    reason: Option<String>,
+    code: Option<i32>,
+) -> Result<(), String> {
+    if signed_in_line || (success_exit && challenge_seen) {
+        return Ok(());
+    }
+    if success_exit {
+        return Err("Sign-in failed: Kilo CLI exited before showing a sign-in code. Run `kilo account login --device` in a terminal for details.".into());
+    }
+    match reason {
+        Some(reason) => Err(format!("Sign-in failed: {reason}")),
+        None => {
+            let code = code
+                .map(|c| format!("exit code {c}"))
+                .unwrap_or_else(|| "no exit status".into());
+            Err(format!(
+                "Sign-in failed: Kilo sign-in stopped ({code}). Run `kilo account login --device` in a terminal for details."
+            ))
+        }
+    }
+}
+
+fn read_signin_out(reader: impl Read, ev: Sender<Ev>, capture: Arc<Mutex<SignInCapture>>) {
     for line in BufReader::new(reader).lines().map_while(Result::ok) {
         let clean = strip_ansi(&line);
         let trimmed = clean.trim();
         if trimmed.is_empty() {
             continue;
         }
+        let Ok(mut cap) = capture.lock() else {
+            return;
+        };
+        // Keep draining after success so the CLI never writes to a closed pipe,
+        // but never turn anything printed afterwards into an error.
+        if cap.success {
+            continue;
+        }
         let (found_url, found_code) = parse_device_login(trimmed);
         let mut changed = false;
-        if url.is_none() && found_url.is_some() {
-            url = found_url;
+        if cap.url.is_none() && found_url.is_some() {
+            cap.url = found_url;
             changed = true;
         }
-        if code.is_none() && found_code.is_some() {
-            code = found_code;
+        if cap.code.is_none() && found_code.is_some() {
+            cap.code = found_code;
             changed = true;
         }
-        if changed {
-            let _ = ev.send(Ev::SignIn {
-                url: url.clone(),
-                code: code.clone(),
-            });
+        if is_signin_success(trimmed) {
+            cap.success = true;
+        } else if cap.error.is_none() {
+            if let Some(reason) = signin_error_reason(trimmed) {
+                cap.error = Some(reason);
+            }
         }
-        let lower = trimmed.to_lowercase();
-        if lower.contains("signed in") || lower.contains("login successful") {
-            break;
+        let payload = if changed {
+            Some((cap.url.clone(), cap.code.clone()))
+        } else {
+            None
+        };
+        drop(cap);
+        if let Some((url, code)) = payload {
+            let _ = ev.send(Ev::SignIn { url, code });
         }
-        let looks_like_error = (lower.contains("error")
-            || lower.contains("failed")
-            || lower.contains("expired")
-            || lower.contains("denied")
-            || lower.contains("invalid"))
-            && !lower.starts_with("open ");
-        if looks_like_error && !lower.contains("http://") && !lower.contains("https://") {
-            let _ = ev.send(Ev::SignInFailed(format!("Kilo sign-in failed: {trimmed}")));
-            break;
+    }
+}
+
+fn read_signin_err(reader: impl Read, capture: Arc<Mutex<SignInCapture>>) {
+    for line in BufReader::new(reader).lines().map_while(Result::ok) {
+        let clean = strip_ansi(&line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(mut cap) = capture.lock() else {
+            return;
+        };
+        if cap.success {
+            continue;
+        }
+        if cap.error.is_none() {
+            if let Some(reason) = signin_error_reason(trimmed) {
+                cap.error = Some(reason);
+            }
         }
     }
 }
@@ -2198,11 +2369,13 @@ fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_path, parse_device_login, read_signin, strip_ansi, Ev, RunPhase, RunVerdict,
-        SendRequest, TrackedRun, Worker, AUTO_RETRY_DELAY,
+        is_signin_success, normalize_path, parse_device_login, read_signin_err, read_signin_out,
+        signin_error_reason, signin_verdict, strip_ansi, Ev, RunPhase, RunVerdict, SendRequest,
+        SignInCapture, TrackedRun, Worker, AUTO_RETRY_DELAY,
     };
     use crate::agent::types::{Message, MessageInfo, Part, ToolState};
     use crate::config::ModelChoice;
+    use std::path::PathBuf;
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
 
@@ -2564,24 +2737,312 @@ mod tests {
         assert_ne!(retry["messageID"], first["messageID"]);
     }
 
-    #[test]
-    fn signin_output_is_parsed() {
+    /// Captured verbatim from `kilo account login --device` (CLI 7.10.0) on
+    /// Windows: two stdout lines, printed about 5.4s after launch, then silence
+    /// while the CLI polls for approval.
+    const REAL_CHALLENGE: &str = "Open https://uts.kiloapps.io/device\nEnter code: XBKM-NBFM\n";
+
+    fn read_streams(stdout: &str, stderr: &str) -> (Vec<Ev>, bool, bool, Option<String>) {
         let (tx, rx) = channel();
-        read_signin(
-            "Open https://uts.kiloapps.io/device
-Enter code: ZGPQ-KCXS
-"
-            .as_bytes(),
-            tx,
-        );
-        let mut url = None;
-        let mut code = None;
-        while let Ok(Ev::SignIn { url: u, code: c }) = rx.try_recv() {
-            url = u.or(url);
-            code = c.or(code);
-        }
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(SignInCapture::default()));
+        read_signin_out(stdout.as_bytes(), tx, capture.clone());
+        read_signin_err(stderr.as_bytes(), capture.clone());
+        let cap = capture.lock().unwrap();
+        (
+            rx.try_iter().collect(),
+            cap.success,
+            cap.url.is_some() || cap.code.is_some(),
+            cap.error.clone(),
+        )
+    }
+
+    #[test]
+    fn real_capture_parses_code_and_url_without_an_error() {
+        let (url, code) = parse_device_login(REAL_CHALLENGE);
         assert_eq!(url.as_deref(), Some("https://uts.kiloapps.io/device"));
-        assert_eq!(code.as_deref(), Some("ZGPQ-KCXS"));
+        assert_eq!(code.as_deref(), Some("XBKM-NBFM"));
+        let (events, success, challenge, error) = read_streams(REAL_CHALLENGE, "");
+        assert!(challenge && !success && error.is_none());
+        assert!(!events.iter().any(|e| matches!(e, Ev::SignInFailed(_))));
+        let mut last_url = None;
+        let mut last_code = None;
+        for e in &events {
+            if let Ev::SignIn { url, code } = e {
+                last_url = url.clone().or(last_url);
+                last_code = code.clone().or(last_code);
+            }
+        }
+        assert_eq!(last_url.as_deref(), Some("https://uts.kiloapps.io/device"));
+        assert_eq!(last_code.as_deref(), Some("XBKM-NBFM"));
+    }
+
+    #[test]
+    fn success_detector_matches_the_real_cli_success_lines() {
+        assert!(is_signin_success("Signed in to the Kilo personal account"));
+        assert!(is_signin_success(
+            "Signed in to Kilo organization Acme (org-1)"
+        ));
+        assert!(is_signin_success("Signed in as Achi"));
+        assert!(is_signin_success("Login successful"));
+        assert!(!is_signin_success(
+            "Not signed in to the Kilo personal account"
+        ));
+        assert!(!is_signin_success(
+            "Kilo sign-out is pending; run kilo account logout again"
+        ));
+        assert!(!is_signin_success("Open https://uts.kiloapps.io/device"));
+    }
+
+    #[test]
+    fn successful_flow_never_emits_an_error_even_with_stderr_noise() {
+        // The real CLI can write organization warnings to stderr while the
+        // personal sign-in already succeeded and it exits 0.
+        let stdout = format!(
+            "{REAL_CHALLENGE}Authorizing Kilo organization Acme (org-1)...\nSigned in to the Kilo personal account\nAvailable Kilo organizations: Acme (org-1)\n"
+        );
+        let stderr = "Warning: ExperimentalWarning: something noisy\nKilo organization Acme (org-1) is not authorized yet; run `kilo account login --device` to use it.\nKilo account operation failed; check the connection and account store, then retry.\n";
+        let (events, success, challenge, error) = read_streams(&stdout, stderr);
+        assert!(success, "the success line is recognised");
+        assert!(challenge);
+        assert!(
+            error.is_none(),
+            "stderr printed after the success line is ignored entirely"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Ev::SignInFailed(_))),
+            "the output reader never turns stderr noise into a failure while the flow is alive"
+        );
+        assert_eq!(
+            signin_verdict(true, challenge, success, error, Some(0)),
+            Ok(()),
+            "a success line or exit 0 after the code wins over stored stderr"
+        );
+        // Even when the stderr noise arrives first, the later success line wins.
+        let (tx, rx) = channel();
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(SignInCapture::default()));
+        read_signin_err(stderr.as_bytes(), capture.clone());
+        read_signin_out(stdout.as_bytes(), tx, capture.clone());
+        let rg = capture.lock().unwrap();
+        assert!(rg.success && rg.error.is_some());
+        assert!(
+            !rx.try_iter().any(|e| matches!(e, Ev::SignInFailed(_))),
+            "no failure event while the process is still running"
+        );
+        assert_eq!(
+            signin_verdict(true, true, rg.success, rg.error.clone(), Some(0)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn stderr_error_does_not_end_a_flow_that_signs_in_later() {
+        let (events, success, challenge, error) = read_streams(
+            &format!("{REAL_CHALLENGE}Signed in to the Kilo personal account\n"),
+            "Kilo account operation failed; check the connection and account store, then retry.\n",
+        );
+        assert!(success && challenge);
+        assert!(!events.iter().any(|e| matches!(e, Ev::SignInFailed(_))));
+        assert_eq!(
+            signin_verdict(true, challenge, success, error, Some(0)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn benign_stderr_lines_are_ignored() {
+        for line in [
+            "Warning: ExperimentalWarning: fetch is experimental",
+            "DEP0040: The `punycode` module is deprecated.",
+            "Open https://uts.kiloapps.io/device",
+            "Enter code: XBKM-NBFM",
+            "   ",
+            "debug: request id 123",
+        ] {
+            assert!(
+                signin_error_reason(line).is_none(),
+                "benign line treated as an error: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn genuine_failure_yields_one_plain_reason() {
+        let line = "A Kilo grant already exists; run account logout before signing in again";
+        let reason = signin_error_reason(line);
+        assert_eq!(reason.as_deref(), Some(line));
+        assert_eq!(
+            signin_verdict(false, false, false, reason, Some(1)),
+            Err(format!("Sign-in failed: {line}"))
+        );
+        let stopped = signin_verdict(false, true, false, None, Some(1)).unwrap_err();
+        assert!(stopped.starts_with("Sign-in failed: Kilo sign-in stopped (exit code 1)"));
+        let early = signin_verdict(true, false, false, None, Some(0)).unwrap_err();
+        assert!(early.contains("before showing a sign-in code"));
+        assert_eq!(signin_verdict(false, true, true, None, Some(1)), Ok(()));
+    }
+
+    fn write_fake_cli(dir: &std::path::Path, name: &str, body: &str, exit: i32) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{name}.cmd"));
+            let mut text = String::from("@echo off\r\n");
+            for line in body.lines() {
+                text.push_str(line);
+                text.push_str("\r\n");
+            }
+            text.push_str(&format!("exit /b {exit}\r\n"));
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(format!("{name}.sh"));
+            let text = format!("#!/bin/sh\n{body}\nexit {exit}\n");
+            std::fs::write(&path, text).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+    }
+
+    fn drive_signin(path: &std::path::Path, after_start: impl FnOnce(&mut Worker)) -> Vec<Ev> {
+        let (ev, rx) = channel::<Ev>();
+        let (notices, _) = channel::<crate::notify::Notice>();
+        let mut worker = Worker::new(ev, notices);
+        worker.kilo_bin = Some(path.to_string_lossy().to_string());
+        worker.handle(crate::agent::Cmd::SignIn);
+        after_start(&mut worker);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut events = Vec::new();
+        while Instant::now() < deadline {
+            worker.tick();
+            let mut terminal = false;
+            while let Ok(e) = rx.try_recv() {
+                terminal |= matches!(
+                    e,
+                    Ev::SignedIn | Ev::SignInFailed(_) | Ev::SignInTimedOut(_)
+                );
+                events.push(e);
+            }
+            if terminal {
+                std::thread::sleep(Duration::from_millis(250));
+                worker.tick();
+                while let Ok(e) = rx.try_recv() {
+                    events.push(e);
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        worker.cancel_sign_in();
+        events
+    }
+
+    #[test]
+    fn fake_cli_success_emits_signed_in_and_no_error() {
+        let dir = std::env::temp_dir().join(format!("oxicode-signin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_fake_cli(
+            &dir,
+            "ok",
+            "echo Open https://uts.kiloapps.io/device\necho Enter code: XBKM-NBFM\necho Signed in to the Kilo personal account",
+            0,
+        );
+        let events = drive_signin(&script, |_| {});
+        let _ = std::fs::remove_file(&script);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Ev::SignIn { code: Some(c), .. } if c == "XBKM-NBFM")),
+            "the code reaches the card: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(e, Ev::SignedIn)),
+            "success reaches the card: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Ev::SignInFailed(_) | Ev::SignInTimedOut(_))),
+            "no error event on a successful flow: {events:?}"
+        );
+    }
+
+    #[test]
+    fn fake_cli_success_with_pending_org_stderr_emits_no_error() {
+        let dir = std::env::temp_dir().join(format!("oxicode-signin-org-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_fake_cli(
+            &dir,
+            "orgok",
+            "echo Open https://uts.kiloapps.io/device\necho Enter code: XBKM-NBFM\n>&2 echo Kilo organization Acme (org-1) is not authorized yet; run account login to use it.\necho Signed in to the Kilo personal account\n>&2 echo Kilo account operation failed; check the connection and account store, then retry.",
+            0,
+        );
+        let events = drive_signin(&script, |_| {});
+        let _ = std::fs::remove_file(&script);
+        assert!(
+            events.iter().any(|e| matches!(e, Ev::SignedIn)),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Ev::SignInFailed(_) | Ev::SignInTimedOut(_))),
+            "stderr noise after a real sign-in must not raise an error: {events:?}"
+        );
+    }
+
+    #[test]
+    fn fake_cli_failure_reports_one_plain_error() {
+        let dir = std::env::temp_dir().join(format!("oxicode-signin-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_fake_cli(
+            &dir,
+            "already",
+            ">&2 echo A Kilo grant already exists; run account logout before signing in again",
+            1,
+        );
+        let events = drive_signin(&script, |_| {});
+        let _ = std::fs::remove_file(&script);
+        let failures: Vec<&String> = events
+            .iter()
+            .filter_map(|e| match e {
+                Ev::SignInFailed(msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1, "one failure, no retries: {events:?}");
+        assert_eq!(
+            failures[0],
+            "Sign-in failed: A Kilo grant already exists; run account logout before signing in again"
+        );
+        assert!(!events.iter().any(|e| matches!(e, Ev::SignedIn)));
+    }
+
+    #[test]
+    fn fake_cli_timeout_is_reported_once() {
+        let dir = std::env::temp_dir().join(format!("oxicode-signin-slow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_fake_cli(
+            &dir,
+            "slow",
+            "echo Open https://uts.kiloapps.io/device\necho Enter code: XBKM-NBFM\nping -n 20 127.0.0.1 > nul",
+            0,
+        );
+        let events = drive_signin(&script, |worker| {
+            worker.signin_until = Some(Instant::now() + Duration::from_millis(400));
+        });
+        let _ = std::fs::remove_file(&script);
+        let timeouts = events
+            .iter()
+            .filter(|e| matches!(e, Ev::SignInTimedOut(_)))
+            .count();
+        assert_eq!(timeouts, 1, "{events:?}");
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Ev::SignInFailed(_) | Ev::SignedIn)));
     }
 
     #[test]
