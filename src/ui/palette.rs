@@ -80,6 +80,7 @@ pub enum Command {
     DebugPause,
     DebugStop,
     ToggleBreakpoint,
+    ToggleMinimap,
     ManagePromptTemplates,
 }
 
@@ -159,6 +160,7 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Split Terminal", Command::SplitTerminal, "Ctrl+Shift+5"),
         ("Find in Terminal", Command::FindInTerminal, "Ctrl+F"),
         ("Word Wrap", Command::ToggleWrap, "Alt+Z"),
+        ("Toggle Minimap", Command::ToggleMinimap, ""),
         ("Markdown Preview", Command::MarkdownPreview, "Ctrl+K V"),
         ("Toggle Sidebar", Command::ToggleSidebar, "Ctrl+B"),
         ("Toggle Agent Panel", Command::ToggleAgent, "Ctrl+J"),

@@ -11,6 +11,7 @@ pub mod git_view;
 pub mod history_view;
 pub mod image_view;
 pub mod markdown;
+pub mod minimap;
 pub mod palette;
 pub mod preview_view;
 pub mod problems_view;

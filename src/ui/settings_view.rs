@@ -1168,13 +1168,100 @@ fn text_editor(
             82.0,
             26.0,
             |ui| {
-                let changed = number_field(ui, theme, "sticky-lines", &mut lines, 0.0, 5.0, 1.0);
+                let changed = number_field(ui, theme, "sticky-lines", &mut lines, 0.0, 2.0, 1.0);
                 s.sticky_lines = lines.round() as usize;
                 changed
             },
         );
         if out.reset {
             s.sticky_lines = d.sticky_lines;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Render Whitespace",
+        "Show middle dots for spaces and arrows for tabs.",
+    ) {
+        let choices = ["Off", "Selection", "All"];
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Render Whitespace",
+            "Show middle dots for spaces and arrows for tabs.",
+            s.render_whitespace != d.render_whitespace,
+            186.0,
+            26.0,
+            |ui| {
+                let index = match s.render_whitespace {
+                    crate::config::WhitespaceMode::Off => 0,
+                    crate::config::WhitespaceMode::Selection => 1,
+                    crate::config::WhitespaceMode::All => 2,
+                };
+                match dropdown(ui, theme, "render-whitespace", &choices, index) {
+                    Some(0) => {
+                        s.render_whitespace = crate::config::WhitespaceMode::Off;
+                        true
+                    }
+                    Some(1) => {
+                        s.render_whitespace = crate::config::WhitespaceMode::Selection;
+                        true
+                    }
+                    Some(_) => {
+                        s.render_whitespace = crate::config::WhitespaceMode::All;
+                        true
+                    }
+                    None => false,
+                }
+            },
+        );
+        if out.reset {
+            s.render_whitespace = d.render_whitespace;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Ruler Column",
+        "Draw a subtle vertical ruler at this column; 0 turns it off.",
+    ) {
+        let mut column = s.editor_ruler_column as f32;
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Ruler Column",
+            "Draw a subtle vertical ruler at this column; 0 turns it off.",
+            s.editor_ruler_column != d.editor_ruler_column,
+            82.0,
+            26.0,
+            |ui| {
+                let changed = number_field(ui, theme, "ruler-column", &mut column, 0.0, 200.0, 1.0);
+                s.editor_ruler_column = column.round() as usize;
+                changed
+            },
+        );
+        if out.reset {
+            s.editor_ruler_column = d.editor_ruler_column;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Minimap",
+        "Show a right-side minimap for files under 200 KB.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Minimap",
+            "Show a right-side minimap for files under 200 KB.",
+            s.minimap != d.minimap,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.minimap),
+        );
+        if out.reset {
+            s.minimap = d.minimap;
             action.edited = true;
         }
         action.edited |= out.changed;
