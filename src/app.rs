@@ -1865,6 +1865,9 @@ _Exported from OxiCode_
             kilo_bin: self.settings.kilo_bin.clone(),
             session: session.clone(),
         });
+        self.agent_cmd.send(Cmd::ConfigureOllama {
+            base_url: self.settings.ollama_base_url.clone(),
+        });
         self.load_workspace_settings(Some(root.as_path()));
         self.reload_agent();
         // The folder's own conversation opens as soon as its list lands, so the
@@ -8399,6 +8402,21 @@ _Exported from OxiCode_
             return;
         }
         if form.submit {
+            if form.ollama || form.provider.trim().eq_ignore_ascii_case("ollama") {
+                let model_id = form.model_id.trim().to_string();
+                if model_id.is_empty() {
+                    form.error = Some("Enter an Ollama model name, for example qwen2.5-coder:7b.".into());
+                    form.submit = false;
+                    self.add_model = Some(form);
+                    return;
+                }
+                self.settings.ollama_model = model_id.clone();
+                self.settings.model = Some(crate::agent::ollama::choice_for(&model_id));
+                self.save_user_settings();
+                crate::agent::ollama::probe_async(&self.settings.ollama_base_url);
+                self.toast(format!("Using Ollama model {model_id}"), false);
+                return;
+            }
             let Some(path) = crate::model_config::config_path() else {
                 form.error = Some("Could not locate Kilo's config folder.".into());
                 form.submit = false;
@@ -10127,6 +10145,9 @@ _Exported from OxiCode_
                 }
             }
             self.refresh_settings();
+            self.agent_cmd.send(Cmd::ConfigureOllama {
+                base_url: self.settings.ollama_base_url.clone(),
+            });
         }
         self.apply_settings(action, ui.ctx());
     }
@@ -10154,6 +10175,9 @@ _Exported from OxiCode_
                 self.applied_font = self.settings.mono_size;
                 self.applied_scale = self.settings.ui_scale;
                 self.save_user_settings();
+                self.agent_cmd.send(Cmd::ConfigureOllama {
+                    base_url: self.settings.ollama_base_url.clone(),
+                });
                 self.saved_toast_at = Some(Instant::now());
             }
             if action.restart {
