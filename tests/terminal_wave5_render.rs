@@ -175,7 +175,7 @@ fn render_right_docked_terminal_with_decorations() {
 fn render_right_docked_terminal_split_panes() {
     for (label, size) in sizes() {
         let mut term = decorated_ui();
-        let mut right_term = stub_tab("powershell 2");
+        let right_term = stub_tab("powershell 2");
         right_term
             .term
             .inject_output("PS C:\\work> npm run dev\n  vite ready in 320 ms\nPS C:\\work> ");
