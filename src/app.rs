@@ -155,7 +155,7 @@ pub struct OxiApp {
     test_last_target: Option<TestTarget>,
     window_focused: bool,
     attention: bool,
-    closed_tabs: Vec<(std::path::PathBuf, crate::editor::Pos)>,
+    closed_tabs: editor_view::ClosedTabs,
     last_watch: Instant,
     last_recovery: Instant,
     pending_recovery: Vec<(std::path::PathBuf, String)>,
@@ -860,7 +860,7 @@ impl OxiApp {
             test_last_target: None,
             window_focused: true,
             attention: false,
-            closed_tabs: Vec::new(),
+            closed_tabs: editor_view::ClosedTabs::default(),
             last_watch: Instant::now(),
             last_recovery: Instant::now(),
             pending_recovery,
@@ -946,9 +946,9 @@ impl OxiApp {
                             .as_deref()
                             .is_some_and(|folder| std::path::Path::new(folder) == ws.as_path())
                     };
-                let (files, active, cursor, split_open, split_file) =
+                let (files, active, cursor, split_open, split_file, pinned) =
                     if fresh || !app.settings.restore_session {
-                        (Vec::new(), None, None, false, None)
+                        (Vec::new(), None, None, false, None, Vec::new())
                     } else if session_matches {
                         (
                             session.open_files.clone(),
@@ -956,6 +956,7 @@ impl OxiApp {
                             session.cursor,
                             session.split_open,
                             session.split_file.clone(),
+                            session.pinned_tabs.clone(),
                         )
                     } else {
                         (
@@ -964,15 +965,23 @@ impl OxiApp {
                             None,
                             app.settings.split_open,
                             app.settings.split_file.clone(),
+                            Vec::new(),
                         )
                     };
                 for rel in files {
                     if let Some(path) = app.resolve_workspace_path(&rel) {
                         if path.is_file() {
                             app.open_file(path, None, None);
+                            if pinned.contains(&rel) {
+                                if let Some(idx) = app.active {
+                                    app.open[idx].pinned = true;
+                                    app.open[idx].preview = false;
+                                }
+                            }
                         }
                     }
                 }
+                editor_view::sort_pins(&mut app.open, &mut app.active);
                 if let Some(rel) = active {
                     if let Some(path) = app.resolve_workspace_path(&rel) {
                         if let Some(i) = app
@@ -2469,6 +2478,13 @@ _Exported from OxiCode_
             .filter_map(|file| file.buffer.path.as_ref())
             .map(|path| self.rel_key(path))
             .collect();
+        session.pinned_tabs = self
+            .open
+            .iter()
+            .filter(|file| file.pinned)
+            .filter_map(|file| file.buffer.path.as_ref())
+            .map(|path| self.rel_key(path))
+            .collect();
         let active = self.active.and_then(|idx| self.open.get(idx));
         session.active_file = active
             .and_then(|file| file.buffer.path.as_ref())
@@ -2708,18 +2724,105 @@ _Exported from OxiCode_
     }
 
     /// Ctrl+K W: clear every editor group, the way VS Code's close-all does.
+    /// Pinned tabs survive unless closed explicitly; the rest go onto the
+    /// reopen stack left-most last, so Ctrl+Shift+T brings them back in order.
     fn close_all_tabs(&mut self) {
-        if self.open.iter().any(|f| f.buffer.dirty) {
+        if self
+            .open
+            .iter()
+            .any(|f| editor_view::close_all_closes(f) && f.buffer.dirty)
+        {
             self.toast("Save your changes before closing all editors", true);
             return;
         }
-        self.open.clear();
-        self.active = None;
+        let mut i = self.open.len();
+        while i > 0 {
+            i -= 1;
+            if editor_view::close_all_closes(&self.open[i]) {
+                let removed = self.open.remove(i);
+                self.record_closed(&removed);
+                self.active = match self.active {
+                    Some(a) if a == i => {
+                        if self.open.is_empty() {
+                            None
+                        } else {
+                            Some(a.min(self.open.len() - 1))
+                        }
+                    }
+                    Some(a) if a > i => Some(a - 1),
+                    other => other,
+                };
+            }
+        }
         if let Some(pane) = self.second.as_mut() {
-            pane.open.clear();
-            pane.active = None;
+            let mut j = pane.open.len();
+            while j > 0 {
+                j -= 1;
+                if pane.open[j].pinned {
+                    continue;
+                }
+                pane.open.remove(j);
+                pane.active = match pane.active {
+                    Some(a) if a == j => {
+                        if pane.open.is_empty() {
+                            None
+                        } else {
+                            Some(a.min(pane.open.len() - 1))
+                        }
+                    }
+                    Some(a) if a > j => Some(a - 1),
+                    other => other,
+                };
+            }
         }
         self.remember_open_files();
+    }
+
+    /// Close every unpinned tab except the one at `keep` (tab context menu).
+    fn close_others(&mut self, keep: usize) {
+        if keep >= self.open.len() {
+            return;
+        }
+        let keep_path = self.open[keep].buffer.path.clone();
+        let mut i = self.open.len();
+        while i > 0 {
+            i -= 1;
+            if editor_view::close_others_keeps(&self.open, keep, i) {
+                continue;
+            }
+            self.request_close(i);
+        }
+        if let Some(pos) = keep_path.as_ref().and_then(|p| {
+            self.open
+                .iter()
+                .position(|f| f.buffer.path.as_deref() == Some(p.as_path()))
+        }) {
+            self.active = Some(pos);
+        } else if !self.open.is_empty() {
+            self.active = Some(keep.min(self.open.len() - 1));
+        } else {
+            self.active = None;
+        }
+    }
+
+    /// Pin or unpin the focused tab; pinned tabs sort to the left edge.
+    fn toggle_pin_active(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let pin = self.open.get(idx).is_some_and(|file| !file.pinned);
+        editor_view::set_pinned(&mut self.open, &mut self.active, idx, pin);
+        self.remember_open_files();
+    }
+
+    /// Move a closed tab onto the reopen stack unless it was only a preview.
+    fn record_closed(&mut self, removed: &OpenFile) {
+        if removed.preview {
+            return;
+        }
+        if let Some(closed) = editor_view::ClosedTab::from_tab(removed) {
+            self.closed_tabs.push(closed);
+        }
     }
 
     fn save_active(&mut self) {
@@ -2733,12 +2836,7 @@ _Exported from OxiCode_
             return;
         }
         let removed = self.open.remove(idx);
-        if let Some(path) = removed.buffer.path.clone() {
-            self.closed_tabs.push((path, removed.buffer.cursor));
-            if self.closed_tabs.len() > 24 {
-                self.closed_tabs.remove(0);
-            }
-        }
+        self.record_closed(&removed);
         self.active = match self.active {
             Some(a) if a == idx => {
                 if self.open.is_empty() {
@@ -2754,14 +2852,24 @@ _Exported from OxiCode_
     }
 
     fn reopen_closed(&mut self) {
-        if let Some((path, cursor)) = self.closed_tabs.pop() {
-            if path.exists() {
-                self.open_file(path, Some(cursor.line + 1), Some(cursor.col));
-            } else {
-                self.toast("That file no longer exists", true);
-            }
-        } else {
+        let Some(closed) = self.closed_tabs.pop() else {
             self.toast("No recently closed tabs", false);
+            return;
+        };
+        if !closed.path.exists() {
+            self.toast("That file no longer exists", true);
+            return;
+        }
+        self.open_file(
+            closed.path.clone(),
+            Some(closed.line + 1),
+            Some(closed.col + 1),
+        );
+        if let Some(idx) = self.active {
+            if self.open[idx].buffer.path.as_deref() == Some(closed.path.as_path()) {
+                self.open[idx].view.scroll_y = closed.scroll;
+                self.open[idx].preview = false;
+            }
         }
     }
 
@@ -4250,6 +4358,9 @@ _Exported from OxiCode_
         if hit("reopen_closed") {
             self.reopen_closed();
         }
+        if hit("pin_tab") {
+            self.toggle_pin_active();
+        }
         if hit("save_all") {
             self.save_all();
         }
@@ -5474,6 +5585,7 @@ _Exported from OxiCode_
             C::Save => self.save_active(),
             C::SaveAll => self.save_all(),
             C::ReopenTab => self.reopen_closed(),
+            C::PinTab => self.toggle_pin_active(),
             C::GotoLine => self.goto = Some(String::new()),
             C::GotoSymbol => self.open_palette(PaletteMode::Symbols),
             C::GotoDefinition => self.goto_definition(),
@@ -6566,6 +6678,7 @@ _Exported from OxiCode_
                     let mut close: Option<usize> = None;
                     let mut close_others: Option<usize> = None;
                     let mut pin: Option<usize> = None;
+                    let mut pin_toggle: Option<usize> = None;
                     let mut move_other: Option<usize> = None;
                     let mut split = false;
                     let mut tab_rects: Vec<egui::Rect> = Vec::with_capacity(self.open.len());
@@ -6579,7 +6692,7 @@ _Exported from OxiCode_
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| "Untitled".into());
                         let dirty = file.buffer.dirty;
-                        let width = design::tab_width(&name);
+                        let width = editor_view::tab_slot_width(file, &name);
                         let (rect, resp) = ui
                             .allocate_exact_size(vec2(width, space::TAB), Sense::click_and_drag());
                         tab_rects.push(rect);
@@ -6630,6 +6743,13 @@ _Exported from OxiCode_
                                 ui.close();
                             }
                             ui.separator();
+                            if ui
+                                .button(if file.pinned { "Unpin Tab" } else { "Pin Tab" })
+                                .clicked()
+                            {
+                                pin_toggle = Some(idx);
+                                ui.close();
+                            }
                             if ui.button("Close").clicked() {
                                 close = Some(idx);
                                 ui.close();
@@ -6671,60 +6791,10 @@ _Exported from OxiCode_
                                 Stroke::new(1.0, theme::active().border_soft),
                             );
                         }
-                        let icon = file
-                            .buffer
-                            .path
-                            .as_ref()
-                            .map(|p| crate::file_icons::for_path(p))
-                            .unwrap_or_else(|| crate::file_icons::FileIcon {
-                                icon: Icon::File,
-                                color: theme::active().text_faint,
-                            });
-                        let icon_color = crate::file_icons::tab_icon_color(icon, active);
-                        icons::paint(
-                            ui.painter(),
-                            egui::Rect::from_min_size(
-                                rect.min + vec2(space::M, 12.0),
-                                vec2(14.0, 14.0),
-                            ),
-                            icon.icon,
-                            icon_color,
-                            1.1,
-                        );
                         if resp.double_clicked() {
                             pin = Some(idx);
                         }
-                        let label = design::ellipsize(&name, width - 56.0, 6.8);
-                        let font = if active {
-                            theme::ui_medium(12.5)
-                        } else {
-                            theme::ui_font(12.5)
-                        };
-                        let color = if active {
-                            theme::active().text
-                        } else {
-                            theme::active().text_dim
-                        };
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(
-                            &label,
-                            0.0,
-                            egui::TextFormat {
-                                font_id: font,
-                                color,
-                                italics: file.preview,
-                                ..Default::default()
-                            },
-                        );
-                        let galley = ui.painter().layout_job(job);
-                        ui.painter().galley(
-                            pos2(
-                                rect.left() + space::M + 19.0,
-                                rect.center().y - galley.size().y * 0.5,
-                            ),
-                            galley,
-                            color,
-                        );
+                        editor_view::paint_tab(ui, rect, file, active, &name);
                         let close_rect = egui::Rect::from_center_size(
                             pos2(rect.right() - 16.0, rect.center().y),
                             vec2(18.0, 18.0),
@@ -6774,6 +6844,8 @@ _Exported from OxiCode_
                                             a => a,
                                         });
                                     }
+                                    // Pinned tabs stay left-most whatever the drop.
+                                    editor_view::sort_pins(&mut self.open, &mut self.active);
                                     self.remember_open_files();
                                 }
                             }
@@ -6792,24 +6864,20 @@ _Exported from OxiCode_
                             file.preview = false;
                         }
                     }
+                    if let Some(idx) = pin_toggle {
+                        let to = self.open.get(idx).is_some_and(|f| !f.pinned);
+                        editor_view::set_pinned(&mut self.open, &mut self.active, idx, to);
+                        self.remember_open_files();
+                    }
                     if let Some(idx) = close {
                         self.request_close(idx);
                     }
-                    // A pinned tab loses the italic preview styling at once.
+                    // A double-clicked (promoted) tab loses the italic styling at once.
                     if pin.is_some() {
                         ui.ctx().request_repaint();
                     }
                     if let Some(keep) = close_others {
-                        let mut i = self.open.len();
-                        while i > 0 {
-                            i -= 1;
-                            if i != keep {
-                                self.request_close(i);
-                            }
-                        }
-                        if keep < self.open.len() {
-                            self.active = Some(keep.min(self.open.len().saturating_sub(1)));
-                        }
+                        self.close_others(keep);
                     }
                 });
             });
@@ -7455,11 +7523,16 @@ _Exported from OxiCode_
                     .position(|f| f.buffer.path.as_deref() == Some(path.as_path()));
                 if let Some(keep) = keep {
                     for idx in (0..self.open.len()).rev() {
-                        if idx != keep {
+                        if !editor_view::close_others_keeps(&self.open, keep, idx) {
                             self.close_tab(idx);
                         }
                     }
-                    self.active = Some(0);
+                    self.active = Some(
+                        self.open
+                            .iter()
+                            .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+                            .unwrap_or(0),
+                    );
                 }
             }
             FsAction::CopyPath(path) => {
@@ -7575,11 +7648,7 @@ _Exported from OxiCode_
                 self.tree.open.insert(updated);
             }
         }
-        self.closed_tabs = self
-            .closed_tabs
-            .drain(..)
-            .map(|(path, pos)| (fs_ops::remap_path(&path, from, to).unwrap_or(path), pos))
-            .collect();
+        self.closed_tabs.remap(from, to);
         if self.switcher.open {
             self.switcher.open = false;
             self.switcher.order.clear();

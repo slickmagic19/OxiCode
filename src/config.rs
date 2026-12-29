@@ -761,6 +761,8 @@ pub struct Session {
     pub cursor: Option<SessionCursor>,
     pub split_open: bool,
     pub split_file: Option<String>,
+    /// Workspace-relative keys of the tabs that were pinned.
+    pub pinned_tabs: Vec<String>,
 }
 
 impl Session {
@@ -936,12 +938,14 @@ mod tests {
             cursor: Some(SessionCursor { line: 42, col: 7 }),
             split_open: true,
             split_file: Some("README.md".into()),
+            pinned_tabs: vec!["README.md".into()],
         };
         let text = serde_json::to_string(&session).unwrap();
         let back: Session = serde_json::from_str(&text).unwrap();
         assert_eq!(back, session);
         assert_eq!(back.cursor.unwrap().line, 42);
         assert_eq!(back.cursor.unwrap().col, 7);
+        assert_eq!(back.pinned_tabs, vec!["README.md".to_string()]);
     }
 
     #[test]
@@ -969,6 +973,7 @@ mod tests {
             cursor: Some(SessionCursor { line: 3, col: 2 }),
             split_open: false,
             split_file: None,
+            ..Default::default()
         };
         let path = root.join("session.json");
         session.save_to(&path).unwrap();

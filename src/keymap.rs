@@ -156,6 +156,13 @@ pub const ACTIONS: &[Action] = &[
         default: "Ctrl+Shift+T",
     },
     Action {
+        id: "pin_tab",
+        title: "Pin Tab",
+        desc: "Pin or unpin the active editor tab.",
+        category: "Files",
+        default: "Alt+P",
+    },
+    Action {
         id: "new_file",
         title: "New Text File",
         desc: "Start an empty untitled buffer.",
@@ -578,6 +585,7 @@ pub fn action_id_for_command(cmd: crate::ui::palette::Command) -> &'static str {
         C::Save => "save",
         C::SaveAll => "save_all",
         C::ReopenTab => "reopen_closed",
+        C::PinTab => "pin_tab",
         C::CloseTab => "close_tab",
         C::CloseAllTabs => "close_all_tabs",
         C::GotoLine => "go_to_line",
