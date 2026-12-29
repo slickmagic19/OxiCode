@@ -31,6 +31,9 @@ pub struct Settings {
     pub theme_mode: Option<String>,
     /// Colour theme key (`blue`, `violet`, …).
     pub theme_accent: Option<String>,
+    /// Imported VS Code theme key (file stem under the `themes/` folder);
+    /// `None` uses the built-in dark/light palette.
+    pub theme_custom: Option<String>,
     pub show_line_numbers: bool,
     /// Open files in a reusable preview tab until edited or double-clicked.
     pub preview_tabs: bool,
@@ -231,6 +234,7 @@ fn workspace_owned(key: &str) -> bool {
     !matches!(
         key,
         "light_theme"
+            | "theme_custom"
             | "sidebar_open"
             | "agent_open"
             | "sidebar_width"
@@ -430,6 +434,15 @@ impl Settings {
         self.theme_accent = Some(accent.key().to_string());
     }
 
+    /// Key of the imported theme in use, if any.
+    pub fn custom_theme(&self) -> Option<&str> {
+        self.theme_custom.as_deref().filter(|key| !key.is_empty())
+    }
+
+    pub fn set_custom_theme(&mut self, key: Option<&str>) {
+        self.theme_custom = key.filter(|k| !k.is_empty()).map(str::to_string);
+    }
+
     /// The editor font key, never empty; `system` means the automatic pick.
     pub fn font_family_key(&self) -> &str {
         self.font_family
@@ -457,6 +470,7 @@ impl Default for Settings {
             light_theme: false,
             theme_mode: None,
             theme_accent: None,
+            theme_custom: None,
             show_line_numbers: true,
             preview_tabs: true,
             open_editors: true,
@@ -533,6 +547,11 @@ impl Settings {
 
     pub fn path() -> PathBuf {
         Self::dir().join("settings.json")
+    }
+
+    /// Where imported VS Code themes are copied, one JSON file per theme.
+    pub fn themes_dir() -> PathBuf {
+        Self::dir().join("themes")
     }
 
     pub fn load() -> Self {

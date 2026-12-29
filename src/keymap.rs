@@ -577,6 +577,13 @@ pub const ACTIONS: &[Action] = &[
         category: "Debug",
         default: "Shift+F5",
     },
+    Action {
+        id: "select_theme",
+        title: "Select Color Theme",
+        desc: "Switch between Dark, Light and imported VS Code themes.",
+        category: "View",
+        default: "Ctrl+K Ctrl+T",
+    },
 ];
 
 pub fn action(id: &str) -> Option<&'static Action> {
@@ -649,6 +656,7 @@ pub fn action_id_for_command(cmd: crate::ui::palette::Command) -> &'static str {
         C::DebugStop => "debug_stop",
         C::ToggleBreakpoint => "toggle_breakpoint",
         C::ManagePromptTemplates => "manage_prompt_templates",
+        C::SelectTheme => "select_theme",
     }
 }
 

@@ -384,6 +384,48 @@ static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static ACCENT_INDEX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static SYSTEM_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Imported colour theme currently in use. Each switch leaks one `Theme`
+/// (a few hundred bytes, manual switches only) so the `&'static Theme` every
+/// surface holds stays valid without locking.
+static CUSTOM: std::sync::atomic::AtomicPtr<Theme> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static CUSTOM_NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Use an imported theme verbatim instead of the built-in dark/light palettes.
+pub fn set_custom(theme: Theme, name: &str) {
+    let leaked: &'static Theme = Box::leak(Box::new(theme));
+    CUSTOM.store(
+        leaked as *const Theme as *mut Theme,
+        std::sync::atomic::Ordering::Release,
+    );
+    if let Ok(mut slot) = CUSTOM_NAME.lock() {
+        *slot = Some(name.to_string());
+    }
+}
+
+/// Go back to the built-in palette for the current mode and accent.
+pub fn clear_custom() {
+    CUSTOM.store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+    if let Ok(mut slot) = CUSTOM_NAME.lock() {
+        *slot = None;
+    }
+}
+
+/// The active imported theme, when one is selected.
+pub fn custom() -> Option<&'static Theme> {
+    let ptr = CUSTOM.load(std::sync::atomic::Ordering::Acquire);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &*ptr })
+    }
+}
+
+/// Display name of the active imported theme.
+pub fn custom_name() -> Option<String> {
+    CUSTOM_NAME.lock().ok().and_then(|slot| slot.clone())
+}
+
 fn mode_code(mode: Mode) -> u8 {
     match mode {
         Mode::System => 0,
@@ -431,6 +473,9 @@ pub fn set_light(on: bool) {
 }
 
 pub fn is_light() -> bool {
+    if let Some(theme) = custom() {
+        return !theme.is_dark();
+    }
     match mode() {
         Mode::Light => true,
         Mode::Dark => false,
@@ -440,6 +485,9 @@ pub fn is_light() -> bool {
 
 /// The palette every surface should paint with.
 pub fn active() -> &'static Theme {
+    if let Some(theme) = custom() {
+        return theme;
+    }
     let idx = ACCENT_INDEX.load(std::sync::atomic::Ordering::Relaxed) as usize;
     let idx = if idx < ACCENT_COUNT { idx } else { 0 };
     if is_light() {
