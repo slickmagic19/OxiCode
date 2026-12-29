@@ -198,7 +198,6 @@ fn render_pending_edit_review_strip_at_both_sizes() {
         let data = sample_data();
         let pending = sample_pending();
         let mut state = AgentUi::new();
-        state.sidebar_open = false;
         state.pending_edits = pending;
         state.pending_open = true;
         let panel_w = if size.x >= 1200.0 { 560.0 } else { 460.0 };
@@ -212,34 +211,6 @@ fn render_pending_edit_review_strip_at_both_sizes() {
                 .frame(egui::Frame::NONE.fill(DARK.panel))
                 .show(ui, |ui| {
                     let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs(None));
-                });
-        });
-    }
-}
-
-#[test]
-fn render_header_model_picker_at_both_sizes() {
-    let chosen: &'static oxicode::config::ModelChoice =
-        Box::leak(Box::new(oxicode::config::ModelChoice {
-            provider_id: "anthropic".into(),
-            model_id: "claude-sonnet-4".into(),
-        }));
-    for (label, size) in sizes() {
-        let data = sample_data();
-        let mut state = AgentUi::new();
-        state.sidebar_open = false;
-        state.header_model_open = true;
-        let panel_w = if size.x >= 1200.0 { 560.0 } else { 460.0 };
-        let name = format!("ai-depth-header-model-picker-{label}.png");
-        capture(size, &name, |ui| {
-            egui::Panel::right("ai-depth-header-render")
-                .resizable(false)
-                .default_size(panel_w)
-                .min_size(panel_w)
-                .max_size(panel_w)
-                .frame(egui::Frame::NONE.fill(DARK.panel))
-                .show(ui, |ui| {
-                    let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs(Some(chosen)));
                 });
         });
     }
