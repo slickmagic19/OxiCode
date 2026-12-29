@@ -117,23 +117,198 @@ fn text_shapes(out: &egui::FullOutput) -> impl Iterator<Item = (String, Rect)> +
     })
 }
 
-#[test]
-fn every_settings_page_renders_inside_the_window() {
-    for page in PAGES {
-        for size in [vec2(1280.0, 720.0), vec2(1000.0, 620.0)] {
-            let mut settings = Settings::default();
-            let (_, out) = render_stable(size, &mut settings, page);
-            assert_inside(&out, size);
-        }
+fn text_shapes_clipped(out: &egui::FullOutput) -> Vec<(String, Rect, Rect)> {
+    out.shapes
+        .iter()
+        .filter_map(|shape| {
+            if let egui::epaint::Shape::Text(t) = &shape.shape {
+                return Some((
+                    t.galley.text().to_string(),
+                    Rect::from_min_size(t.pos, t.galley.size()),
+                    shape.clip_rect,
+                ));
+            }
+            None
+        })
+        .collect()
+}
+
+/// Text shapes that actually land on screen (partially scrolled rows at the
+/// viewport edge count as visible, but offscreen rows do not).
+fn visible_text_shapes(out: &egui::FullOutput, size: egui::Vec2) -> Vec<(String, Rect, Rect)> {
+    let bounds = Rect::from_min_size(pos2(0.0, 0.0), size);
+    text_shapes_clipped(out)
+        .into_iter()
+        .filter(|(_, rect, clip)| rect.intersect(*clip).intersect(bounds).is_positive())
+        .collect()
+}
+
+/// No painted glyph run may run past the horizontal edges of the rect it is
+/// clipped to (what a clipped button or segmented control looks like in a
+/// screenshot). Vertical clipping at the scroll viewport edge is expected.
+fn assert_no_clipped_text(out: &egui::FullOutput, size: egui::Vec2) {
+    let bounds = Rect::from_min_size(pos2(0.0, 0.0), size);
+    for (text, rect, clip) in visible_text_shapes(out, size) {
+        let shown = rect.intersect(clip);
+        let horizontal_clip = rect.left() < shown.left() - 1.0
+            || rect.right() > shown.right() + 1.0
+            || rect.left() < clip.left() - 1.0
+            || rect.right() > clip.right() + 1.0;
+        let shown_h = rect.intersect(clip).intersect(bounds);
+        let out_of_bounds =
+            rect.left() < shown_h.left() - 1.0 || rect.right() > shown_h.right() + 1.0;
+        assert!(
+            !horizontal_clip && !out_of_bounds,
+            "`{text}` is clipped horizontally: text {rect:?} clip {clip:?} bounds {bounds:?}"
+        );
+    }
+}
+
+const SIZE_SET: [(f32, f32); 4] = [
+    (1280.0, 720.0),
+    (1000.0, 620.0),
+    (720.0, 620.0),
+    (640.0, 620.0),
+];
+
+const CATEGORIES: [&str; 10] = [
+    "Editor & Fonts",
+    "Text Editor",
+    "Workbench",
+    "Window",
+    "Features",
+    "Application",
+    "System Integration",
+    "Workspace & Files",
+    "Keyboard Shortcuts",
+    "Diagnostics & Logs",
+];
+
+fn rail_width_for(width: f32) -> f32 {
+    if width >= 760.0 {
+        190.0
+    } else if width >= 420.0 {
+        156.0
+    } else {
+        0.0
     }
 }
 
 #[test]
-fn keybindings_render_at_a_narrow_settings_width() {
-    let size = vec2(720.0, 620.0);
+fn every_settings_page_renders_inside_the_window() {
+    for page in PAGES {
+        for (w, h) in SIZE_SET {
+            let size = vec2(w, h);
+            let mut settings = Settings::default();
+            let (_, out) = render_stable(size, &mut settings, page);
+            assert_inside(&out, size);
+            assert_no_clipped_text(&out, size);
+        }
+    }
+}
+
+/// The category rail stays on the left at every pane width down to the
+/// compact threshold, with the active category highlighted and reachable.
+#[test]
+fn category_rail_is_visible_at_every_width() {
+    for (w, h) in SIZE_SET {
+        let size = vec2(w, h);
+        let rail_w = rail_width_for(w);
+        for page in [Page::EditorFonts, Page::TextEditor, Page::Keybindings] {
+            let mut settings = Settings::default();
+            let (_, out) = render_stable(size, &mut settings, page);
+            let visible: Vec<String> = text_shapes(&out)
+                .filter(|(_, rect)| rect.center().x > 0.0 && rect.left() < rail_w + 1.0)
+                .map(|(t, _)| t)
+                .collect();
+            let found = CATEGORIES
+                .iter()
+                .filter(|c| visible.iter().any(|t| t == **c))
+                .count();
+            assert!(
+                found >= 9,
+                "category rail missing at {w}x{h}: only {found} category labels painted left of {rail_w}px: {visible:?}"
+            );
+        }
+    }
+}
+
+/// The colour-theme segmented switch and Import Theme button stay fully
+/// inside the pane (labels not clipped, rects within bounds).
+#[test]
+fn theme_controls_fit_every_pane_width() {
+    for (w, _) in SIZE_SET {
+        // Tall enough that the whole Editor & Fonts section (including the
+        // Import Theme row) is on screen at every width.
+        let size = vec2(w, 1000.0);
+        let mut settings = Settings::default();
+        let (_, out) = render_stable(size, &mut settings, Page::EditorFonts);
+        let shapes = visible_text_shapes(&out, size);
+        for label in ["DARK", "LIGHT", "System", "Import Theme…"] {
+            let hits: Vec<(Rect, Rect)> = shapes
+                .iter()
+                .filter(|(t, _, _)| t == label || t.contains(label))
+                .map(|(_, r, c)| (*r, *c))
+                .collect();
+            assert!(!hits.is_empty(), "`{label}` was not painted at {w}x1000");
+            for (rect, clip) in hits {
+                assert!(
+                    rect.left() >= clip.left() - 1.0 && rect.right() <= clip.right() + 1.0,
+                    "`{label}` clipped at {w}x1000: {rect:?} outside {clip:?}"
+                );
+                assert!(
+                    rect.left() >= 0.0 && rect.right() <= w,
+                    "`{label}` escapes the pane at {w}x1000: {rect:?}"
+                );
+            }
+        }
+        // The three theme segments sit side by side on the control row.
+        let seg_rects: Vec<Rect> = shapes
+            .iter()
+            .filter(|(t, _, _)| matches!(t.as_str(), "DARK" | "LIGHT" | "System"))
+            .map(|(_, r, _)| *r)
+            .collect();
+        assert_eq!(
+            seg_rects.len(),
+            3,
+            "segmented control missing at {w}x1000: {seg_rects:?}"
+        );
+        let spread = seg_rects
+            .iter()
+            .map(|r| r.center().y)
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), y| {
+                (lo.min(y), hi.max(y))
+            });
+        assert!(
+            spread.1 - spread.0 <= 2.0,
+            "segments wrapped at {w}x1000: {seg_rects:?}"
+        );
+    }
+}
+
+/// Below the compact threshold the rail collapses to a page picker on the
+/// scope row, so categories remain reachable.
+#[test]
+fn compact_pane_keeps_the_page_picker() {
+    let size = vec2(400.0, 620.0);
     let mut settings = Settings::default();
-    let (_, out) = render_stable(size, &mut settings, Page::Keybindings);
+    let (_, out) = render_stable(size, &mut settings, Page::TextEditor);
     assert_inside(&out, size);
+    assert_no_clipped_text(&out, size);
+    let rail_icons = text_shapes(&out)
+        .filter(|(t, r)| {
+            CATEGORIES.contains(&t.as_str()) && r.center().y > 150.0 && r.left() < 20.0
+        })
+        .count();
+    assert_eq!(rail_icons, 0, "rail should collapse below 420px");
+    let picker = visible_text_shapes(&out, size)
+        .iter()
+        .filter(|(t, r, _)| t == "Text Editor" && r.center().y > 70.0 && r.center().y < 110.0)
+        .count();
+    assert!(
+        picker >= 1,
+        "page picker with the current category is missing"
+    );
 }
 
 /// Rows never stretch past the 1040px measure, even in a wide editor group.
@@ -215,7 +390,7 @@ fn keybinding_chords_and_buttons_share_one_column() {
 
 fn render_dir() -> PathBuf {
     let dir = std::env::var("SETTINGS_RENDER_DIR").unwrap_or_else(|_| {
-        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\OXIC-73".into()
+        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\W54-2".into()
     });
     fs::create_dir_all(&dir).expect("create render dir");
     PathBuf::from(dir)
@@ -313,6 +488,8 @@ fn render_settings_pages() {
     let sizes = [
         ("1280x720", vec2(1280.0, 720.0)),
         ("1000x620", vec2(1000.0, 620.0)),
+        ("720x620", vec2(720.0, 620.0)),
+        ("640x620", vec2(640.0, 620.0)),
     ];
     for page in PAGES {
         for (label, size) in sizes {
@@ -321,9 +498,9 @@ fn render_settings_pages() {
         }
     }
     capture(
-        vec2(720.0, 620.0),
-        "settings-keybindings-narrow-720x620.png",
-        Page::Keybindings,
+        vec2(400.0, 620.0),
+        "settings-text-editor-compact-400x620.png",
+        Page::TextEditor,
     );
 }
 
