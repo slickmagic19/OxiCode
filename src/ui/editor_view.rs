@@ -2165,7 +2165,7 @@ fn editor_scrollbar(
     let thumb_h = (view_h / content_h * track.height()).clamp(24.0, track.height());
     let travel = (track.height() - thumb_h).max(0.0);
     let t = (view.scroll_y / max_scroll).clamp(0.0, 1.0);
-    let width = if hovered { 7.0 } else { 4.0 };
+    let width = crate::theme::SLIM_SCROLL_WIDTH;
     let x = track.right() - width;
     let thumb = Rect::from_min_size(pos2(x, track.top() + t * travel), vec2(width, thumb_h));
     ui.painter().rect_filled(
@@ -2199,7 +2199,7 @@ fn editor_hscrollbar(
     let thumb_w = (view_w / content_w * track.width()).clamp(24.0, track.width());
     let travel = (track.width() - thumb_w).max(0.0);
     let t = (view.scroll_x / max_scroll).clamp(0.0, 1.0);
-    let height = if hovered { 7.0 } else { 4.0 };
+    let height = crate::theme::SLIM_SCROLL_WIDTH;
     let y = track.bottom() - height;
     let thumb = Rect::from_min_size(pos2(track.left() + t * travel, y), vec2(thumb_w, height));
     ui.painter().rect_filled(

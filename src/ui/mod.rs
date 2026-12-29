@@ -194,8 +194,6 @@ pub fn menu_gap(ui: &mut Ui) {
     ui.add_space(5.0);
 }
 
-/// Thin scrollbar that only thickens while the pointer is on the bar itself.
-///
 /// Scrims sit above the app, dialogs above their scrim.
 ///
 /// egui paints areas of the same order in id order, so a dialog that shares
@@ -204,27 +202,14 @@ pub fn menu_gap(ui: &mut Ui) {
 pub const SCRIM_ORDER: Order = Order::Foreground;
 pub const MODAL_ORDER: Order = Order::Tooltip;
 
-pub fn vscroll(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug) -> egui::ScrollArea {
-    let rect = ui.available_rect_before_wrap();
-    let on_bar = ui
-        .input(|i| i.pointer.interact_pos())
-        .is_some_and(|p| p.y >= rect.top() && p.y <= rect.bottom() && p.x >= rect.right() - 12.0);
-    let scroll = &mut ui.style_mut().spacing.scroll;
-    scroll.bar_width = if on_bar { 8.0 } else { 4.0 };
-    scroll.bar_inner_margin = 2.0;
-    scroll.handle_min_length = 24.0;
+/// Vertical scroller using the app-wide slim scrollbar
+/// ([`crate::theme::slim_scroll_style`]): the handle keeps its width on hover.
+pub fn vscroll(_ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug) -> egui::ScrollArea {
     egui::ScrollArea::vertical().id_salt(id)
 }
 
-pub fn hscroll(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug) -> egui::ScrollArea {
-    let rect = ui.available_rect_before_wrap();
-    let on_bar = ui
-        .input(|i| i.pointer.interact_pos())
-        .is_some_and(|p| p.x >= rect.left() && p.x <= rect.right() && p.y >= rect.bottom() - 12.0);
-    let scroll = &mut ui.style_mut().spacing.scroll;
-    scroll.bar_width = if on_bar { 8.0 } else { 4.0 };
-    scroll.bar_inner_margin = 2.0;
-    scroll.handle_min_length = 24.0;
+/// Horizontal scroller using the app-wide slim scrollbar; no hover widening.
+pub fn hscroll(_ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug) -> egui::ScrollArea {
     egui::ScrollArea::horizontal().id_salt(id)
 }
 
