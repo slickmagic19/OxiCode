@@ -1393,6 +1393,90 @@ impl OxiApp {
         self.open_file(path, None, None);
     }
 
+    /// Open the user's `settings.json` in an editor tab, writing the current
+    /// settings to it first when the file does not exist yet.
+    fn open_settings_json(&mut self) {
+        let path = crate::workspace_settings::user_settings_path();
+        if !path.is_file() {
+            self.save_user_settings();
+        }
+        if !path.is_file() {
+            let _ = crate::workspace_settings::write_settings_file(&path, &self.user_settings);
+        }
+        self.settings_open = false;
+        self.open_file(path, None, None);
+    }
+
+    /// Open the workspace's `.oxicode/settings.json` in an editor tab,
+    /// creating it with `{}` when it is missing.
+    fn open_workspace_settings_json(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            self.toast("Open a folder first to add workspace settings", true);
+            return;
+        };
+        let path = crate::workspace_settings::workspace_settings_path(&root);
+        if let Err(e) = crate::workspace_settings::ensure_workspace_settings_file(&path) {
+            self.toast(format!("Could not create workspace settings: {e}"), true);
+            return;
+        }
+        self.settings_open = false;
+        self.open_file(path, None, None);
+    }
+
+    /// After an editor save, reload live settings when the saved file was
+    /// `settings.json` or a workspace's `.oxicode/settings.json`. Invalid
+    /// JSON keeps the last good settings and reports where parsing failed.
+    fn reload_saved_settings_file(&mut self, path: &Path, text: &str) {
+        if crate::workspace_settings::is_user_settings_path(path) {
+            match crate::workspace_settings::parse_settings(text) {
+                Ok(parsed) => {
+                    self.user_settings = parsed;
+                    self.refresh_settings();
+                    self.apply_reloaded_settings();
+                    self.toast("Settings reloaded", false);
+                }
+                Err(err) => self.toast(
+                    format!(
+                        "{} — keeping last good settings",
+                        err.describe("settings.json")
+                    ),
+                    true,
+                ),
+            }
+        } else if crate::workspace_settings::is_workspace_settings_path(path, &self.roots()) {
+            match crate::workspace_settings::validate_workspace_json(text) {
+                Ok(_) => {
+                    self.workspace_settings = WorkspaceSettings::load(self.workspace.as_deref());
+                    self.refresh_settings();
+                    self.apply_reloaded_settings();
+                    self.toast("Workspace settings reloaded", false);
+                }
+                Err(err) => self.toast(
+                    format!(
+                        "{} — keeping last good settings",
+                        err.describe(".oxicode/settings.json")
+                    ),
+                    true,
+                ),
+            }
+        }
+    }
+
+    fn apply_reloaded_settings(&mut self) {
+        crate::theme::set_accent(self.settings.accent());
+        crate::theme::set_mode(self.settings.mode());
+        crate::config::set_file_associations(&self.settings.file_associations);
+        self.index.clear();
+        self.index_pending = false;
+        self.ws_symbols_pending = false;
+        self.symbol_index_root = None;
+        if self.workspace.is_some() {
+            self.tree.invalidate();
+            self.ensure_index();
+            self.ensure_workspace_symbols();
+        }
+    }
+
     /// Open the Run Task picker, rescanning the workspace for tasks.
     fn open_task_palette(&mut self) {
         let root = self.workspace.clone();
@@ -2568,6 +2652,7 @@ _Exported from OxiCode_
                     }
                 }
                 self.toast(format!("Saved {name}"), false);
+                self.reload_saved_settings_file(&path, &saved_text);
                 self.tree.invalidate();
                 self.refresh_recovery();
                 self.diag_pending = true;
@@ -5743,6 +5828,8 @@ _Exported from OxiCode_
                 );
             }
             C::Settings => self.settings_open = !self.settings_open,
+            C::SettingsJson => self.open_settings_json(),
+            C::WorkspaceSettingsJson => self.open_workspace_settings_json(),
             C::OpenTrash => self.trash.open(),
             C::FileHistory => self.open_file_history(),
             C::NewSession => {
@@ -10251,6 +10338,10 @@ _Exported from OxiCode_
             settings_view::Scope::Workspace => self.settings.clone(),
         };
         let before = shown.clone();
+        settings_view::set_workspace_override_count(
+            ui.ctx(),
+            crate::workspace_settings::override_count(&self.workspace_settings),
+        );
         let action = settings_view::show(
             ui,
             &mut shown,
@@ -10346,6 +10437,12 @@ _Exported from OxiCode_
             }
             if action.open_tasks_json {
                 self.open_tasks_json();
+            }
+            if action.open_settings_json {
+                self.open_settings_json();
+            }
+            if action.open_workspace_settings_json {
+                self.open_workspace_settings_json();
             }
             if action.install_shell || action.uninstall_shell {
                 let (result, done) = if action.install_shell {

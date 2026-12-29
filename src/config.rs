@@ -104,6 +104,8 @@ pub struct Settings {
     pub rainbow_brackets: bool,
     /// Insert matching brackets and quotes as you type.
     pub auto_close_brackets: bool,
+    /// Paint spaces and tabs as visible markers in the editor.
+    pub render_whitespace: bool,
     /// Pin the enclosing block headers while scrolling.
     pub sticky_scroll: bool,
     /// How many pinned headers sticky scroll may show at once.
@@ -257,7 +259,6 @@ fn workspace_owned(key: &str) -> bool {
             | "caret"
             | "terminal_height"
             | "terminal_visible"
-            | "terminal_shell"
             | "auto_check_updates"
             | "restore_session"
             | "keybindings"
@@ -359,6 +360,14 @@ impl WorkspaceSettings {
             for (key, value) in &self.values {
                 if workspace_owned(key) {
                     map.insert(key.clone(), value.clone());
+                }
+            }
+            if let Some(theme) = self.values.get("theme").and_then(|v| v.as_str()) {
+                if crate::theme::Mode::from_key(theme).is_some() {
+                    map.insert(
+                        "theme_mode".to_string(),
+                        serde_json::Value::String(theme.to_string()),
+                    );
                 }
             }
         }
@@ -506,6 +515,7 @@ impl Default for Settings {
             format_on_save: false,
             rainbow_brackets: true,
             auto_close_brackets: true,
+            render_whitespace: false,
             sticky_scroll: true,
             sticky_lines: 3,
             indent_width: None,

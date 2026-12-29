@@ -39,6 +39,7 @@ pub mod trash;
 pub mod ui;
 pub mod update;
 pub mod util;
+pub mod workspace_settings;
 
 pub const APP_NAME: &str = "OxiCode";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

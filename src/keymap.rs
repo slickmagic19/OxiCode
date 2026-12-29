@@ -665,6 +665,8 @@ pub fn action_id_for_command(cmd: crate::ui::palette::Command) -> &'static str {
         C::DebugStop => "debug_stop",
         C::ToggleBreakpoint => "toggle_breakpoint",
         C::ManagePromptTemplates => "manage_prompt_templates",
+        C::SettingsJson => "settings",
+        C::WorkspaceSettingsJson => "settings",
     }
 }
 

@@ -30,6 +30,8 @@ pub struct SettingsAction {
     pub install_shell: bool,
     pub uninstall_shell: bool,
     pub open_tasks_json: bool,
+    pub open_settings_json: bool,
+    pub open_workspace_settings_json: bool,
     pub close: bool,
 }
 
@@ -151,6 +153,16 @@ struct State {
 
 fn state_id() -> egui::Id {
     egui::Id::unique("settings-state")
+}
+
+fn override_count_id() -> egui::Id {
+    egui::Id::unique("oxicode.settings.workspace_overrides")
+}
+
+/// How many setting keys the open workspace's `.oxicode/settings.json`
+/// overrides, for the note above the settings list.
+pub fn set_workspace_override_count(ctx: &egui::Context, count: usize) {
+    ctx.data_mut(|d| d.insert_temp(override_count_id(), count));
 }
 
 /// True while a shortcut row is waiting for its next key chord, so the app's
@@ -356,12 +368,26 @@ pub fn show(
     }
 
     // ── The list itself.
-    let content = egui::Rect::from_min_max(
+    let list_rect = egui::Rect::from_min_max(
         pos2(
             body.left() + rail_w + if rail_w > 0.0 { 1.0 } else { 0.0 },
             body.top(),
         ),
         body.max,
+    );
+    let bar_h = 30.0f32;
+    let bar_rect = egui::Rect::from_min_max(
+        list_rect.min,
+        pos2(
+            list_rect.right(),
+            (list_rect.top() + bar_h).min(list_rect.bottom()),
+        ),
+    );
+    let overrides = ctx.data(|d| d.get_temp::<usize>(override_count_id()).unwrap_or(0));
+    settings_bar(ui, bar_rect, theme, overrides, &mut action);
+    let content = egui::Rect::from_min_max(
+        pos2(list_rect.left(), bar_rect.bottom()),
+        list_rect.max,
     );
     let mut content_ui = ui.new_child(
         egui::UiBuilder::new()
@@ -590,6 +616,42 @@ fn settings_tab(ui: &mut Ui, rect: egui::Rect, theme: &Theme, action: &mut Setti
     if resp.clicked() {
         action.close = true;
     }
+}
+
+fn settings_bar(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    theme: &Theme,
+    overrides: usize,
+    action: &mut SettingsAction,
+) {
+    ui.painter().rect_filled(rect, 0.0, theme.bg);
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, theme.border_soft),
+    );
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(PAD * 0.6, 0.0)))
+            .layout(Layout::left_to_right(egui::Align::Center)),
+    );
+    bar.spacing_mut().item_spacing.x = 8.0;
+    if overrides > 0 {
+        let note = if overrides == 1 {
+            "1 setting is overridden by .oxicode/settings.json".to_string()
+        } else {
+            format!("{overrides} settings are overridden by .oxicode/settings.json")
+        };
+        bar.label(RichText::new(note).size(11.5).color(theme.text_dim));
+    }
+    bar.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+        if crate::ui::ghost_button(ui, "Open Workspace Settings (JSON)", theme).clicked() {
+            action.open_workspace_settings_json = true;
+        }
+        if crate::ui::ghost_button(ui, "Open Settings (JSON)", theme).clicked() {
+            action.open_settings_json = true;
+        }
+    });
 }
 
 fn search_row(
