@@ -398,6 +398,14 @@ impl Terminal {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    /// The process exit code once the child has finished, else `None`.
+    pub fn exit_code(&mut self) -> Option<i32> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => status.code(),
+            _ => None,
+        }
+    }
+
     pub fn history_up(&mut self) {
         history_up(&self.history, &mut self.history_index, &mut self.input);
     }

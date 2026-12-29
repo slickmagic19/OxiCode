@@ -27,6 +27,7 @@ pub mod lsp;
 pub mod mcp;
 pub mod model_config;
 pub mod notify;
+pub mod problem_matcher;
 pub mod recovery;
 pub mod shell_integration;
 pub mod snippets;
