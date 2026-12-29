@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::agent::client::KiloClient;
 use crate::agent::events::SseParser;
-use crate::agent::kilo::{find_kilo, start_server, KiloServer};
+use crate::agent::kilo::{find_kilo, start_server, AccountCheck, KiloServer};
 use crate::agent::ollama::{normalize_base, route_for, ChatMessage, OllamaClient, Route};
 use crate::agent::types::*;
 use crate::config::ModelChoice;
@@ -434,10 +434,10 @@ struct Worker {
     /// Flipped when a sign-in attempt is cancelled or replaced, so a child
     /// spawned just before the cancel is still torn down.
     signin_cancelled: Option<Arc<AtomicBool>>,
-    /// Result of the login child once it exits: `Ok(())` after a real sign-in,
-    /// `Err(message)` for a genuine failure. Drained by `tick` on the worker
+    /// Result of a sign-in attempt once the child has exited (or timed out)
+    /// and the account has been verified. Drained by `tick` on the worker
     /// thread so every event and kernel restart stays on one thread.
-    signin_outcome: Option<Arc<std::sync::Mutex<Option<Result<(), String>>>>>,
+    signin_outcome: Option<Arc<std::sync::Mutex<Option<SignInFinish>>>>,
     install_until: Option<Instant>,
     last_install_check: Instant,
     /// Ollama provider state: base URL, local chats and the result channel.
@@ -686,7 +686,7 @@ impl Worker {
         });
         let slot: Arc<std::sync::Mutex<Option<Child>>> = Arc::new(std::sync::Mutex::new(None));
         let cancelled = Arc::new(AtomicBool::new(false));
-        let outcome: Arc<std::sync::Mutex<Option<Result<(), String>>>> =
+        let outcome: Arc<std::sync::Mutex<Option<SignInFinish>>> =
             Arc::new(std::sync::Mutex::new(None));
         self.signin_child = Some(slot.clone());
         self.signin_cancelled = Some(cancelled.clone());
@@ -710,7 +710,7 @@ impl Worker {
                     Ok(child) => child,
                     Err(e) => {
                         if let Ok(mut guard) = outcome.lock() {
-                            *guard = Some(Err(format!(
+                            *guard = Some(SignInFinish::Failed(format!(
                                 "Sign-in failed: could not start Kilo sign-in: {e}"
                             )));
                         }
@@ -796,7 +796,13 @@ impl Worker {
                         )
                     })
                     .unwrap_or((false, false, None));
-                let result = signin_verdict(
+                // The CLI's own output is only a hint: the account store is the
+                // source of truth. The login child has just released its lock,
+                // so ask `kilo account status` (retrying while the lock clears)
+                // before deciding success or failure.
+                let account = crate::agent::kilo::verify_account_status(&path, 3);
+                let result = signin_finish(
+                    account,
                     done.success(),
                     challenge_seen,
                     signed_in_line,
@@ -1691,21 +1697,50 @@ impl Worker {
             if let Some(result) = result {
                 self.cancel_sign_in();
                 match result {
-                    Ok(()) => {
+                    SignInFinish::SignedIn => {
                         self.emit(Ev::SignedIn);
                         if self.root.is_some() {
                             self.stop_server();
                             self.boot();
                         }
                     }
-                    Err(message) => self.emit(Ev::SignInFailed(message)),
+                    SignInFinish::Failed(message) => self.emit(Ev::SignInFailed(message)),
+                    SignInFinish::TimedOut(message) => self.emit(Ev::SignInTimedOut(message)),
                 }
             } else if self.signin_until.is_some_and(|until| now > until) {
-                self.cancel_sign_in();
-                self.emit(Ev::SignInTimedOut(
-                    "Sign-in failed: timed out after 5 minutes. Try again, or run `kilo account login --device` in a terminal."
-                        .into(),
-                ));
+                self.signin_until = None;
+                let bin = self.signin_bin.take();
+                // Stop the login child but keep the outcome slot: the browser
+                // approval may have landed just as the timeout hit, so verify
+                // the account before reporting a timeout.
+                if let Some(cancelled) = self.signin_cancelled.take() {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                if let Some(slot) = self.signin_child.take() {
+                    if let Some(mut child) = slot.lock().ok().and_then(|mut guard| guard.take()) {
+                        crate::agent::kilo::stop_child(&mut child);
+                    }
+                }
+                match (bin, self.signin_outcome.clone()) {
+                    (Some(bin), Some(outcome)) => {
+                        let _ = std::thread::Builder::new()
+                            .name("kilo-signin-check".into())
+                            .spawn(move || {
+                                let result = match crate::agent::kilo::verify_account_status(&bin, 3)
+                                {
+                                    AccountCheck::SignedIn => SignInFinish::SignedIn,
+                                    _ => SignInFinish::TimedOut(SIGNIN_TIMEOUT.into()),
+                                };
+                                if let Ok(mut guard) = outcome.lock() {
+                                    *guard = Some(result);
+                                }
+                            });
+                    }
+                    _ => {
+                        self.cancel_sign_in();
+                        self.emit(Ev::SignInTimedOut(SIGNIN_TIMEOUT.into()));
+                    }
+                }
             }
         }
         if self.install_until.is_some()
@@ -2146,12 +2181,81 @@ pub fn is_signin_success(line: &str) -> bool {
         || lower.contains("successfully signed in")
 }
 
-/// Pull a plain reason out of a CLI error line, ignoring benign stderr chatter
-/// and the device-code instructions themselves.
+/// Final result of one sign-in attempt, decided after the account store has
+/// been checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SignInFinish {
+    SignedIn,
+    Failed(String),
+    TimedOut(String),
+}
+
+const SIGNIN_TIMEOUT: &str = "Sign-in failed: timed out after 5 minutes. Try again, or run `kilo account login --device` in a terminal.";
+
+/// True for help/usage catalogue lines from the CLI (flag descriptions,
+/// command lists, logo/box art), which never explain a failed sign-in.
+fn is_cli_help_line(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with('-') {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("usage:")
+        || lower.starts_with("commands:")
+        || lower.starts_with("options:")
+        || lower.starts_with("positionals:")
+        || lower.starts_with("flags:")
+        || lower.starts_with("examples:")
+        || lower.starts_with("global options:")
+    {
+        return true;
+    }
+    if lower.contains("auto-approve") || lower.contains("dangerous!") {
+        return true;
+    }
+    const ART: &[char] = &[
+        '─', '│', '┌', '┐', '└', '┘', '╭', '╮', '╰', '╯', '━', '┃', '╔', '╗', '╚', '╝', '═',
+        '║', '█', '▀', '▄', '■', '░', '▒', '▓', '~', '┬', '┴', '├', '┤', '┼',
+    ];
+    if trimmed.chars().any(|c| ART.contains(&c)) {
+        return true;
+    }
+    if lower.starts_with("kilo ") && trimmed.contains("  ") {
+        return true;
+    }
+    if trimmed.contains("[boolean]")
+        || trimmed.contains("[string]")
+        || trimmed.contains("[number]")
+        || trimmed.contains("[array]")
+        || trimmed.contains("[default:")
+        || trimmed.contains("[choices:")
+    {
+        return true;
+    }
+    false
+}
+
+fn cap_reason(text: &str) -> String {
+    const MAX: usize = 160;
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() <= MAX {
+        one_line
+    } else {
+        let mut cut: String = one_line.chars().take(MAX - 1).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+/// Pull a plain reason out of a CLI error line, ignoring benign stderr chatter,
+/// the device-code instructions, and help/usage text the CLI may print.
 pub fn signin_error_reason(line: &str) -> Option<String> {
     let clean = strip_ansi(line);
     let text = clean.trim();
-    if text.is_empty() {
+    if is_cli_help_line(text) {
         return None;
     }
     let lower = text.to_lowercase();
@@ -2180,34 +2284,65 @@ pub fn signin_error_reason(line: &str) -> Option<String> {
         || lower.contains("not signed in")
         || lower.contains("cancelled")
         || lower.contains("account operation");
-    looks_like_error.then(|| text.to_string())
+    looks_like_error.then(|| cap_reason(text))
 }
 
-/// Decide the outcome of a finished login process. A success line or an exit 0
-/// after the code was shown always wins over stderr noise, so a signed-in user
-/// never sees an error.
-fn signin_verdict(
+/// Decide the outcome of a finished login process, verification-first: the
+/// account status wins over anything the CLI printed, so a signed-in user
+/// never sees an error. Only when the status could not be read at all do the
+/// exit code and output heuristics decide, as before.
+fn signin_finish(
+    account: AccountCheck,
     success_exit: bool,
     challenge_seen: bool,
     signed_in_line: bool,
     reason: Option<String>,
     code: Option<i32>,
-) -> Result<(), String> {
-    if signed_in_line || (success_exit && challenge_seen) {
-        return Ok(());
+) -> SignInFinish {
+    match account {
+        AccountCheck::SignedIn => SignInFinish::SignedIn,
+        AccountCheck::NotSignedIn => SignInFinish::Failed(signin_failure_message(
+            success_exit,
+            signed_in_line,
+            reason,
+            code,
+        )),
+        AccountCheck::Unavailable => {
+            if signed_in_line || (success_exit && challenge_seen) {
+                SignInFinish::SignedIn
+            } else {
+                SignInFinish::Failed(signin_failure_message(
+                    success_exit,
+                    signed_in_line,
+                    reason,
+                    code,
+                ))
+            }
+        }
+    }
+}
+
+fn signin_failure_message(
+    success_exit: bool,
+    signed_in_line: bool,
+    reason: Option<String>,
+    code: Option<i32>,
+) -> String {
+    if signed_in_line {
+        return "Sign-in failed: Kilo reported a sign-in, but the account is still not signed in. Run `kilo account login --device` in a terminal for details.".into();
     }
     if success_exit {
-        return Err("Sign-in failed: Kilo CLI exited before showing a sign-in code. Run `kilo account login --device` in a terminal for details.".into());
+        return "Sign-in failed: Kilo CLI exited before showing a sign-in code. Run `kilo account login --device` in a terminal for details.".into();
     }
     match reason {
-        Some(reason) => Err(format!("Sign-in failed: {reason}")),
+        Some(reason) => format!("Sign-in failed: {reason}"),
         None => {
             let code = code
                 .map(|c| format!("exit code {c}"))
                 .unwrap_or_else(|| "no exit status".into());
-            Err(format!(
+            format!(
                 "Sign-in failed: Kilo sign-in stopped ({code}). Run `kilo account login --device` in a terminal for details."
-            ))
+            )
         }
     }
 }
@@ -2369,10 +2504,12 @@ fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_signin_success, normalize_path, parse_device_login, read_signin_err, read_signin_out,
-        signin_error_reason, signin_verdict, strip_ansi, Ev, RunPhase, RunVerdict, SendRequest,
-        SignInCapture, TrackedRun, Worker, AUTO_RETRY_DELAY,
+        is_cli_help_line, is_signin_success, normalize_path, parse_device_login, read_signin_err,
+        read_signin_out, signin_error_reason, signin_finish, strip_ansi, Ev, RunPhase, RunVerdict,
+        SendRequest, SignInCapture, SignInFinish, TrackedRun, Worker, AUTO_RETRY_DELAY,
+        SIGNIN_TIMEOUT,
     };
+    use crate::agent::kilo::AccountCheck;
     use crate::agent::types::{Message, MessageInfo, Part, ToolState};
     use crate::config::ModelChoice;
     use std::path::PathBuf;
@@ -2793,6 +2930,158 @@ mod tests {
         assert!(!is_signin_success("Open https://uts.kiloapps.io/device"));
     }
 
+    /// Real `kilo --help` capture (CLI 7.10.0, Windows). The owner's v0.1.29
+    /// toast showed its `--auto ...` flag line as the sign-in failure reason.
+    const REAL_HELP: &str = include_str!("../../tests/fixtures/kilo-help.txt");
+    /// Real `kilo account login --device` challenge (CLI 7.10.0, Windows).
+    const REAL_LOGIN_CHALLENGE: &str =
+        include_str!("../../tests/fixtures/kilo-login-challenge.txt");
+    /// Real `kilo account status` when signed out (exit code 1).
+    const REAL_STATUS_SIGNED_OUT: &str =
+        include_str!("../../tests/fixtures/kilo-account-status-signed-out.txt");
+    const SIGNED_IN_STATUS: &str = "echo Signed in to the Kilo personal account";
+    const NOT_SIGNED_IN_STATUS: &str = "echo Not signed in to the Kilo personal account";
+
+    #[test]
+    fn real_help_text_never_becomes_an_error_reason() {
+        for line in REAL_HELP.lines() {
+            assert!(
+                signin_error_reason(line).is_none(),
+                "help line treated as a failure reason: {line}"
+            );
+        }
+        let flagged = "--auto          auto-approve permissions that are not explicitly denied (dangerous!)";
+        assert!(is_cli_help_line(flagged));
+        assert!(signin_error_reason(flagged).is_none());
+        let wrapped = "                                                       [boolean] [default: false]";
+        assert!(signin_error_reason(wrapped).is_none());
+        let art = "██  ██ ████   ██  ██   ██       ████ ██     ████";
+        assert!(signin_error_reason(art).is_none());
+        let command = "  kilo account [action]    manage Kilo account sign-in and organizations";
+        assert!(signin_error_reason(command).is_none());
+    }
+
+    #[test]
+    fn real_account_status_fixture_parses_signed_out() {
+        assert_eq!(
+            crate::agent::kilo::parse_account_status(false, REAL_STATUS_SIGNED_OUT),
+            AccountCheck::NotSignedIn
+        );
+        assert_eq!(
+            crate::agent::kilo::parse_account_status(
+                true,
+                "Signed in to the Kilo personal account\n"
+            ),
+            AccountCheck::SignedIn
+        );
+        assert_eq!(
+            crate::agent::kilo::parse_account_status(
+                false,
+                "Another Kilo account operation is running"
+            ),
+            AccountCheck::Unavailable
+        );
+        assert_eq!(
+            crate::agent::kilo::parse_account_status(false, ""),
+            AccountCheck::Unavailable
+        );
+    }
+
+    #[test]
+    fn real_login_fixture_matches_parser() {
+        let (url, code) = parse_device_login(REAL_LOGIN_CHALLENGE);
+        assert_eq!(url.as_deref(), Some("https://uts.kiloapps.io/device"));
+        assert_eq!(code.as_deref(), Some("DMKP-KFDJ"));
+    }
+
+    #[test]
+    fn usage_text_with_success_is_decided_by_account_status() {
+        // The owner's v0.1.29 screenshot: login printed the root usage text
+        // (including the `--auto` flag description) and exited non-zero, while
+        // the account was actually signed in.
+        let reason = REAL_HELP.lines().find_map(signin_error_reason);
+        assert!(reason.is_none(), "help output is not a reason: {reason:?}");
+        assert_eq!(
+            signin_finish(
+                AccountCheck::SignedIn,
+                false,
+                false,
+                false,
+                reason,
+                Some(1)
+            ),
+            SignInFinish::SignedIn
+        );
+        // Exit 0 with usage text and no code is also success once verified.
+        assert_eq!(
+            signin_finish(AccountCheck::SignedIn, true, false, false, None, Some(0)),
+            SignInFinish::SignedIn
+        );
+        // Without a verifiable signed-in account the same output yields a clean
+        // failure that never quotes the `--auto` description.
+        match signin_finish(
+            AccountCheck::NotSignedIn,
+            false,
+            false,
+            false,
+            None,
+            Some(1),
+        ) {
+            SignInFinish::Failed(msg) => {
+                assert!(msg.starts_with("Sign-in failed: Kilo sign-in stopped (exit code 1)"));
+                assert!(!msg.contains("--auto"));
+                assert!(!msg.contains("auto-approve"));
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn verification_first_state_machine() {
+        let line = "A Kilo grant already exists; run account logout before signing in again";
+        let reason = signin_error_reason(line);
+        assert_eq!(
+            signin_finish(
+                AccountCheck::NotSignedIn,
+                false,
+                false,
+                false,
+                reason.clone(),
+                Some(1)
+            ),
+            SignInFinish::Failed(format!("Sign-in failed: {line}"))
+        );
+        assert_eq!(
+            signin_finish(
+                AccountCheck::SignedIn,
+                false,
+                true,
+                false,
+                reason.clone(),
+                Some(1)
+            ),
+            SignInFinish::SignedIn
+        );
+        // Not signed in always fails even if the CLI printed a success line.
+        match signin_finish(AccountCheck::NotSignedIn, true, true, true, None, Some(0)) {
+            SignInFinish::Failed(msg) => assert!(msg.contains("still not signed in")),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        // Unverifiable account falls back to the output heuristics.
+        assert_eq!(
+            signin_finish(AccountCheck::Unavailable, true, true, false, None, Some(0)),
+            SignInFinish::SignedIn
+        );
+        assert!(matches!(
+            signin_finish(AccountCheck::Unavailable, true, false, false, None, Some(0)),
+            SignInFinish::Failed(msg) if msg.contains("before showing a sign-in code")
+        ));
+        assert!(matches!(
+            signin_finish(AccountCheck::Unavailable, false, true, false, None, Some(1)),
+            SignInFinish::Failed(msg) if msg.starts_with("Sign-in failed: Kilo sign-in stopped (exit code 1)")
+        ));
+    }
+
     #[test]
     fn successful_flow_never_emits_an_error_even_with_stderr_noise() {
         // The real CLI can write organization warnings to stderr while the
@@ -2813,9 +3102,16 @@ mod tests {
             "the output reader never turns stderr noise into a failure while the flow is alive"
         );
         assert_eq!(
-            signin_verdict(true, challenge, success, error, Some(0)),
-            Ok(()),
-            "a success line or exit 0 after the code wins over stored stderr"
+            signin_finish(
+                AccountCheck::SignedIn,
+                true,
+                challenge,
+                success,
+                error,
+                Some(0)
+            ),
+            SignInFinish::SignedIn,
+            "a verified sign-in wins over stored stderr"
         );
         // Even when the stderr noise arrives first, the later success line wins.
         let (tx, rx) = channel();
@@ -2829,8 +3125,15 @@ mod tests {
             "no failure event while the process is still running"
         );
         assert_eq!(
-            signin_verdict(true, true, rg.success, rg.error.clone(), Some(0)),
-            Ok(())
+            signin_finish(
+                AccountCheck::SignedIn,
+                true,
+                true,
+                rg.success,
+                rg.error.clone(),
+                Some(0)
+            ),
+            SignInFinish::SignedIn
         );
     }
 
@@ -2843,8 +3146,15 @@ mod tests {
         assert!(success && challenge);
         assert!(!events.iter().any(|e| matches!(e, Ev::SignInFailed(_))));
         assert_eq!(
-            signin_verdict(true, challenge, success, error, Some(0)),
-            Ok(())
+            signin_finish(
+                AccountCheck::SignedIn,
+                true,
+                challenge,
+                success,
+                error,
+                Some(0)
+            ),
+            SignInFinish::SignedIn
         );
     }
 
@@ -2871,26 +3181,52 @@ mod tests {
         let reason = signin_error_reason(line);
         assert_eq!(reason.as_deref(), Some(line));
         assert_eq!(
-            signin_verdict(false, false, false, reason, Some(1)),
-            Err(format!("Sign-in failed: {line}"))
+            signin_finish(
+                AccountCheck::NotSignedIn,
+                false,
+                false,
+                false,
+                reason,
+                Some(1)
+            ),
+            SignInFinish::Failed(format!("Sign-in failed: {line}"))
         );
-        let stopped = signin_verdict(false, true, false, None, Some(1)).unwrap_err();
-        assert!(stopped.starts_with("Sign-in failed: Kilo sign-in stopped (exit code 1)"));
-        let early = signin_verdict(true, false, false, None, Some(0)).unwrap_err();
-        assert!(early.contains("before showing a sign-in code"));
-        assert_eq!(signin_verdict(false, true, true, None, Some(1)), Ok(()));
+        let long = "error ".to_string() + &"word ".repeat(80);
+        let capped = signin_error_reason(&long).expect("error line is kept");
+        assert!(capped.chars().count() <= 160, "reason is capped");
+        assert!(capped.ends_with('…'));
     }
 
     fn write_fake_cli(dir: &std::path::Path, name: &str, body: &str, exit: i32) -> PathBuf {
+        write_fake_cli_status(dir, name, body, exit, NOT_SIGNED_IN_STATUS, 1)
+    }
+
+    /// Fake `kilo` whose `account login` and `account status` behave
+    /// differently, so verification-first flows can be tested end to end.
+    fn write_fake_cli_status(
+        dir: &std::path::Path,
+        name: &str,
+        body: &str,
+        exit: i32,
+        status_body: &str,
+        status_exit: i32,
+    ) -> PathBuf {
         #[cfg(windows)]
         {
             let path = dir.join(format!("{name}.cmd"));
             let mut text = String::from("@echo off\r\n");
+            text.push_str("if \"%1\"==\"account\" if \"%2\"==\"status\" goto status\r\n");
             for line in body.lines() {
                 text.push_str(line);
                 text.push_str("\r\n");
             }
             text.push_str(&format!("exit /b {exit}\r\n"));
+            text.push_str(":status\r\n");
+            for line in status_body.lines() {
+                text.push_str(line);
+                text.push_str("\r\n");
+            }
+            text.push_str(&format!("exit /b {status_exit}\r\n"));
             std::fs::write(&path, text).unwrap();
             path
         }
@@ -2898,7 +3234,9 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let path = dir.join(format!("{name}.sh"));
-            let text = format!("#!/bin/sh\n{body}\nexit {exit}\n");
+            let text = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"account\" ] && [ \"$2\" = \"status\" ]; then\n{status_body}\nexit {status_exit}\nfi\n{body}\nexit {exit}\n"
+            );
             std::fs::write(&path, text).unwrap();
             let mut perms = std::fs::metadata(&path).unwrap().permissions();
             perms.set_mode(0o755);
@@ -2944,10 +3282,12 @@ mod tests {
     fn fake_cli_success_emits_signed_in_and_no_error() {
         let dir = std::env::temp_dir().join(format!("oxicode-signin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let script = write_fake_cli(
+        let script = write_fake_cli_status(
             &dir,
             "ok",
             "echo Open https://uts.kiloapps.io/device\necho Enter code: XBKM-NBFM\necho Signed in to the Kilo personal account",
+            0,
+            SIGNED_IN_STATUS,
             0,
         );
         let events = drive_signin(&script, |_| {});
@@ -2974,10 +3314,12 @@ mod tests {
     fn fake_cli_success_with_pending_org_stderr_emits_no_error() {
         let dir = std::env::temp_dir().join(format!("oxicode-signin-org-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let script = write_fake_cli(
+        let script = write_fake_cli_status(
             &dir,
             "orgok",
             "echo Open https://uts.kiloapps.io/device\necho Enter code: XBKM-NBFM\n>&2 echo Kilo organization Acme (org-1) is not authorized yet; run account login to use it.\necho Signed in to the Kilo personal account\n>&2 echo Kilo account operation failed; check the connection and account store, then retry.",
+            0,
+            SIGNED_IN_STATUS,
             0,
         );
         let events = drive_signin(&script, |_| {});
@@ -2992,6 +3334,69 @@ mod tests {
                 .any(|e| matches!(e, Ev::SignInFailed(_) | Ev::SignInTimedOut(_))),
             "stderr noise after a real sign-in must not raise an error: {events:?}"
         );
+    }
+
+    #[test]
+    fn fake_cli_usage_output_with_signed_in_account_is_success() {
+        // Child exits non-zero after printing the `--auto` help line, but the
+        // account status check says signed in: success, no error event.
+        let dir = std::env::temp_dir().join(format!("oxicode-signin-usage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_fake_cli_status(
+            &dir,
+            "usageok",
+            "echo Options:\necho       --auto          auto-approve permissions that are not explicitly denied (dangerous!)\necho                                                                          [boolean] [default: false]",
+            1,
+            SIGNED_IN_STATUS,
+            0,
+        );
+        let events = drive_signin(&script, |_| {});
+        let _ = std::fs::remove_file(&script);
+        assert!(
+            events.iter().any(|e| matches!(e, Ev::SignedIn)),
+            "verified signed-in account wins over the usage output: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Ev::SignInFailed(_) | Ev::SignInTimedOut(_))),
+            "never an error event when verified signed in: {events:?}"
+        );
+    }
+
+    #[test]
+    fn fake_cli_usage_output_with_signed_out_account_is_a_clean_failure() {
+        let dir = std::env::temp_dir().join(format!("oxicode-signin-usagebad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_fake_cli_status(
+            &dir,
+            "usagebad",
+            "echo Options:\necho       --auto          auto-approve permissions that are not explicitly denied (dangerous!)\necho                                                                          [boolean] [default: false]",
+            1,
+            NOT_SIGNED_IN_STATUS,
+            1,
+        );
+        let events = drive_signin(&script, |_| {});
+        let _ = std::fs::remove_file(&script);
+        let failures: Vec<&String> = events
+            .iter()
+            .filter_map(|e| match e {
+                Ev::SignInFailed(msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failures.len(), 1, "{events:?}");
+        assert!(
+            !failures[0].contains("--auto") && !failures[0].contains("auto-approve"),
+            "help text is never the failure reason: {}",
+            failures[0]
+        );
+        assert!(
+            failures[0].starts_with("Sign-in failed: Kilo sign-in stopped (exit code 1)"),
+            "{}",
+            failures[0]
+        );
+        assert!(!events.iter().any(|e| matches!(e, Ev::SignedIn)));
     }
 
     #[test]
@@ -3040,9 +3445,41 @@ mod tests {
             .filter(|e| matches!(e, Ev::SignInTimedOut(_)))
             .count();
         assert_eq!(timeouts, 1, "{events:?}");
+        assert!(matches!(
+            events.iter().find(|e| matches!(e, Ev::SignInTimedOut(_))),
+            Some(Ev::SignInTimedOut(msg)) if msg == SIGNIN_TIMEOUT
+        ));
         assert!(!events
             .iter()
             .any(|e| matches!(e, Ev::SignInFailed(_) | Ev::SignedIn)));
+    }
+
+    #[test]
+    fn fake_cli_timeout_with_signed_in_account_is_success() {
+        let dir = std::env::temp_dir().join(format!("oxicode-signin-latesign-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_fake_cli_status(
+            &dir,
+            "late",
+            "echo Open https://uts.kiloapps.io/device\necho Enter code: XBKM-NBFM\nping -n 20 127.0.0.1 > nul",
+            0,
+            SIGNED_IN_STATUS,
+            0,
+        );
+        let events = drive_signin(&script, |worker| {
+            worker.signin_until = Some(Instant::now() + Duration::from_millis(400));
+        });
+        let _ = std::fs::remove_file(&script);
+        assert!(
+            events.iter().any(|e| matches!(e, Ev::SignedIn)),
+            "a timeout is verified before it is reported: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Ev::SignInFailed(_) | Ev::SignInTimedOut(_))),
+            "no timeout or failure once the account is verified signed in: {events:?}"
+        );
     }
 
     #[test]
