@@ -730,6 +730,7 @@ impl OxiApp {
         }
         theme::set_accent(settings.accent());
         theme::set_mode(settings.mode());
+        crate::theme_import::apply_choice(settings.custom_theme());
         theme::apply_style(&cc.egui_ctx, settings.mono_size, settings.ui_scale);
         crate::clipboard::watch_paste(cc.egui_ctx.clone());
         crate::agent::kilo::cleanup_recorded_servers();
@@ -1474,6 +1475,67 @@ impl OxiApp {
             self.tree.invalidate();
             self.ensure_index();
             self.ensure_workspace_symbols();
+    /// Pick a VS Code theme JSON, copy it into the config themes folder and
+    /// switch to it at once.
+    fn import_theme_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import VS Code color theme")
+            .add_filter("VS Code theme", &["json", "jsonc"])
+            .pick_file()
+        else {
+            return;
+        };
+        match crate::theme_import::import_file(&crate::config::Settings::themes_dir(), &path) {
+            Ok(imported) => {
+                self.apply_user_theme(ctx, Some(&imported.key), None);
+                self.toast(format!("Imported theme “{}”", imported.name), false);
+            }
+            Err(err) => self.toast(format!("Theme import failed: {err}"), true),
+        }
+    }
+
+    /// Persist a colour-theme pick from the palette or the settings view and
+    /// repaint with it immediately.
+    fn apply_user_theme(
+        &mut self,
+        ctx: &egui::Context,
+        custom: Option<&str>,
+        mode: Option<crate::theme::Mode>,
+    ) {
+        if let Some(mode) = mode {
+            self.settings.set_mode(mode);
+            self.user_settings.set_mode(mode);
+        }
+        self.settings.set_custom_theme(custom);
+        self.user_settings.set_custom_theme(custom);
+        self.save_user_settings();
+        crate::theme::set_accent(self.settings.accent());
+        crate::theme::set_mode(self.settings.mode());
+        crate::theme_import::apply_choice(self.settings.custom_theme());
+        crate::theme::apply_style(ctx, self.settings.mono_size, self.settings.ui_scale);
+        self.saved_toast_at = Some(Instant::now());
+    }
+
+    fn select_theme(&mut self, choice: palette::ThemeChoice, ctx: &egui::Context) {
+        match choice {
+            palette::ThemeChoice::Builtin(mode) => {
+                self.apply_user_theme(ctx, None, Some(mode));
+                self.toast(format!("Color theme: {}", mode.label()), false);
+            }
+            palette::ThemeChoice::Imported(key) => {
+                let found =
+                    crate::theme_import::load_in(&crate::config::Settings::themes_dir(), &key);
+                match found {
+                    Some(imported) => {
+                        self.apply_user_theme(ctx, Some(&imported.key), None);
+                        self.toast(format!("Color theme: {}", imported.name), false);
+                    }
+                    None => self.toast(
+                        "That imported theme is no longer in the themes folder",
+                        true,
+                    ),
+                }
+            }
         }
     }
 
@@ -4440,6 +4502,9 @@ _Exported from OxiCode_
         if hit("api_panel") {
             self.api_open = !self.api_open;
         }
+        if hit("select_theme") {
+            self.open_palette(PaletteMode::Themes);
+        }
         if hit("split_editor") {
             self.toggle_split();
         }
@@ -5644,6 +5709,7 @@ _Exported from OxiCode_
                 }
                 PaletteAction::Command(palette::Command::RunAllTests) => self.run_all_tests(ctx),
                 PaletteAction::Command(cmd) => self.run_command(cmd),
+                PaletteAction::Theme(choice) => self.select_theme(choice, ctx),
                 PaletteAction::GotoLine(line) => {
                     if let Some(idx) = self.active {
                         self.goto(idx, line, 1);
@@ -5789,6 +5855,7 @@ _Exported from OxiCode_
                 self.agent_ui.templates_open = true;
                 self.agent_open = true;
             }
+            C::SelectTheme => self.open_palette(PaletteMode::Themes),
             C::ToggleGhostText => self.toggle_ghost_text(),
             C::EditWithAi => self.begin_ai_edit(),
             C::ToggleInlineChanges => {
@@ -10314,6 +10381,7 @@ _Exported from OxiCode_
         self.refresh_settings();
         crate::theme::set_accent(self.settings.accent());
         crate::theme::set_mode(self.settings.mode());
+        crate::theme_import::apply_choice(self.settings.custom_theme());
         crate::config::set_file_associations(&self.settings.file_associations);
     }
 
@@ -10386,8 +10454,12 @@ _Exported from OxiCode_
     fn apply_settings(&mut self, action: settings_view::SettingsAction, ctx: &egui::Context) {
         {
             if action.edited {
+                if let Some(key) = action.remove_theme.clone() {
+                    crate::theme_import::remove_in(&crate::config::Settings::themes_dir(), &key);
+                }
                 crate::theme::set_accent(self.settings.accent());
                 crate::theme::set_mode(self.settings.mode());
+                crate::theme_import::apply_choice(self.settings.custom_theme());
                 crate::config::set_file_associations(&self.settings.file_associations);
                 self.index.clear();
                 self.index_pending = false;
@@ -10443,6 +10515,9 @@ _Exported from OxiCode_
             }
             if action.open_workspace_settings_json {
                 self.open_workspace_settings_json();
+            }
+            if action.import_theme {
+                self.import_theme_dialog(ctx);
             }
             if action.install_shell || action.uninstall_shell {
                 let (result, done) = if action.install_shell {

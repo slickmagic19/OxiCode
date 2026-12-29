@@ -32,6 +32,9 @@ pub struct SettingsAction {
     pub open_tasks_json: bool,
     pub open_settings_json: bool,
     pub open_workspace_settings_json: bool,
+    pub import_theme: bool,
+    /// Stored theme key to delete from the themes folder.
+    pub remove_theme: Option<String>,
     pub close: bool,
 }
 
@@ -1011,6 +1014,105 @@ fn editor_fonts(
             action.edited = true;
         }
         action.edited |= out.changed;
+    }
+    let imported = crate::theme_import::list();
+    let current_key = s.custom_theme().map(str::to_string);
+    if rows.hit(
+        "Editor: Theme",
+        "Dark, Light, or a VS Code colour theme imported into OxiCode.",
+    ) {
+        let mut labels: Vec<String> = vec!["Dark".into(), "Light".into()];
+        labels.extend(imported.iter().map(|t| t.name.clone()));
+        let index = current_key
+            .as_deref()
+            .and_then(|key| imported.iter().position(|t| t.key == key))
+            .map(|i| i + 2)
+            .unwrap_or_else(|| if s.mode() == theme::Mode::Light { 1 } else { 0 });
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Theme",
+            "Dark, Light, or a VS Code colour theme imported into OxiCode.",
+            s.custom_theme() != d.custom_theme() || s.mode() != d.mode(),
+            220.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "color-theme", &label_refs, index) {
+                Some(picked) if picked != index => {
+                    if picked == 0 {
+                        s.set_custom_theme(None);
+                        s.set_mode(theme::Mode::Dark);
+                    } else if picked == 1 {
+                        s.set_custom_theme(None);
+                        s.set_mode(theme::Mode::Light);
+                    } else if let Some(imported_theme) = imported.get(picked - 2) {
+                        s.set_custom_theme(Some(&imported_theme.key));
+                    }
+                    true
+                }
+                _ => false,
+            },
+        );
+        if out.reset {
+            s.set_custom_theme(d.custom_theme());
+            s.set_mode(d.mode());
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Import Theme…",
+        "Load a VS Code colour theme (*.json / *.jsonc) into OxiCode's themes folder and apply it.",
+    ) {
+        let _ = setting(
+            ui,
+            theme,
+            "Editor: Import Theme…",
+            "Load a VS Code colour theme (*.json / *.jsonc) into OxiCode's themes folder and apply it.",
+            false,
+            150.0,
+            26.0,
+            |ui| {
+                if crate::ui::secondary_button(ui, "Import Theme…", theme).clicked() {
+                    action.import_theme = true;
+                }
+                false
+            },
+        );
+    }
+    if let Some(key) = current_key.clone() {
+        if rows.hit(
+            "Editor: Remove Imported Theme",
+            "Delete the selected imported theme from OxiCode and return to the built-in palette.",
+        ) {
+            let name = imported
+                .iter()
+                .find(|t| t.key == key)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| key.clone());
+            let desc = format!(
+                "Delete “{name}” from the themes folder and return to the built-in palette."
+            );
+            let out = setting(
+                ui,
+                theme,
+                "Editor: Remove Imported Theme",
+                &desc,
+                false,
+                150.0,
+                26.0,
+                |ui| {
+                    if crate::ui::secondary_button(ui, "Remove Theme", theme).clicked() {
+                        action.remove_theme = Some(key.clone());
+                        s.set_custom_theme(None);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
+            action.edited |= out.changed;
+        }
     }
     if rows.hit(
         "Editor: Accent Color",

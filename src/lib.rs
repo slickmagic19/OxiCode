@@ -35,6 +35,7 @@ pub mod tasks;
 pub mod terminal;
 pub mod test_runner;
 pub mod theme;
+pub mod theme_import;
 pub mod trash;
 pub mod ui;
 pub mod update;
