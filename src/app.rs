@@ -2084,12 +2084,23 @@ _Exported from OxiCode_
         self.open_file_mode(path, line, col, false);
     }
 
+    /// Open a URL in the browser, showing a copyable fallback when the shell
+    /// cannot launch it.
+    fn open_external_link(&mut self, url: &str) {
+        if let Err(e) = crate::update::open_url(url) {
+            self.toast(
+                format!("Could not open browser — copy the link instead: {url} ({e})"),
+                true,
+            );
+        }
+    }
+
     /// Follow a clicked link: URLs go to the browser, files open in the editor
     /// at the referenced line.
     fn open_link_target(&mut self, target: &crate::links::LinkTarget, bases: &[PathBuf]) {
         let refs: Vec<&std::path::Path> = bases.iter().map(|p| p.as_path()).collect();
         match crate::links::resolve_target(target, &refs) {
-            crate::links::LinkAction::OpenUrl(url) => crate::update::open_url(&url),
+            crate::links::LinkAction::OpenUrl(url) => self.open_external_link(&url),
             crate::links::LinkAction::OpenFile { path, line, col } => {
                 if path.is_file() {
                     self.open_file(path, line, col);
@@ -3074,17 +3085,14 @@ _Exported from OxiCode_
                 Ev::Connected(ok) => self.agent.connected = ok,
                 Ev::Notice(text) => self.toast(text, false),
                 Ev::SignIn { url, code } => {
-                    self.agent.signin.waiting = true;
-                    self.agent.signin.error = None;
-                    if url.is_some() {
-                        self.agent.signin.url = url;
+                    if self.agent.signin.phase == crate::agent::types::SignInPhase::Idle {
+                        self.agent.signin.begin();
                     }
-                    if code.is_some() {
-                        self.agent.signin.code = code;
-                    }
+                    self.agent.signin.challenge(url, code);
                 }
                 Ev::SignedIn => {
-                    self.agent.signin = crate::agent::types::SignInState::default();
+                    self.agent.signin.succeed();
+                    self.agent.signout_error = None;
                     self.toast("Signed in to Kilo Code", false);
                     self.agent_cmd.send(Cmd::Refresh);
                 }
@@ -3092,10 +3100,29 @@ _Exported from OxiCode_
                     self.agent.profile = profile;
                 }
                 Ev::SignInFailed(text) => {
-                    self.agent.signin.waiting = false;
+                    self.agent.signin.fail(text.clone());
                     self.agent.installing = false;
-                    self.toast(text.clone(), true);
-                    self.agent.signin.error = Some(text);
+                    self.toast(text, true);
+                    self.agent_open = true;
+                }
+                Ev::SignInTimedOut(text) => {
+                    self.agent.signin.timeout(text.clone());
+                    self.agent.installing = false;
+                    self.toast(text, true);
+                    self.agent_open = true;
+                }
+                Ev::SignedOut => {
+                    self.agent.profile = None;
+                    self.agent.signout_error = None;
+                    self.agent.signout_pending = false;
+                    self.agent.signin = crate::agent::types::SignInState::default();
+                    self.toast("Signed out of Kilo Code", false);
+                }
+                Ev::SignOutFailed(text) => {
+                    self.agent.signout_pending = false;
+                    self.agent.signout_error = Some(text.clone());
+                    self.toast(text, true);
+                    self.agent_open = true;
                 }
                 Ev::Installing(active) => self.agent.installing = active,
                 Ev::Catalog { models, agents } => {
@@ -3586,6 +3613,8 @@ _Exported from OxiCode_
                 AgentAction::Restart => {
                     self.agent.status = crate::agent::AgentStatus::Starting;
                     self.agent.error = None;
+                    self.agent.signout_error = None;
+                    self.agent.signout_pending = false;
                     self.agent_cmd.send(Cmd::Restart);
                 }
                 AgentAction::AttachPaths(paths) => {
@@ -3865,10 +3894,29 @@ _Exported from OxiCode_
                     self.agent_ui.composer = text;
                     self.agent_ui.focus_composer = true;
                 }
-                AgentAction::SignIn => self.agent_cmd.send(Cmd::SignIn),
+                AgentAction::SignIn => {
+                    self.agent.signin.begin();
+                    self.agent.signout_error = None;
+                    self.agent.signout_pending = false;
+                    self.agent_cmd.send(Cmd::SignIn);
+                }
                 AgentAction::CancelSignIn => {
-                    self.agent.signin.waiting = false;
+                    self.agent.signin.cancel();
                     self.agent_cmd.send(Cmd::CancelSignIn);
+                }
+                AgentAction::OpenSignInUrl(url) => match crate::update::open_url(&url) {
+                    Ok(()) => self.agent.signin.browser_error = None,
+                    Err(e) => self.agent.signin.browser_error = Some(e),
+                },
+                AgentAction::RetrySignOut => {
+                    self.agent.signout_pending = true;
+                    self.agent.signout_error = None;
+                    self.agent_cmd.send(Cmd::SignOut);
+                }
+                AgentAction::ForceSignOut => {
+                    self.agent.signout_pending = true;
+                    self.agent.signout_error = None;
+                    self.agent_cmd.send(Cmd::ForceSignOut);
                 }
                 AgentAction::InstallKilo => self.agent_cmd.send(Cmd::InstallKilo),
                 AgentAction::RevertTurn(id) => match self.checkpoints.revert(id) {
@@ -5012,11 +5060,13 @@ _Exported from OxiCode_
                     ui.close();
                 }
                 if crate::ui::menu_item(ui, theme, "Documentation", "", true) {
-                    crate::update::open_url("https://github.com/slickmagic19/OxiCode#readme");
+                    let url = "https://github.com/slickmagic19/OxiCode#readme";
+                    self.open_external_link(url);
                     ui.close();
                 }
                 if crate::ui::menu_item(ui, theme, "Release Notes", "", true) {
-                    crate::update::open_url(&crate::update::releases_page(crate::update::REPO));
+                    let url = crate::update::releases_page(crate::update::REPO);
+                    self.open_external_link(&url);
                     ui.close();
                 }
                 if crate::ui::menu_item(ui, theme, "Keyboard Shortcuts", "Ctrl+K Ctrl+R", true) {
@@ -8056,6 +8106,8 @@ _Exported from OxiCode_
         }
         if sign_in {
             self.agent_open = true;
+            self.agent.signin.begin();
+            self.agent.signout_error = None;
             self.agent_cmd.send(Cmd::SignIn);
         }
         if toggle_eol {
@@ -8506,12 +8558,7 @@ _Exported from OxiCode_
         let files: Vec<(PathBuf, String)> = self
             .open
             .iter()
-            .filter_map(|f| {
-                f.buffer
-                    .path
-                    .as_ref()
-                    .map(|p| (p.clone(), f.buffer.text()))
-            })
+            .filter_map(|f| f.buffer.path.as_ref().map(|p| (p.clone(), f.buffer.text())))
             .filter(|(_, text)| !crate::fs_ops::skip_highlighting(text.len()))
             .collect();
         for (path, text) in files {
@@ -8874,7 +8921,11 @@ _Exported from OxiCode_
         let root = self
             .workspace
             .clone()
-            .or_else(|| active.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())))
+            .or_else(|| {
+                active
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            })
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let lang_hint = active
             .as_deref()
@@ -8882,10 +8933,12 @@ _Exported from OxiCode_
         let configs = crate::dap::load_launch_configs(&root);
         let config = configs
             .iter()
-            .find(|config| match (config.language(active.as_deref()), lang_hint) {
-                (Some(a), Some(b)) => a == b,
-                _ => false,
-            })
+            .find(
+                |config| match (config.language(active.as_deref()), lang_hint) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                },
+            )
             .or_else(|| configs.first())
             .cloned()
             .or_else(|| {
@@ -10178,7 +10231,7 @@ _Exported from OxiCode_
                     .as_ref()
                     .map(|r| r.page.clone())
                     .unwrap_or_else(|| crate::update::releases_page(crate::update::REPO));
-                crate::update::open_url(&url);
+                self.open_external_link(&url);
             }
             if action.open_tasks_json {
                 self.open_tasks_json();
@@ -10201,24 +10254,22 @@ _Exported from OxiCode_
                 }
             }
             if action.sign_in || action.sign_in_again {
-                if action.sign_in_again {
-                    self.agent_cmd.send(Cmd::SignOut);
-                    self.agent.profile = None;
-                }
-                self.agent.signin = crate::agent::types::SignInState {
-                    waiting: true,
-                    ..Default::default()
-                };
+                self.agent.signin.begin();
+                self.agent.signout_error = None;
+                self.agent.signout_pending = false;
                 self.agent_cmd.send(Cmd::SignIn);
                 self.settings_open = false;
                 self.agent_open = true;
             }
             if action.sign_out {
+                self.agent.signout_error = None;
+                self.agent.signout_pending = true;
                 self.agent_cmd.send(Cmd::SignOut);
-                self.agent.profile = None;
-                self.agent.signin = crate::agent::types::SignInState::default();
                 self.agent_open = true;
-                self.toast("Signed out of Kilo Code", false);
+            }
+            if action.restart {
+                self.agent.signout_error = None;
+                self.agent.signout_pending = false;
             }
             if action.test_sound {
                 let kind = crate::notify::Kind::Complete;

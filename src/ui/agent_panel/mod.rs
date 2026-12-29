@@ -224,6 +224,10 @@ pub struct AgentData {
     /// card in the transcript until the user retries or dismisses it.
     pub run_error: Option<String>,
     pub signin: SignInState,
+    /// A sign-out request failed; the card shows the concrete error and the
+    /// retry / force / restart actions until it succeeds or is dismissed.
+    pub signout_error: Option<String>,
+    pub signout_pending: bool,
     pub installing: bool,
     /// Signed-in Kilo account, when there is one.
     pub profile: Option<crate::agent::types::Profile>,
@@ -254,6 +258,8 @@ impl Default for AgentData {
             error: None,
             run_error: None,
             signin: SignInState::default(),
+            signout_error: None,
+            signout_pending: false,
             installing: false,
             profile: None,
             titles: HashMap::new(),
@@ -586,6 +592,9 @@ pub enum AgentAction {
     Suggest(String),
     SignIn,
     CancelSignIn,
+    OpenSignInUrl(String),
+    RetrySignOut,
+    ForceSignOut,
     InstallKilo,
     KeepChange {
         path: String,
@@ -1071,7 +1080,8 @@ fn show_pane(
         if let Some(target) = state.chat_scroll.take() {
             scroll = scroll.vertical_scroll_offset(target.max(0.0));
         }
-        let signin_open = data.signin.waiting || data.signin.error.is_some();
+        let signin_open =
+            data.signin.is_open() || data.signout_error.is_some() || data.signout_pending;
         let out = scroll.show(&mut list_ui, |ui| {
             ui.add_space(16.0);
             let view_w = ui.available_width();
@@ -1510,51 +1520,12 @@ fn todos_section(ui: &mut Ui, data: &AgentData, state: &mut AgentUi, theme: &The
 
 fn ui_state_card(ui: &mut Ui, data: &AgentData, theme: &Theme, actions: &mut Vec<AgentAction>) {
     let width = ui.available_width();
-    if data.signin.waiting || data.signin.error.is_some() {
-        egui::Frame::new()
-            .fill(theme.surface)
-            .stroke(Stroke::new(1.0, theme.border_strong))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.set_width(width - 24.0);
-                ui.label(
-                    egui::RichText::new("Sign in to Kilo Code")
-                        .size(12.5)
-                        .strong()
-                        .color(theme.text),
-                );
-                if let Some(err) = &data.signin.error {
-                    ui.label(egui::RichText::new(err).size(11.0).color(theme.red));
-                }
-                if let Some(code) = &data.signin.code {
-                    ui.label(
-                        egui::RichText::new(format!("Code: {code}"))
-                            .font(theme::mono_font(12.0))
-                            .color(theme.accent),
-                    );
-                }
-                if let Some(url) = &data.signin.url {
-                    ui.label(
-                        egui::RichText::new(crate::design::ellipsize(url, width - 60.0, 6.0))
-                            .size(11.0)
-                            .color(theme.text_faint),
-                    );
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if style::small_button(ui, "Open browser", theme, true).clicked() {
-                        if let Some(url) = &data.signin.url {
-                            let _ = std::process::Command::new("rundll32")
-                                .args(["url.dll,FileProtocolHandler", url])
-                                .spawn();
-                        }
-                    }
-                    if style::small_button(ui, "Cancel", theme, true).clicked() {
-                        actions.push(AgentAction::CancelSignIn);
-                    }
-                });
-            });
+    if data.signout_error.is_some() || data.signout_pending {
+        signout_card(ui, data, theme, width, actions);
+        return;
+    }
+    if data.signin.is_open() {
+        signin_card(ui, data, theme, width, actions);
         return;
     }
     // A starting kernel draws nothing here: the panel is already showing the
@@ -1562,6 +1533,264 @@ fn ui_state_card(ui: &mut Ui, data: &AgentData, theme: &Theme, actions: &mut Vec
     if let AgentStatus::Offline(msg) = &data.status {
         offline_card(ui, width, theme, msg, actions);
     }
+}
+
+fn card_frame(ui: &mut Ui, theme: &Theme, width: f32, body: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(theme.surface)
+        .stroke(Stroke::new(1.0, theme.border_strong))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(width - 24.0);
+            body(ui);
+        });
+}
+
+fn small_spinner(ui: &mut Ui, theme: &Theme, color: egui::Color32) {
+    let radius = 5.5;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(radius * 2.0 + 4.0, radius * 2.0 + 2.0),
+        Sense::hover(),
+    );
+    let center = rect.center();
+    let now = ui.input(|i| i.time) as f32;
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(1.0, theme.border_strong));
+    let steps = 10;
+    let phase = (now * 2.4) % std::f32::consts::TAU;
+    let mut last: Option<egui::Pos2> = None;
+    for i in 0..=steps {
+        let angle = phase + (i as f32 / steps as f32) * std::f32::consts::FRAC_PI_2;
+        let point = center + egui::vec2(angle.cos(), angle.sin()) * radius;
+        if let Some(prev) = last {
+            ui.painter()
+                .line_segment([prev, point], Stroke::new(1.6, color));
+        }
+        last = Some(point);
+    }
+    ui.ctx().request_repaint();
+}
+
+fn signin_card(
+    ui: &mut Ui,
+    data: &AgentData,
+    theme: &Theme,
+    width: f32,
+    actions: &mut Vec<AgentAction>,
+) {
+    let signin = &data.signin;
+    card_frame(ui, theme, width, |ui| {
+        ui.horizontal(|ui| {
+            icons::show(ui, Icon::SignIn, 14.0, theme.accent_text);
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new("Sign in to Kilo Code")
+                    .size(12.5)
+                    .strong()
+                    .color(theme.text),
+            );
+        });
+        ui.add_space(4.0);
+
+        if signin.is_starting() && signin.code.is_none() && signin.url.is_none() {
+            ui.horizontal(|ui| {
+                small_spinner(ui, theme, theme.accent);
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("Starting Kilo sign-in…")
+                        .size(11.5)
+                        .color(theme.text_dim),
+                );
+            });
+        }
+
+        if let Some(code) = &signin.code {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Your one-time code")
+                    .size(11.0)
+                    .color(theme.text_dim),
+            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(code)
+                        .font(theme::mono_font(20.0))
+                        .strong()
+                        .color(theme.accent_text),
+                );
+                ui.add_space(6.0);
+                if style::small_button(ui, "Copy code", theme, true).clicked() {
+                    ui.ctx().copy_text(code.clone());
+                }
+            });
+        }
+
+        if let Some(err) = &signin.error {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(egui::RichText::new(err).size(11.0).color(theme.red))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new("Run this in a terminal: kilo account login --device")
+                    .font(theme::mono_font(10.5))
+                    .color(theme.text_faint),
+            );
+        }
+
+        if let Some(open_err) = &signin.browser_error {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("Could not open browser — copy the link instead.")
+                    .size(11.0)
+                    .color(theme.red),
+            );
+            if !open_err.trim().is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(open_err)
+                            .size(10.0)
+                            .color(theme.text_faint),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            }
+        }
+
+        if let Some(url) = &signin.url {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("Paste the code yourself at: {url}"))
+                        .font(theme::mono_font(10.5))
+                        .color(theme.text_dim),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        }
+
+        let can_open = signin.url.is_some() && signin.is_waiting();
+        if can_open {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if crate::ui::primary_button(ui, "Open browser & sign in", None, theme).clicked() {
+                    if let Some(code) = &signin.code {
+                        ui.ctx().copy_text(code.clone());
+                    }
+                    if let Some(url) = &signin.url {
+                        actions.push(AgentAction::OpenSignInUrl(url.clone()));
+                    }
+                }
+                if let Some(url) = &signin.url {
+                    if style::small_button(ui, "Copy link", theme, true).clicked() {
+                        ui.ctx().copy_text(url.clone());
+                    }
+                }
+            });
+        } else if let Some(url) = &signin.url {
+            // Failed or timed out but the challenge is still on screen.
+            ui.add_space(8.0);
+            if style::small_button(ui, "Copy link", theme, true).clicked() {
+                ui.ctx().copy_text(url.clone());
+            }
+        }
+
+        if signin.is_waiting() && signin.code.is_some() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                small_spinner(ui, theme, theme.accent);
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("Waiting for you to approve in your browser…")
+                        .size(11.0)
+                        .color(theme.text_dim),
+                );
+            });
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if signin.has_failed() {
+                if style::small_button(ui, "Try again", theme, true).clicked() {
+                    actions.push(AgentAction::SignIn);
+                }
+            }
+            if signin.is_waiting() {
+                if style::small_button(ui, "Cancel", theme, true).clicked() {
+                    actions.push(AgentAction::CancelSignIn);
+                }
+            } else if signin.has_failed() {
+                if style::small_button(ui, "Dismiss", theme, true).clicked() {
+                    actions.push(AgentAction::CancelSignIn);
+                }
+            }
+        });
+    });
+}
+
+fn signout_card(
+    ui: &mut Ui,
+    data: &AgentData,
+    theme: &Theme,
+    width: f32,
+    actions: &mut Vec<AgentAction>,
+) {
+    card_frame(ui, theme, width, |ui| {
+        ui.horizontal(|ui| {
+            icons::show(ui, Icon::Warning, 14.0, theme.yellow);
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(if data.signout_pending {
+                    "Signing out of Kilo Code…"
+                } else {
+                    "Could not sign out of Kilo Code"
+                })
+                .size(12.5)
+                .strong()
+                .color(theme.text),
+            );
+        });
+        if let Some(err) = &data.signout_error {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(egui::RichText::new(err).size(11.0).color(theme.red))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(
+                    "Retry uses the Kilo server again. Sign out (force) runs `kilo account logout`; Restart Kilo reconnects the kernel.",
+                )
+                .size(10.5)
+                .color(theme.text_faint),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if style::small_button(ui, "Retry", theme, true).clicked() {
+                    actions.push(AgentAction::RetrySignOut);
+                }
+                if style::small_button(ui, "Sign out (force)", theme, true).clicked() {
+                    actions.push(AgentAction::ForceSignOut);
+                }
+                if style::small_button(ui, "Restart Kilo", theme, true).clicked() {
+                    actions.push(AgentAction::Restart);
+                }
+            });
+        } else if data.signout_pending {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                small_spinner(ui, theme, theme.accent);
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("Asking the Kilo server to clear the account…")
+                        .size(11.0)
+                        .color(theme.text_dim),
+                );
+            });
+        }
+    });
 }
 
 /// The kernel never arrived: what happened, and the one button that retries.

@@ -312,24 +312,114 @@ pub fn install_script(exe: &Path, staged: &Path, pid: u32, ack: &Path) -> String
     )
 }
 
-/// Open a release page in the user's browser.
-pub fn open_url(url: &str) {
+/// A browser launch plan, kept pure so its arguments can be tested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserLaunch {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// The `cmd /c start` fallback used only when `ShellExecuteW` refuses a URL.
+/// The URL is quoted as one token so `&` in a query string never splits into
+/// a second shell command (which made the browser open nothing).
+pub fn start_fallback(url: &str) -> BrowserLaunch {
+    BrowserLaunch {
+        program: "cmd".to_string(),
+        args: vec![
+            "/c".to_string(),
+            "start".to_string(),
+            String::new(),
+            format!("\"{}\"", url.trim().replace('"', "%22")),
+        ],
+    }
+}
+
+/// Open a URL in the default browser. Returns `Err` with a message the UI can
+/// show beside a "copy the link instead" fallback.
+pub fn open_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("There is no link to open.".into());
+    }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("cmd")
-            .args(["/c", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        match shell_execute_open(url) {
+            Ok(()) => Ok(()),
+            Err(shell_err) => {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let plan = start_fallback(url);
+                let mut cmd = std::process::Command::new(&plan.program);
+                cmd.args(&plan.args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                match cmd.spawn() {
+                    Ok(_) => Ok(()),
+                    Err(cmd_err) => Err(format!(
+                        "Could not open the browser ({shell_err}; cmd start: {cmd_err})"
+                    )),
+                }
+            }
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Open a URL with the Windows shell so query strings arrive verbatim.
+#[cfg(windows)]
+fn shell_execute_open(url: &str) -> Result<(), String> {
+    use std::ffi::c_void;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+    let operation: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    // Values up to 32 are documented shell error codes.
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW failed with code {result}"))
     }
 }
 
@@ -953,6 +1043,45 @@ mod tests {
         updater.adopt_staged_in(&dir);
         assert_eq!(updater.phase, Phase::UpToDate);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_fallback_keeps_query_string_in_one_token() {
+        let plan = super::start_fallback("https://example.com/login?code=ABCD&state=a%20b");
+        assert_eq!(plan.program, "cmd");
+        assert_eq!(plan.args[0], "/c");
+        assert_eq!(plan.args[1], "start");
+        assert_eq!(plan.args[2], "");
+        assert_eq!(
+            plan.args[3],
+            "\"https://example.com/login?code=ABCD&state=a%20b\""
+        );
+        assert_eq!(plan.args.len(), 4, "the URL stays one argument");
+    }
+
+    #[test]
+    fn start_fallback_escapes_quotes_in_url() {
+        let plan = super::start_fallback("https://example.com/?q=\"x\"&b=1");
+        assert_eq!(plan.args[3], "\"https://example.com/?q=%22x%22&b=1\"");
+        assert_eq!(plan.args[3].matches('"').count(), 2);
+    }
+
+    #[test]
+    fn open_url_rejects_an_empty_link() {
+        assert!(super::open_url("   ").is_err());
+    }
+
+    #[test]
+    fn browser_launch_ignores_trailing_whitespace() {
+        let plan = super::start_fallback(" https://example.com/?a=1&b=2 \n");
+        assert_eq!(plan.args[3], "\"https://example.com/?a=1&b=2\"");
+    }
+
+    #[test]
+    #[ignore = "opens the default browser on the desktop"]
+    fn opens_url_with_query_parameters_in_the_default_browser() {
+        super::open_url("https://example.com/login?code=ABCD&state=one%20two")
+            .expect("Windows shell should open the URL");
     }
 
     #[test]
