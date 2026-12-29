@@ -491,7 +491,7 @@ fn kilo_assistant_reports_missing_sign_in_clearly() {
     // With no kernel URL configured, the production assistant fails fast and
     // says how to fix it instead of panicking.
     std::env::remove_var("OXICODE_KILO_URL");
-    oxicode::completion::set_kilo_base(None);
+    oxicode::agent::endpoint::set_kilo_base(None);
     let assistant = KiloAssistant { model: None };
     let err = assistant.ask("Write a commit message").unwrap_err();
     assert!(err.contains("Kilo is not connected"), "{err}");

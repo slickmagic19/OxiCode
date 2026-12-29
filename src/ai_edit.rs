@@ -5,7 +5,7 @@
 //! blocks. Tests inject a stub [`Runner`] instead of the network.
 
 use crate::agent::client::KiloClient;
-use crate::completion::{extract_reply_text, kilo_base};
+use crate::agent::endpoint::{extract_reply_text, kilo_base};
 use crate::config::ModelChoice;
 use crate::editor::{Buffer, Pos};
 use crate::ui::diff_view::{diff_rows, RowKind};

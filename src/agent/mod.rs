@@ -1,4 +1,5 @@
 pub mod client;
+pub mod endpoint;
 pub mod events;
 pub mod kilo;
 pub mod ollama;

@@ -1106,9 +1106,6 @@ pub struct EditorOutput {
     pub run_test: Option<usize>,
     /// 0-based line whose gutter breakpoint dot was clicked (or its number).
     pub toggle_breakpoint: Option<usize>,
-    /// The ghost suggestion was accepted, dismissed or invalidated this frame;
-    /// the app cancels any in-flight completion request.
-    pub ghost_done: bool,
     /// Screen rect of the start of the current selection (or caret line start),
     /// used to anchor the inline AI edit popup above it.
     pub selection_anchor: Option<Rect>,
@@ -1219,7 +1216,6 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         selection_action: None,
         run_test: None,
         toggle_breakpoint: None,
-        ghost_done: false,
         selection_anchor: None,
     };
     let font = theme::mono_font(style.font_size);
@@ -5258,8 +5254,7 @@ target column",
             selection_action: None,
             run_test: None,
             toggle_breakpoint: None,
-            ghost_done: false,
-            selection_anchor: None,
+                selection_anchor: None,
         };
         let mut frame = ctx.run_ui(raw(events), |ui| {
             handle_keys(

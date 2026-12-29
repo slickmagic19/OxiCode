@@ -110,10 +110,6 @@ pub struct OxiApp {
     snippet_palette: crate::snippets::SnippetPaletteState,
     /// Side-by-side Markdown preview beside the focused editor (Ctrl+K V).
     preview: crate::ui::preview_view::PreviewState,
-    /// Inline AI ghost-text completion: debounce, worker and cancellation.
-    ghost: crate::completion::GhostController,
-    /// Set by Suggest Completion so the next editor frame asks manually.
-    ghost_manual: bool,
     /// Inline AI edit ("Edit with AI…") and AI diagnostic fix popup.
     ai_edit: crate::ai_edit::AiEdit,
     /// Open-file index the current AI edit applies to.
@@ -850,8 +846,6 @@ impl OxiApp {
             file_history: crate::ui::history_view::HistoryState::default(),
             snippet_palette: crate::snippets::SnippetPaletteState::default(),
             preview: crate::ui::preview_view::PreviewState::default(),
-            ghost: crate::completion::GhostController::new(app_dir.clone()),
-            ghost_manual: false,
             ai_edit: crate::ai_edit::AiEdit::new(app_dir.clone()),
             ai_edit_idx: None,
             editor_anchor: None,
@@ -3459,98 +3453,6 @@ _Exported from OxiCode_
         }
     }
 
-    /// Collect a finished completion request and paint it into the active
-    /// editor when it still lines up with the caret.
-    fn poll_ghost(&mut self, now: f64) {
-        if let Some((caret, text)) = self.ghost.poll(now) {
-            if let Some(idx) = self.active {
-                if let Some(file) = self.open.get_mut(idx) {
-                    if crate::completion::Caret::of(&file.buffer) == caret {
-                        file.view.ghost.show(text, caret);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Per-frame ghost-text policy for the focused editor: track edits, ask
-    /// for a suggestion after a typing pause, and keep a wake-up scheduled so
-    /// the debounce fires without waiting for a mouse move.
-    fn ghost_frame(&mut self, ctx: &egui::Context, idx: usize, now: f64, manual: bool) {
-        self.ghost.sync(
-            self.settings.ghost_text_enabled,
-            self.settings.ghost_text_disabled_languages.clone(),
-        );
-        let (caret, lang, focused, context) = {
-            let Some(file) = self.open.get(idx) else {
-                return;
-            };
-            (
-                crate::completion::Caret::of(&file.buffer),
-                file.buffer.lang,
-                file.view.keyboard,
-                crate::completion::context_at(&file.buffer),
-            )
-        };
-        let changed = self.ghost.gate.observe(now, caret);
-        if !focused {
-            return;
-        }
-        let gate = &self.ghost.gate;
-        if !gate.allowed(lang) {
-            return;
-        }
-        let empty = self
-            .open
-            .get(idx)
-            .is_none_or(|f| f.buffer.text().trim().is_empty());
-        if empty {
-            return;
-        }
-        let model = self.settings.model.clone();
-        if manual {
-            self.ghost
-                .maybe_request(now, caret, lang, context, model, true);
-        } else if !changed {
-            self.ghost
-                .maybe_request(now, caret, lang, context, model, false);
-        }
-        if self.ghost.gate.in_flight.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        } else if !manual
-            && self.ghost.gate.shown.is_none()
-            && self.ghost.gate.dismissed_at != Some(caret)
-        {
-            let wait = self.ghost.gate.debounce - (now - self.ghost.gate.last_edit_at);
-            if wait > -0.5 {
-                ctx.request_repaint_after(Duration::from_secs_f64(wait.max(0.0) + 0.02));
-            }
-        }
-    }
-
-    fn toggle_ghost_text(&mut self) {
-        self.settings.ghost_text_enabled = !self.settings.ghost_text_enabled;
-        if !self.settings.ghost_text_enabled {
-            if let Some(idx) = self.active {
-                let caret = crate::completion::Caret::of(&self.open[idx].buffer);
-                self.ghost.dismiss(caret);
-                self.open[idx].view.ghost.clear();
-            }
-        }
-        self.save_user_settings();
-        self.toast(
-            format!(
-                "Ghost-text completion {}",
-                if self.settings.ghost_text_enabled {
-                    "on"
-                } else {
-                    "off"
-                }
-            ),
-            false,
-        );
-    }
-
     fn poll_agent(&mut self) {
         while let Ok(ev) = self.agent_rx.try_recv() {
             match ev {
@@ -4831,18 +4733,6 @@ _Exported from OxiCode_
         }
         if hit("edit_with_ai") {
             self.begin_ai_edit();
-        }
-        if Self::consume_shortcut(ctx, egui::Key::Backslash, false, false, true) {
-            if let Some(idx) = self.active {
-                if let Some(file) = self.open.get_mut(idx) {
-                    file.view.ghost.clear();
-                }
-                let caret = crate::completion::Caret::of(&self.open[idx].buffer);
-                self.ghost.dismiss(caret);
-                self.ghost.gate.dismissed_at = None;
-                self.ghost.gate.last_caret = None;
-                self.ghost_manual = true;
-            }
         }
         if hit("workspace_symbols") {
             self.open_palette(PaletteMode::Workspace);
@@ -7758,13 +7648,6 @@ _Exported from OxiCode_
             }
             if focused {
                 self.editor_anchor = out.selection_anchor;
-                if out.ghost_done {
-                    let caret = crate::completion::Caret::of(&self.open[idx].buffer);
-                    self.ghost.dismiss(caret);
-                }
-                let now = ui.input(|i| i.time);
-                let manual = std::mem::take(&mut self.ghost_manual);
-                self.ghost_frame(ui.ctx(), idx, now, manual);
             }
             if out.zoom != 0.0 {
                 let next = if out.zoom <= -1000.0 {
@@ -11385,12 +11268,7 @@ impl eframe::App for OxiApp {
             }
         }
         self.poll_jobs();
-        let ghost_now = ctx.input(|i| i.time);
-        self.poll_ghost(ghost_now);
         self.poll_ai_edit(&ctx);
-        if self.ghost.gate.in_flight.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
         self.poll_disk();
         self.poll_recovery();
         self.apply_recovery();

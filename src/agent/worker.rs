@@ -825,6 +825,7 @@ impl Worker {
         self.pump_stop.store(true, Ordering::Relaxed);
         self.server = None;
         self.client = None;
+        crate::agent::endpoint::set_kilo_base(None);
 
         let directory = Some(root.display().to_string());
         if let Ok(url) = std::env::var("OXICODE_KILO_URL") {
@@ -834,6 +835,7 @@ impl Worker {
                 match client.health() {
                     Ok(version) => {
                         self.log(format!("attached to {url}"));
+                        crate::agent::endpoint::set_kilo_base(Some(url.clone()));
                         self.client = Some(client);
                         self.emit(Ev::Status(AgentStatus::Ready {
                             version,
@@ -874,6 +876,7 @@ impl Worker {
                     version: server.version.clone(),
                     cli: bin.path.display().to_string(),
                 }));
+                crate::agent::endpoint::set_kilo_base(Some(server.base.clone()));
                 self.server = Some(server);
                 self.client = Some(client);
                 self.after_connect();

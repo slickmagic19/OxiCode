@@ -324,6 +324,13 @@ impl KiloClient {
         .map(|_| ())
     }
 
+    /// Synchronous prompt: blocks until the run finishes and returns the
+    /// assistant message. Used for short one-shot requests such as commit
+    /// messages and inline AI edits.
+    pub fn prompt_sync(&self, id: &str, payload: &Value) -> Result<Value, String> {
+        self.request("POST", &format!("/session/{id}/message"), Some(payload))
+    }
+
     pub fn abort(&self, id: &str) -> Result<(), String> {
         self.request("POST", &format!("/session/{id}/abort"), Some(&json!({})))
             .map(|_| ())
