@@ -81,6 +81,9 @@ pub enum Command {
     DebugStop,
     ToggleBreakpoint,
     ManagePromptTemplates,
+    GenerateCommitMessage,
+    PushOpenPr,
+    OpenPullRequests,
 }
 
 pub struct PaletteState {
@@ -192,6 +195,17 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
             "Manage Prompt Templates…",
             Command::ManagePromptTemplates,
             "",
+        ),
+        (
+            "Generate Commit Message",
+            Command::GenerateCommitMessage,
+            "Ctrl+Alt+M",
+        ),
+        ("Push & Open PR", Command::PushOpenPr, "Ctrl+Alt+U"),
+        (
+            "Open Pull Requests",
+            Command::OpenPullRequests,
+            "Ctrl+Alt+L",
         ),
     ]
 }
