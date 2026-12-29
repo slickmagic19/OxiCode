@@ -686,7 +686,6 @@ impl Worker {
     }
 
     fn boot(&mut self) {
-        crate::completion::set_kilo_base(None);
         self.track = None;
         self.project_fresh = true;
         self.emit(Ev::Status(AgentStatus::Starting));
@@ -706,7 +705,6 @@ impl Worker {
                 match client.health() {
                     Ok(version) => {
                         self.log(format!("attached to {url}"));
-                        crate::completion::set_kilo_base(Some(url.clone()));
                         self.client = Some(client);
                         self.emit(Ev::Status(AgentStatus::Ready {
                             version,
@@ -747,7 +745,6 @@ impl Worker {
                     version: server.version.clone(),
                     cli: bin.path.display().to_string(),
                 }));
-                crate::completion::set_kilo_base(Some(server.base.clone()));
                 self.server = Some(server);
                 self.client = Some(client);
                 self.after_connect();

@@ -118,10 +118,6 @@ pub struct Settings {
     pub exclude_patterns: Vec<String>,
     /// Most-recently opened workspaces (one or more root folders each).
     pub recent_workspaces: Vec<RecentWorkspace>,
-    /// Show inline AI ghost-text suggestions after the caret.
-    pub ghost_text_enabled: bool,
-    /// Languages whose ghost-text suggestions are switched off.
-    pub ghost_text_disabled_languages: Vec<String>,
 }
 
 /// A named prompt the user saved from the agent composer.
@@ -250,8 +246,6 @@ fn workspace_owned(key: &str) -> bool {
             | "split_open"
             | "split_file"
             | "caret"
-            | "ghost_text_enabled"
-            | "ghost_text_disabled_languages"
             | "terminal_height"
             | "terminal_visible"
             | "terminal_shell"
@@ -512,8 +506,6 @@ impl Default for Settings {
             file_associations: std::collections::BTreeMap::new(),
             exclude_patterns: Vec::new(),
             recent_workspaces: Vec::new(),
-            ghost_text_enabled: true,
-            ghost_text_disabled_languages: Vec::new(),
         }
     }
 }
@@ -883,6 +875,15 @@ mod tests {
         assert!(back.notifications);
         assert!(back.notification_sound);
         assert!(back.notify_only_unfocused);
+    }
+
+    #[test]
+    fn settings_tolerates_removed_ghost_text_keys() {
+        let back: Settings = serde_json::from_str(
+            r#"{"mono_size": 14, "ghost_text_enabled": true, "ghost_text_disabled_languages": ["Python"]}"#,
+        )
+        .unwrap();
+        assert_eq!(back.mono_size, 14.0);
     }
 
     #[test]

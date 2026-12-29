@@ -1181,76 +1181,6 @@ fn text_editor(
     }
 }
 
-/// Wrapping set of on/off chips, one per language, for the ghost-text language
-/// allow list. Returns true when any language was toggled.
-fn ghost_language_picker(ui: &mut Ui, theme: &Theme, disabled: &mut Vec<String>) -> bool {
-    let langs = crate::completion::TOGGLE_LANGUAGES;
-    let width = ui.available_width().max(120.0);
-    let cols = (width / 96.0).floor().max(2.0) as usize;
-    let gap = 4.0;
-    let chip_w = ((width - gap * (cols as f32 - 1.0)) / cols as f32).max(48.0);
-    let chip_h = 18.0;
-    let rows = langs.len().div_ceil(cols);
-    let (rect, _) = ui.allocate_exact_size(
-        vec2(width, rows as f32 * (chip_h + gap) - gap),
-        Sense::hover(),
-    );
-    let mut changed = false;
-    for (i, label) in langs.iter().enumerate() {
-        let col = i % cols;
-        let row = i / cols;
-        let chip = egui::Rect::from_min_size(
-            pos2(
-                rect.left() + col as f32 * (chip_w + gap),
-                rect.top() + row as f32 * (chip_h + gap),
-            ),
-            vec2(chip_w, chip_h),
-        );
-        let resp = ui.interact(
-            chip,
-            ui.scope_id().with(("ghost-lang", *label)),
-            Sense::click(),
-        );
-        let enabled = !disabled.iter().any(|l| l.eq_ignore_ascii_case(label));
-        let fill = if enabled {
-            theme
-                .accent
-                .gamma_multiply(if resp.hovered() { 0.32 } else { 0.22 })
-        } else if resp.hovered() {
-            theme.surface_hi
-        } else {
-            theme.bg
-        };
-        let stroke = if enabled { theme.accent } else { theme.border };
-        ui.painter().rect(
-            chip,
-            CornerRadius::same(4),
-            fill,
-            Stroke::new(1.0, stroke),
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            chip.center(),
-            egui::Align2::CENTER_CENTER,
-            *label,
-            theme::ui_medium(10.0),
-            if enabled {
-                theme.text
-            } else {
-                theme.text_faint
-            },
-        );
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if resp.clicked() {
-            crate::completion::set_language_enabled(disabled, label, !enabled);
-            changed = true;
-        }
-    }
-    changed
-}
-
 fn workbench(
     ui: &mut Ui,
     s: &mut Settings,
@@ -1464,46 +1394,6 @@ fn features(
         );
         if out.reset {
             s.autosave = d.autosave;
-            action.edited = true;
-        }
-        action.edited |= out.changed;
-    }
-    if rows.hit(
-        "Editor: Ghost-Text Completion",
-        "Show inline AI suggestions after the caret. Tab accepts, Esc dismisses. Requires the Kilo sign-in the agent panel uses.",
-    ) {
-        let out = setting(
-            ui,
-            theme,
-            "Editor: Ghost-Text Completion",
-            "Show inline AI suggestions after the caret. Tab accepts, Esc dismisses. Requires the Kilo sign-in the agent panel uses.",
-            s.ghost_text_enabled != d.ghost_text_enabled,
-            34.0,
-            18.0,
-            |ui| toggle(ui, theme, &mut s.ghost_text_enabled),
-        );
-        if out.reset {
-            s.ghost_text_enabled = d.ghost_text_enabled;
-            action.edited = true;
-        }
-        action.edited |= out.changed;
-    }
-    if rows.hit(
-        "Editor: Ghost-Text Languages",
-        "Choose which languages show inline AI suggestions. Plain text never does.",
-    ) {
-        let out = setting(
-            ui,
-            theme,
-            "Editor: Ghost-Text Languages",
-            "Choose which languages show inline AI suggestions. Plain text never does.",
-            s.ghost_text_disabled_languages != d.ghost_text_disabled_languages,
-            420.0,
-            66.0,
-            |ui| ghost_language_picker(ui, theme, &mut s.ghost_text_disabled_languages),
-        );
-        if out.reset {
-            s.ghost_text_disabled_languages = d.ghost_text_disabled_languages.clone();
             action.edited = true;
         }
         action.edited |= out.changed;

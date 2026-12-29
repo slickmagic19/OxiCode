@@ -9,7 +9,7 @@ pub const MAX_INDEX_FILES: usize = 25_000;
 /// Opening a file past this size or line count asks for confirmation first.
 pub const LARGE_FILE_BYTES: u64 = 1_500_000;
 pub const LARGE_FILE_LINES: usize = 100_000;
-/// Files past this size open without syntax highlighting, ghost text or LSP.
+/// Files past this size open without syntax highlighting or LSP.
 pub const HIGHLIGHT_CAP_BYTES: usize = 500_000;
 
 /// How an open request should treat a file of this size.
@@ -45,8 +45,8 @@ pub fn large_file_prompt(bytes: u64) -> String {
     )
 }
 
-/// Large opened files skip editor language features (syntax colours, ghost
-/// text and LSP document sync).
+/// Large opened files skip editor language features (syntax colours and LSP
+/// document sync).
 pub fn skip_highlighting(bytes: usize) -> bool {
     bytes > HIGHLIGHT_CAP_BYTES
 }

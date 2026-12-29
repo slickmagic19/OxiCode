@@ -400,8 +400,6 @@ pub struct ViewState {
     pub snippet: Option<crate::snippets::Session>,
     /// Inline picker for a typed prefix that matches more than one snippet.
     pub snippet_picker: Option<crate::snippets::Picker>,
-    /// Inline AI suggestion painted after the caret, not yet in the buffer.
-    pub ghost: crate::completion::GhostText,
     /// Working-tree diff lines shown as green/amber inline change markers.
     pub inline_marks: Vec<crate::git::LineMark>,
     /// Insert matching brackets and quotes as the person types.
@@ -453,7 +451,6 @@ impl Default for ViewState {
             keyboard: false,
             snippet: None,
             snippet_picker: None,
-            ghost: crate::completion::GhostText::default(),
             inline_marks: Vec::new(),
             auto_close: true,
         }
@@ -912,9 +909,6 @@ pub struct EditorOutput {
     pub run_test: Option<usize>,
     /// 0-based line whose gutter breakpoint dot was clicked (or its number).
     pub toggle_breakpoint: Option<usize>,
-    /// The ghost suggestion was accepted, dismissed or invalidated this frame;
-    /// the app cancels any in-flight completion request.
-    pub ghost_done: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -983,7 +977,6 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         selection_action: None,
         run_test: None,
         toggle_breakpoint: None,
-        ghost_done: false,
     };
     let font = theme::mono_font(style.font_size);
     let (row_h, char_w) = ui
@@ -1550,51 +1543,6 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
 
         view.folds.ensure(buffer);
 
-        // Ghost-text suggestion: Tab accepts it, Esc dismisses it, and any
-        // other typing or caret movement discards it before normal handling.
-        {
-            let caret = crate::completion::Caret::of(buffer);
-            if view.ghost.visible() && !view.ghost.matches(caret) {
-                view.ghost.clear();
-                out.ghost_done = true;
-            }
-            if focused && view.ghost.matches(caret) {
-                // Snippet Tab work (advancing a live snippet, expanding a typed
-                // prefix) comes ahead of accepting the ghost suggestion.
-                let snippet_tab = tab_has_snippet_work(buffer, view);
-                let accept = !snippet_tab
-                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
-                if accept {
-                    view.drop_goal();
-                    view.ghost.accept(buffer);
-                    view.last_input = now;
-                    view.wrap_affinity = false;
-                    out.ghost_done = true;
-                } else {
-                    let escape =
-                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-                    if escape {
-                        view.ghost.clear();
-                        out.ghost_done = true;
-                    } else {
-                        let other = ui.input(|i| {
-                            i.events.iter().any(|e| match e {
-                                egui::Event::Text(t) => !t.is_empty(),
-                                egui::Event::Key {
-                                    pressed: true, key, ..
-                                } => !matches!(key, Key::Tab | Key::Escape),
-                                _ => false,
-                            })
-                        });
-                        if other {
-                            view.ghost.clear();
-                            out.ghost_done = true;
-                        }
-                    }
-                }
-            }
-        }
-
         if focused {
             handle_keys(
                 ui,
@@ -1710,10 +1658,6 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         find_matches(buffer, view);
         view.ensure_depths(buffer);
 
-        let ghost_paint = view
-            .ghost
-            .matches(crate::completion::Caret::of(buffer))
-            .then_some((view.ghost.text.as_str(), view.ghost.anchor));
         paint_editor(
             ui,
             rect,
@@ -1731,7 +1675,6 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             wrap.as_ref(),
             wrap_w,
             &test_fns,
-            ghost_paint.map(|(t, c)| (t, Pos::new(c.line, c.col))),
         );
         snippet_picker_popup(
             ui,
@@ -1845,12 +1788,11 @@ fn paint_editor(
     wrap: Option<&WrapLayout>,
     wrap_w: f32,
     test_fns: &[crate::test_runner::TestFn],
-    ghost: Option<(&str, Pos)>,
 ) {
     if let Some(wrap) = wrap {
         paint_wrapped(
             ui, rect, text_rect, buffer, spans, view, theme, style, font, wrap, wrap_w, char_w,
-            focused, now, &test_fns, ghost,
+            focused, now, &test_fns,
         );
         return;
     }
@@ -2374,29 +2316,6 @@ fn paint_editor(
         );
     }
 
-    // Ghost-text suggestion in faint grey after the caret, on successive rows
-    // for a multi-line continuation.
-    if let Some((ghost_text, at)) = ghost {
-        let base_row = folds.row_of(at.line.min(buffer.line_count().saturating_sub(1)));
-        let chars = buffer.line_chars(at.line.min(buffer.line_count().saturating_sub(1)));
-        let map = char_map(&chars, 4);
-        let x0 = text_rect.left() + map[at.col.min(chars.len())] as f32 * char_w - view.scroll_x;
-        for (i, gl) in ghost_text.split('\n').enumerate() {
-            let cy = row_y(base_row + i);
-            if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
-                continue;
-            }
-            let x = if i == 0 {
-                x0
-            } else {
-                text_rect.left() - view.scroll_x
-            };
-            let galley =
-                text_painter.layout_no_wrap(gl.to_string(), font.clone(), theme.text_faint);
-            text_painter.galley(pos2(x, cy), galley, theme.text_faint);
-        }
-    }
-
     // Caret.
     if focused {
         let blink = caret_visible(now, view.last_input);
@@ -2522,7 +2441,6 @@ fn paint_wrapped(
     focused: bool,
     now: f64,
     test_fns: &[crate::test_runner::TestFn],
-    ghost: Option<(&str, Pos)>,
 ) {
     if wrap.tops.is_empty() {
         return;
@@ -2901,39 +2819,6 @@ fn paint_wrapped(
                     pos2(text_rect.left(), rect.bottom()),
                 ))
                 .galley(pos, galley, color);
-        }
-    }
-
-    // Ghost-text suggestion on the wrapped geometry, after the caret.
-    if let Some((ghost_text, at)) = ghost {
-        let line = at.line.min(buffer.line_count().saturating_sub(1));
-        if !view.folds.hidden(line) {
-            let galley = line_galley(
-                ui.ctx(),
-                buffer,
-                spans,
-                line,
-                theme,
-                font,
-                row_h,
-                wrap_w,
-                char_w,
-            );
-            let chars = buffer.line_chars(line);
-            let map = char_map(&chars, 4);
-            let idx = map[at.col.min(chars.len())];
-            let r = galley.pos_from_cursor(egui::text::CCursor {
-                index: idx.into(),
-                prefer_next_row: view.wrap_affinity,
-            });
-            let base_y = top_of(line) + r.min.y;
-            let base_x = text_rect.left() + r.min.x;
-            for (i, gl) in ghost_text.split('\n').enumerate() {
-                let y = base_y + i as f32 * row_h;
-                let x = if i == 0 { base_x } else { text_rect.left() };
-                let g = text_painter.layout_no_wrap(gl.to_string(), font.clone(), theme.text_faint);
-                text_painter.galley(pos2(x, y), g, theme.text_faint);
-            }
         }
     }
 
@@ -3995,24 +3880,6 @@ fn word_before_caret(buffer: &Buffer) -> (Pos, String) {
     }
     let word: String = chars[start..end].iter().collect();
     (Pos::new(cursor.line, start), word)
-}
-
-/// Whether Tab has snippet work to do: a live snippet, an open picker, or a
-/// typed prefix that matches one. Keeps snippet Tab ahead of ghost accept.
-fn tab_has_snippet_work(buffer: &Buffer, view: &ViewState) -> bool {
-    if view.snippet.is_some() || view.snippet_picker.is_some() {
-        return true;
-    }
-    if buffer.has_selection() || buffer.multi() || buffer.has_box_sel() {
-        return false;
-    }
-    let (_, word) = word_before_caret(buffer);
-    if word.is_empty() {
-        return false;
-    }
-    let all = crate::snippets::active_for(buffer.lang);
-    all.iter()
-        .any(|s| s.prefix == word || (word.chars().count() >= 2 && s.prefix.starts_with(&word)))
 }
 
 /// Tab with no plain indentation to do: expand the snippet whose prefix was
@@ -5141,7 +5008,6 @@ target column",
             selection_action: None,
             run_test: None,
             toggle_breakpoint: None,
-            ghost_done: false,
         };
         let mut frame = ctx.run_ui(raw(events), |ui| {
             handle_keys(
