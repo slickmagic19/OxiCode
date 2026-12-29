@@ -233,6 +233,54 @@ pub fn paint_tab(ui: &mut Ui, rect: Rect, file: &OpenFile, active: bool, name: &
     );
 }
 
+/// Slot width of the virtual Settings tab in the editor tab strip.
+pub fn settings_tab_width() -> f32 {
+    crate::design::tab_width("Settings")
+}
+
+/// Paint the virtual Settings tab's gear glyph and title inside `rect`.
+pub fn paint_settings_tab(ui: &mut Ui, rect: Rect, active: bool) {
+    let t = theme::active();
+    let icon = crate::file_icons::FileIcon {
+        icon: Icon::FileGear,
+        color: if active { t.accent } else { t.text_dim },
+    };
+    let icon_color = crate::file_icons::tab_icon_color(icon, active);
+    crate::icons::paint(
+        ui.painter(),
+        Rect::from_min_size(rect.min + vec2(space::M, 12.0), vec2(14.0, 14.0)),
+        icon.icon,
+        icon_color,
+        1.1,
+    );
+    let label = crate::design::ellipsize("Settings", rect.width() - 56.0, 6.8);
+    let font = if active {
+        theme::ui_medium(12.5)
+    } else {
+        theme::ui_font(12.5)
+    };
+    let color = if active { t.text } else { t.text_dim };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &label,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        pos2(
+            rect.left() + space::M + 19.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        color,
+    );
+}
+
 /// Collapsed regions, keyed by the line that opens them.
 ///
 /// Ranges come from indentation, which every language understands, and are
