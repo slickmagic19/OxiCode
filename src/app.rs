@@ -1374,6 +1374,128 @@ impl OxiApp {
         }
     }
 
+    /// Show the terminal panel on the edge Settings chose: below the editor
+    /// or docked to its right, resizing like the bottom panel either way.
+    fn show_terminal_panel(&mut self, ui: &mut Ui) {
+        let right = self
+            .settings
+            .terminal_position
+            .eq_ignore_ascii_case("right");
+        self.terminal.dock_right = right;
+        self.terminal.integration = self.settings.terminal_integration;
+        crate::terminal::set_integration_enabled(self.settings.terminal_integration);
+        self.terminal.shell = self.settings.terminal_shell.clone();
+        let frame = Frame::new()
+            .fill(theme::active().panel)
+            .inner_margin(Margin::ZERO);
+        let resp = if right {
+            let width = crate::ui::terminal_view::right_dock_width(
+                ui.available_width(),
+                self.terminal.side_width(),
+            );
+            self.terminal.width = width;
+            egui::Panel::right("terminal-shell")
+                .resizable(false)
+                .default_size(width)
+                .min_size(width)
+                .max_size(width)
+                .frame(frame)
+                .show(ui, |ui| self.terminal_panel_ui(ui))
+        } else {
+            let term_h = crate::ui::terminal_view::bottom_dock_height(
+                ui.available_height(),
+                self.terminal.height,
+            );
+            self.terminal.height = term_h;
+            egui::Panel::bottom("terminal-shell")
+                .resizable(false)
+                .default_size(term_h)
+                .min_size(term_h)
+                .max_size(term_h)
+                .frame(frame)
+                .show(ui, |ui| self.terminal_panel_ui(ui))
+        };
+        self.last_terminal_rect = resp.response.rect;
+        self.settings.terminal_height = self.terminal.height;
+        self.settings.terminal_visible = self.terminal.visible;
+    }
+
+    fn terminal_panel_ui(&mut self, ui: &mut Ui) {
+        let outcome = crate::ui::terminal_view::show(ui, &mut self.terminal, theme::active());
+        if outcome.split_toggle {
+            let cwd = self
+                .workspace
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            self.terminal.toggle_split(&cwd);
+        }
+        if outcome.clear {
+            self.terminal.clear_active();
+        }
+        if let Some(target) = outcome.open_link {
+            let mut bases = Vec::new();
+            if let Some(term) = self.terminal.active_term() {
+                bases.push(term.cwd.clone());
+            }
+            if let Some(ws) = self.workspace.clone() {
+                bases.push(ws);
+            }
+            self.open_link_target(&target, &bases);
+        }
+        if let Some(idx) = outcome.select_tab {
+            self.terminal.select(idx);
+        }
+        if let Some(idx) = outcome.close_tab {
+            self.terminal.close_tab(idx);
+        }
+        if outcome.new_tab {
+            let cwd = self.workspace_cwd();
+            self.terminal.new_tab(&cwd);
+        }
+        if outcome.run_task {
+            self.open_task_palette();
+        }
+        if outcome.show_problems {
+            self.problems_open = true;
+            self.diag_pending = true;
+        }
+        if outcome.run_last {
+            self.terminal.reset_prompt_jump();
+            self.terminal.run_last();
+        }
+        if outcome.toggle_size {
+            if self.terminal.dock_right {
+                self.terminal.width = if self.terminal.width > 560.0 {
+                    420.0
+                } else {
+                    640.0
+                };
+            } else {
+                self.terminal.height = if self.terminal.height > 300.0 {
+                    200.0
+                } else {
+                    380.0
+                };
+                self.settings.terminal_height = self.terminal.height;
+            }
+        }
+        if outcome.resize_delta.abs() > f32::EPSILON {
+            self.terminal.height =
+                (self.terminal.height + outcome.resize_delta).clamp(150.0, 420.0);
+            self.settings.terminal_height = self.terminal.height;
+        }
+        if outcome.restart {
+            let cwd = self
+                .workspace
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            self.terminal.restart(&cwd);
+        }
+        if outcome.close {
+            self.terminal.close();
+        }
+    }
+
     fn toggle_terminal(&mut self) {
         if self.terminal.visible {
             self.terminal.close();
@@ -4854,6 +4976,24 @@ _Exported from OxiCode_
         if hit("split_terminal") {
             self.toggle_terminal_split();
         }
+        if self.terminal.visible && self.terminal.input_focused {
+            if hit("prev_prompt") {
+                self.terminal
+                    .jump_prompt(crate::terminal::PromptStep::Previous);
+            }
+            if hit("next_prompt") {
+                self.terminal.jump_prompt(crate::terminal::PromptStep::Next);
+            }
+            if hit("run_last_command") {
+                self.terminal.reset_prompt_jump();
+                self.terminal.run_last();
+            }
+            if hit("copy_last_command_output") {
+                if let Some(text) = self.terminal.last_output() {
+                    ctx.copy_text(text);
+                }
+            }
+        }
         if hit("toggle_agent") {
             self.agent_open = !self.agent_open;
         }
@@ -5983,7 +6123,7 @@ _Exported from OxiCode_
                     self.run_test_at_cursor(ctx)
                 }
                 PaletteAction::Command(palette::Command::RunAllTests) => self.run_all_tests(ctx),
-                PaletteAction::Command(cmd) => self.run_command(cmd),
+                PaletteAction::Command(cmd) => self.run_command(cmd, ctx),
                 PaletteAction::Theme(choice) => self.select_theme(choice, ctx),
                 PaletteAction::GotoLine(line) => {
                     if let Some(idx) = self.active {
@@ -6035,7 +6175,7 @@ _Exported from OxiCode_
         }
     }
 
-    fn run_command(&mut self, cmd: palette::Command) {
+    fn run_command(&mut self, cmd: palette::Command, ctx: &egui::Context) {
         use palette::Command as C;
         match cmd {
             C::OpenFolder => self.choose_folder(),
@@ -6118,6 +6258,35 @@ _Exported from OxiCode_
                 }
                 let pane = self.terminal.focused_pane();
                 self.terminal.search_in_mut(pane).open();
+            }
+            C::RunLastCommand => {
+                if !self.terminal.visible {
+                    self.toggle_terminal();
+                }
+                self.terminal.reset_prompt_jump();
+                if !self.terminal.run_last() {
+                    self.toast("No terminal command to re-run".to_string(), true);
+                }
+            }
+            C::CopyLastCommandOutput => match self.terminal.last_output() {
+                Some(text) => {
+                    ctx.copy_text(text);
+                    self.toast("Copied last command output".to_string(), false);
+                }
+                None => self.toast("No terminal output to copy".to_string(), true),
+            },
+            C::PreviousPrompt => {
+                if !self.terminal.visible {
+                    self.toggle_terminal();
+                }
+                self.terminal
+                    .jump_prompt(crate::terminal::PromptStep::Previous);
+            }
+            C::NextPrompt => {
+                if !self.terminal.visible {
+                    self.toggle_terminal();
+                }
+                self.terminal.jump_prompt(crate::terminal::PromptStep::Next);
             }
             C::ToggleWrap => self.toggle_word_wrap(),
             C::ToggleMinimap => self.toggle_minimap(),
@@ -11223,11 +11392,21 @@ _Exported from OxiCode_
                 }
                 DragEdge::Terminal => {
                     if self.last_terminal_rect != egui::Rect::NOTHING {
-                        self.terminal.height =
-                            (self.last_terminal_rect.bottom() - p.y).clamp(150.0, 420.0);
-                        self.settings.terminal_height = self.terminal.height;
+                        if self
+                            .settings
+                            .terminal_position
+                            .eq_ignore_ascii_case("right")
+                        {
+                            self.terminal.width =
+                                (self.last_terminal_rect.right() - p.x).clamp(260.0, 720.0);
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        } else {
+                            self.terminal.height =
+                                (self.last_terminal_rect.bottom() - p.y).clamp(150.0, 420.0);
+                            self.settings.terminal_height = self.terminal.height;
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                        }
                     }
-                    ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
                 }
             }
         }
@@ -11463,89 +11642,7 @@ impl eframe::App for OxiApp {
         }
 
         if self.terminal.visible && !self.zen {
-            let term_h = self
-                .terminal
-                .height
-                .clamp(150.0, (ui.available_height() - 180.0).max(150.0));
-            self.terminal.height = term_h;
-            let panel = egui::Panel::bottom("terminal-shell")
-                .resizable(false)
-                .default_size(term_h)
-                .min_size(term_h)
-                .max_size(term_h)
-                .frame(
-                    Frame::new()
-                        .fill(theme::active().panel)
-                        .inner_margin(Margin::ZERO),
-                );
-            self.terminal.shell = self.settings.terminal_shell.clone();
-            let resp = panel.show(ui, |ui| {
-                let outcome =
-                    crate::ui::terminal_view::show(ui, &mut self.terminal, theme::active());
-                if outcome.split_toggle {
-                    let cwd = self
-                        .workspace
-                        .clone()
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                    self.terminal.toggle_split(&cwd);
-                }
-                if outcome.clear {
-                    self.terminal.clear_active();
-                }
-                if let Some(target) = outcome.open_link {
-                    let mut bases = Vec::new();
-                    if let Some(term) = self.terminal.active_term() {
-                        bases.push(term.cwd.clone());
-                    }
-                    if let Some(ws) = self.workspace.clone() {
-                        bases.push(ws);
-                    }
-                    self.open_link_target(&target, &bases);
-                }
-                if let Some(idx) = outcome.select_tab {
-                    self.terminal.select(idx);
-                }
-                if let Some(idx) = outcome.close_tab {
-                    self.terminal.close_tab(idx);
-                }
-                if outcome.new_tab {
-                    let cwd = self.workspace_cwd();
-                    self.terminal.new_tab(&cwd);
-                }
-                if outcome.run_task {
-                    self.open_task_palette();
-                }
-                if outcome.show_problems {
-                    self.problems_open = true;
-                    self.diag_pending = true;
-                }
-                if outcome.toggle_size {
-                    self.terminal.height = if self.terminal.height > 300.0 {
-                        200.0
-                    } else {
-                        380.0
-                    };
-                    self.settings.terminal_height = self.terminal.height;
-                }
-                if outcome.resize_delta.abs() > f32::EPSILON {
-                    self.terminal.height =
-                        (self.terminal.height + outcome.resize_delta).clamp(150.0, 420.0);
-                    self.settings.terminal_height = self.terminal.height;
-                }
-                if outcome.restart {
-                    let cwd = self
-                        .workspace
-                        .clone()
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                    self.terminal.restart(&cwd);
-                }
-                if outcome.close {
-                    self.terminal.close();
-                }
-            });
-            self.last_terminal_rect = resp.response.rect;
-            self.settings.terminal_height = self.terminal.height;
-            self.settings.terminal_visible = self.terminal.visible;
+            self.show_terminal_panel(ui);
         }
 
         if self.problems_open && !self.zen {
@@ -11858,15 +11955,31 @@ impl eframe::App for OxiApp {
         }
         if self.terminal.visible && self.last_terminal_rect != egui::Rect::NOTHING {
             let r = self.last_terminal_rect;
-            strips.push((
-                "split-terminal",
-                egui::Rect::from_min_max(
-                    pos2(r.left(), r.top() - 4.0),
-                    pos2(r.right(), r.top() + 4.0),
-                ),
-                DragEdge::Terminal,
-                egui::CursorIcon::ResizeVertical,
-            ));
+            if self
+                .settings
+                .terminal_position
+                .eq_ignore_ascii_case("right")
+            {
+                strips.push((
+                    "split-terminal",
+                    egui::Rect::from_min_max(
+                        pos2(r.left() - 4.0, r.top()),
+                        pos2(r.left() + 4.0, r.bottom()),
+                    ),
+                    DragEdge::Terminal,
+                    egui::CursorIcon::ResizeHorizontal,
+                ));
+            } else {
+                strips.push((
+                    "split-terminal",
+                    egui::Rect::from_min_max(
+                        pos2(r.left(), r.top() - 4.0),
+                        pos2(r.right(), r.top() + 4.0),
+                    ),
+                    DragEdge::Terminal,
+                    egui::CursorIcon::ResizeVertical,
+                ));
+            }
         }
         for (id, rect, edge, icon) in strips {
             let resp = ui.interact(rect, ui.scope_id().with(id), Sense::drag());

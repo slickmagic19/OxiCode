@@ -1896,6 +1896,58 @@ fn features(
         action.edited |= out.changed;
     }
     if rows.hit(
+        "Terminal: Panel Position",
+        "Dock the integrated terminal below the editor or to the right of it.",
+    ) {
+        let labels = ["Bottom", "Right"];
+        let current = usize::from(s.terminal_position.eq_ignore_ascii_case("right"));
+        let out = setting(
+            ui,
+            theme,
+            "Terminal: Panel Position",
+            "Dock the integrated terminal below the editor or to the right of it.",
+            s.terminal_position != d.terminal_position,
+            150.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "terminal-position", &labels, current) {
+                Some(0) => {
+                    s.terminal_position = "bottom".to_string();
+                    true
+                }
+                Some(1) => {
+                    s.terminal_position = "right".to_string();
+                    true
+                }
+                _ => false,
+            },
+        );
+        if out.reset {
+            s.terminal_position = d.terminal_position.clone();
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Terminal: Shell Integration",
+        "Track commands, exit codes and the working directory with a prompt hook and prompt parsing.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Terminal: Shell Integration",
+            "Track commands, exit codes and the working directory with a prompt hook and prompt parsing.",
+            s.terminal_integration != d.terminal_integration,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.terminal_integration),
+        );
+        if out.reset {
+            s.terminal_integration = d.terminal_integration;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
         "Terminal: Default Shell",
         "Shell used for new terminal tabs. Auto picks the platform default.",
     ) {

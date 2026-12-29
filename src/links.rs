@@ -270,9 +270,10 @@ pub fn overlay_links(
 }
 
 fn match_url(s: &str) -> Option<(usize, LinkTarget)> {
-    let scheme_len = if s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://") {
+    let bytes = s.as_bytes();
+    let scheme_len = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
         8
-    } else if s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://") {
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
         7
     } else {
         return None;

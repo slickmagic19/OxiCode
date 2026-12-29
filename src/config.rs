@@ -91,6 +91,11 @@ pub struct Settings {
     pub terminal_shell: Option<String>,
     /// Running a task again reuses its terminal tab instead of opening another.
     pub reuse_task_terminals: bool,
+    /// Where the integrated terminal docks: `bottom` or `right`.
+    pub terminal_position: String,
+    /// Track commands, exit codes and cwd from a lightweight prompt hook and
+    /// prompt parsing in terminal output.
+    pub terminal_integration: bool,
     pub open_files: Vec<String>,
     pub active_file: Option<String>,
     /// Collapsed regions per workspace-relative path, so folds come back with
@@ -294,6 +299,8 @@ fn workspace_owned(key: &str) -> bool {
             | "terminal_visible"
             | "terminal_shell"
             | "reuse_task_terminals"
+            | "terminal_position"
+            | "terminal_integration"
             | "auto_check_updates"
             | "restore_session"
             | "keybindings"
@@ -551,6 +558,8 @@ impl Default for Settings {
             terminal_visible: true,
             terminal_shell: None,
             reuse_task_terminals: true,
+            terminal_position: "bottom".to_string(),
+            terminal_integration: true,
             open_files: Vec::new(),
             active_file: None,
             folded: std::collections::BTreeMap::new(),
