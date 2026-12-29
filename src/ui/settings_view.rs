@@ -10,7 +10,8 @@ use crate::notify;
 use crate::theme::{self, Theme};
 use crate::update::{Phase, Updater};
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Align, Color32, CornerRadius, Layout, Response, RichText, Sense, Stroke, StrokeKind,
+    Ui, Vec2,
 };
 
 #[derive(Default)]
@@ -131,10 +132,24 @@ const SEARCH_H: f32 = 40.0;
 const SCOPE_H: f32 = 30.0;
 /// Width of the category rail.
 const TOC_W: f32 = 190.0;
+/// Below this body width the rail drops so the rows keep a readable column.
+const RAIL_MIN_W: f32 = 760.0;
 /// Left inset of a setting's text, matching VS Code's content gutter.
 const PAD: f32 = 20.0;
 /// Gap between the text column and the control column's right edge.
 const EDGE: f32 = 20.0;
+/// Width of the right-hand control column: every row's control sits in this
+/// zone, so the right edges line up from page to page.
+const CONTROL_W: f32 = 300.0;
+/// Widest the settings list grows, so a 2000px editor does not stretch a row
+/// across the whole window.
+const CONTENT_MAX_W: f32 = 1040.0;
+/// Fixed keybinding control widths: chord field, Rebind button, Reset slot and
+/// the conflict note. Fixed so the chords line up vertically like a table.
+const CHORD_W: f32 = 112.0;
+const REBIND_W: f32 = 64.0;
+const RESET_W: f32 = 50.0;
+const CONFLICT_W: f32 = 52.0;
 
 /// Cross-frame state: the query, the pending scroll jump and where each
 /// section started last frame.
@@ -251,7 +266,12 @@ pub fn show(
 
     settings_tab(ui, tab_rect, theme, &mut action);
     let query_changed = search_row(ui, search_rect, theme, &mut st, &mut action);
-    let list_left = body.left() + if body.width() >= 520.0 { TOC_W } else { 0.0 };
+    let list_left = body.left()
+        + if body.width() >= RAIL_MIN_W {
+            TOC_W
+        } else {
+            0.0
+        };
     let was = *scope;
     scope_tabs(ui, scope_rect, theme, list_left + 4.0, scope, has_workspace);
     if *scope != was {
@@ -330,7 +350,11 @@ pub fn show(
 
     // ── Category rail. A sliver of an editor group drops it so the list
     // keeps a readable width, the way VS Code sheds chrome on small groups.
-    let rail_w = if body.width() >= 520.0 { TOC_W } else { 0.0 };
+    let rail_w = if body.width() >= RAIL_MIN_W {
+        TOC_W
+    } else {
+        0.0
+    };
     if rail_w > 0.0 {
         let toc = egui::Rect::from_min_max(body.min, pos2(body.left() + rail_w, body.bottom()));
         ui.painter().rect_filled(toc, 0.0, theme.bg);
@@ -388,10 +412,8 @@ pub fn show(
     );
     let overrides = ctx.data(|d| d.get_temp::<usize>(override_count_id()).unwrap_or(0));
     settings_bar(ui, bar_rect, theme, overrides, &mut action);
-    let content = egui::Rect::from_min_max(
-        pos2(list_rect.left(), bar_rect.bottom()),
-        list_rect.max,
-    );
+    let content =
+        egui::Rect::from_min_max(pos2(list_rect.left(), bar_rect.bottom()), list_rect.max);
     let mut content_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(content)
@@ -439,6 +461,8 @@ pub fn show(
     let mut sections: Vec<(Page, f32)> = Vec::new();
     let out = scroll.show(&mut content_ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
+        let width = ui.available_width().min(CONTENT_MAX_W);
+        ui.set_width(width);
         ui.add_space(6.0);
         let origin = ui.cursor().top();
         let mut heading = |ui: &mut Ui, page: Page| {
@@ -2239,10 +2263,14 @@ fn application(
             230.0,
             26.0,
             |ui| {
-                ui.label(
-                    RichText::new(title_case(model_label))
-                        .size(12.5)
-                        .color(theme.text_dim),
+                let (rect, _) = ui.allocate_exact_size(vec2(CONTROL_W, 26.0), Sense::hover());
+                let label = crate::design::ellipsize(&title_case(model_label), CONTROL_W, 6.6);
+                ui.painter().text(
+                    pos2(rect.right(), rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    label,
+                    theme::ui_font(12.5),
+                    theme.text_dim,
                 );
                 false
             },
@@ -2251,9 +2279,11 @@ fn application(
     }
     let ollama_probe = crate::agent::ollama::cached_probe();
     if ollama_probe.running {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
     }
-    let ollama_base_desc = "Ollama server URL for the local model provider. Default: http://127.0.0.1:11434.";
+    let ollama_base_desc =
+        "Ollama server URL for the local model provider. Default: http://127.0.0.1:11434.";
     if rows.hit("Ollama: Server", ollama_base_desc) {
         let base = crate::agent::ollama::normalize_base(&s.ollama_base_url);
         let status = if ollama_probe.running && ollama_probe.base == base {
@@ -2264,7 +2294,11 @@ fn application(
                     "Reachable at {} · {} model{}",
                     base,
                     ollama_probe.models.len(),
-                    if ollama_probe.models.len() == 1 { "" } else { "s" }
+                    if ollama_probe.models.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
                 )
             } else {
                 format!(
@@ -2308,14 +2342,13 @@ fn application(
         action.edited |= out.changed;
     }
     let ollama_buf = crate::agent::ollama::OllamaClient::new(&s.ollama_base_url);
-    let ollama_models: Vec<String> = if ollama_probe.checked
-        && ollama_probe.base == ollama_buf.base()
-        && ollama_probe.reachable
-    {
-        ollama_probe.models.clone()
-    } else {
-        Vec::new()
-    };
+    let ollama_models: Vec<String> =
+        if ollama_probe.checked && ollama_probe.base == ollama_buf.base() && ollama_probe.reachable
+        {
+            ollama_probe.models.clone()
+        } else {
+            Vec::new()
+        };
     let ollama_model_desc = "The local Ollama model the agent and completions use. Type a name or pick one the server reports.";
     if rows.hit("Ollama: Model", ollama_model_desc) {
         let height = if ollama_models.is_empty() {
@@ -2350,12 +2383,11 @@ fn application(
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 for name in chunk {
                                     let selected = s.ollama_model.trim() == name;
-                                    let label =
-                                        RichText::new(name).size(10.5).color(if selected {
-                                            theme.accent_text
-                                        } else {
-                                            theme.text_dim
-                                        });
+                                    let label = RichText::new(name).size(10.5).color(if selected {
+                                        theme.accent_text
+                                    } else {
+                                        theme.text_dim
+                                    });
                                     let button = egui::Button::new(label)
                                         .fill(if selected {
                                             theme.accent_soft
@@ -2669,41 +2701,167 @@ fn keybindings(
             item.title,
             item.desc,
             modified,
-            380.0,
+            CONTROL_W,
             26.0,
             |ui| {
                 let mut changed = false;
-                if modified && crate::ui::ghost_button(ui, "Reset", theme).clicked() {
-                    s.keybindings.remove(item.id);
-                    changed = true;
-                }
-                let label = if capturing { "Press keys…" } else { "Rebind" };
-                if crate::ui::ghost_button(ui, label, theme).clicked() {
-                    *capture = if capturing {
-                        None
+                // Fixed-width slots left to right: chord field, Rebind, Reset
+                // and the conflict note, so the chords form one aligned column
+                // and a Reset or a warning never nudges its neighbours.
+                ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if chord_field(ui, theme, &text, capturing).clicked() {
+                        *capture = if capturing {
+                            None
+                        } else {
+                            Some(item.id.to_string())
+                        };
+                        changed = true;
+                    }
+                    if fixed_button(ui, theme, "Rebind", REBIND_W, capturing).clicked() {
+                        *capture = if capturing {
+                            None
+                        } else {
+                            Some(item.id.to_string())
+                        };
+                        changed = true;
+                    }
+                    if modified {
+                        if fixed_button(ui, theme, "Reset", RESET_W, false).clicked() {
+                            s.keybindings.remove(item.id);
+                            changed = true;
+                        }
                     } else {
-                        Some(item.id.to_string())
-                    };
-                    changed = true;
-                }
-                ui.label(RichText::new(&text).size(11.5).color(if capturing {
-                    theme.accent_text
-                } else {
-                    theme.text
-                }));
-                if !capturing && !clashes.is_empty() {
-                    ui.label(RichText::new("Conflict").size(11.0).color(theme.yellow))
-                        .on_hover_text(
-                            RichText::new(format!("Also bound to: {}", clashes.join(", ")))
-                                .size(11.0)
-                                .color(theme.text_dim),
-                        );
-                }
+                        ui.allocate_space(vec2(RESET_W, 26.0));
+                    }
+                    if !capturing && !clashes.is_empty() {
+                        conflict_note(ui, theme, &clashes);
+                    } else {
+                        ui.allocate_space(vec2(CONFLICT_W, 26.0));
+                    }
+                });
                 changed
             },
         );
         action.edited |= out.changed;
     }
+}
+
+/// A keybinding's shortcut: a click-to-rebind field of fixed width so every
+/// chord starts at the same x.
+fn chord_field(ui: &mut Ui, theme: &Theme, text: &str, capturing: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(CHORD_W, 26.0), Sense::click());
+    let stroke = if capturing {
+        theme.accent
+    } else if resp.hovered() {
+        theme.border_strong
+    } else {
+        theme.border
+    };
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(3),
+            if capturing {
+                theme.accent_soft
+            } else {
+                theme.surface_hi
+            },
+            Stroke::new(1.0, stroke),
+            StrokeKind::Inside,
+        );
+        let label = if capturing { "Press keys…" } else { text };
+        let color = if capturing {
+            theme.accent_text
+        } else {
+            theme.text
+        };
+        ui.painter().text(
+            pos2(rect.left() + 8.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            crate::design::ellipsize(label, CHORD_W - 14.0, 5.6),
+            theme::ui_font(11.5),
+            color,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(
+        RichText::new(if capturing {
+            "Press the new shortcut, or Esc to cancel"
+        } else {
+            "Click, then press the shortcut"
+        })
+        .size(11.0)
+        .color(theme.text_dim),
+    )
+}
+
+/// A fixed-width button so the keybinding actions keep their columns.
+fn fixed_button(ui: &mut Ui, theme: &Theme, label: &str, width: f32, active: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+    let stroke = if active {
+        theme.accent
+    } else if resp.hovered() {
+        theme.border_strong
+    } else {
+        theme.border
+    };
+    let fill = if active {
+        theme.accent_soft
+    } else if resp.hovered() {
+        theme.surface_hi
+    } else {
+        Color32::TRANSPARENT
+    };
+    if ui.is_rect_visible(rect) {
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(3), fill);
+        }
+        if active || resp.hovered() {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(3),
+                Stroke::new(1.0, stroke),
+                StrokeKind::Inside,
+            );
+        }
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            theme::ui_medium(12.0),
+            if active {
+                theme.accent_text
+            } else {
+                theme.text_dim
+            },
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// The warning that a chord is bound twice, in its reserved column slot.
+fn conflict_note(ui: &mut Ui, theme: &Theme, clashes: &[&str]) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(CONFLICT_W, 26.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().text(
+            pos2(rect.left(), rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            "Conflict",
+            theme::ui_font(11.0),
+            theme.yellow,
+        );
+    }
+    let _ = resp.on_hover_text(
+        RichText::new(format!("Also bound to: {}", clashes.join(", ")))
+            .size(11.0)
+            .color(theme.text_dim),
+    );
 }
 
 /// File associations and exclude patterns: both are editable lists stored in
@@ -2729,56 +2887,49 @@ fn workspace_files(
             .collect();
         let mut next = std::collections::BTreeMap::new();
         for (key, value) in &current {
-            let (rect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-            let mut row_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(egui::Rect::from_min_max(
-                        pos2(rect.left() + PAD, rect.top() + 4.0),
-                        pos2(rect.right() - EDGE, rect.bottom() - 4.0),
-                    ))
-                    .layout(Layout::left_to_right(egui::Align::Center)),
-            );
-            row_ui.spacing_mut().item_spacing.x = 8.0;
-            let mut edited_key = key.clone();
-            text_field(
-                &mut row_ui,
-                theme,
-                &format!("assoc-ext-{key}"),
-                &mut edited_key,
-                124.0,
-                ".ext",
-            );
-            let mut edited_lang = value.clone();
-            text_field(
-                &mut row_ui,
-                theme,
-                &format!("assoc-lang-{key}"),
-                &mut edited_lang,
-                150.0,
-                "Rust",
-            );
-            let known = crate::lang::Lang::from_label(&edited_lang).is_some();
-            if !known && !edited_lang.trim().is_empty() {
-                row_ui.label(
-                    RichText::new("unknown language")
-                        .size(10.5)
-                        .color(theme.yellow),
+            list_row(ui, 36.0, |row_ui| {
+                let mut edited_key = key.clone();
+                text_field(
+                    row_ui,
+                    theme,
+                    &format!("assoc-ext-{key}"),
+                    &mut edited_key,
+                    124.0,
+                    ".ext",
                 );
-            }
-            let remove = crate::ui::ghost_button(&mut row_ui, "Remove", theme).clicked();
-            if !remove {
-                let store_key = normalize_association_key(&edited_key);
-                if store_key.is_empty() {
+                let mut edited_lang = value.clone();
+                text_field(
+                    row_ui,
+                    theme,
+                    &format!("assoc-lang-{key}"),
+                    &mut edited_lang,
+                    150.0,
+                    "Rust",
+                );
+                let known = crate::lang::Lang::from_label(&edited_lang).is_some();
+                if !known && !edited_lang.trim().is_empty() {
                     row_ui.label(
-                        RichText::new("missing extension")
+                        RichText::new("unknown language")
                             .size(10.5)
-                            .color(theme.red),
+                            .color(theme.yellow),
                     );
-                } else {
-                    next.insert(store_key, edited_lang.trim().to_string());
                 }
-            }
+                let remove = right_aligned(row_ui, |ui| {
+                    crate::ui::ghost_button(ui, "Remove", theme).clicked()
+                });
+                if !remove {
+                    let store_key = normalize_association_key(&edited_key);
+                    if store_key.is_empty() {
+                        row_ui.label(
+                            RichText::new("missing extension")
+                                .size(10.5)
+                                .color(theme.red),
+                        );
+                    } else {
+                        next.insert(store_key, edited_lang.trim().to_string());
+                    }
+                }
+            });
         }
         if next != s.file_associations {
             changed = true;
@@ -2795,26 +2946,21 @@ fn workspace_files(
             .ctx()
             .data(|d| d.get_temp::<String>(lang_id))
             .unwrap_or_default();
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-        let mut row_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(
-                    pos2(rect.left() + PAD, rect.top() + 4.0),
-                    pos2(rect.right() - EDGE, rect.bottom() - 4.0),
-                ))
-                .layout(Layout::left_to_right(egui::Align::Center)),
-        );
-        row_ui.spacing_mut().item_spacing.x = 8.0;
-        text_field(&mut row_ui, theme, "settings-new-assoc-ext", &mut new_ext, 124.0, ".foo");
-        text_field(&mut row_ui, theme, "settings-new-assoc-lang", &mut new_lang, 150.0, "Rust");
-        let key = normalize_association_key(&new_ext);
-        let can_add = !key.is_empty() && crate::lang::Lang::from_label(&new_lang).is_some();
-        if crate::ui::secondary_button(&mut row_ui, "Add", theme).clicked() && can_add {
-            next.insert(key, new_lang.trim().to_string());
-            new_ext.clear();
-            new_lang.clear();
-            changed = true;
-        }
+        list_row(ui, 36.0, |row_ui| {
+            text_field(row_ui, theme, "settings-new-assoc-ext", &mut new_ext, 124.0, ".foo");
+            text_field(row_ui, theme, "settings-new-assoc-lang", &mut new_lang, 150.0, "Rust");
+            let key = normalize_association_key(&new_ext);
+            let can_add = !key.is_empty() && crate::lang::Lang::from_label(&new_lang).is_some();
+            let add = right_aligned(row_ui, |ui| {
+                crate::ui::secondary_button(ui, "Add", theme).clicked()
+            });
+            if add && can_add {
+                next.insert(key, new_lang.trim().to_string());
+                new_ext.clear();
+                new_lang.clear();
+                changed = true;
+            }
+        });
         ui.ctx()
             .data_mut(|d| d.insert_temp(ext_id, new_ext));
         ui.ctx()
@@ -2833,61 +2979,47 @@ fn workspace_files(
         let mut changed = false;
         let mut next: Vec<String> = Vec::new();
         for (i, pattern) in s.exclude_patterns.clone().iter().enumerate() {
-            let (rect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-            let mut row_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(egui::Rect::from_min_max(
-                        pos2(rect.left() + PAD, rect.top() + 4.0),
-                        pos2(rect.right() - EDGE, rect.bottom() - 4.0),
-                    ))
-                    .layout(Layout::left_to_right(egui::Align::Center)),
-            );
-            row_ui.spacing_mut().item_spacing.x = 8.0;
-            let mut edited = pattern.clone();
-            text_field(
-                &mut row_ui,
-                theme,
-                &format!("exclude-pattern-{i}"),
-                &mut edited,
-                320.0,
-                "node_modules",
-            );
-            let remove = crate::ui::ghost_button(&mut row_ui, "Remove", theme).clicked();
-            if !remove && !edited.trim().is_empty() {
-                next.push(edited.trim().to_string());
-            }
+            list_row(ui, 36.0, |row_ui| {
+                let mut edited = pattern.clone();
+                text_field(
+                    row_ui,
+                    theme,
+                    &format!("exclude-pattern-{i}"),
+                    &mut edited,
+                    exclude_field_w(row_ui),
+                    "node_modules",
+                );
+                let remove = right_aligned(row_ui, |ui| {
+                    crate::ui::ghost_button(ui, "Remove", theme).clicked()
+                });
+                if !remove && !edited.trim().is_empty() {
+                    next.push(edited.trim().to_string());
+                }
+            });
         }
         let new_id = egui::Id::unique("settings-new-exclude");
         let mut new_pattern = ui
             .ctx()
             .data(|d| d.get_temp::<String>(new_id))
             .unwrap_or_default();
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-        let mut row_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(
-                    pos2(rect.left() + PAD, rect.top() + 4.0),
-                    pos2(rect.right() - EDGE, rect.bottom() - 4.0),
-                ))
-                .layout(Layout::left_to_right(egui::Align::Center)),
-        );
-        row_ui.spacing_mut().item_spacing.x = 8.0;
-        text_field(
-            &mut row_ui,
-            theme,
-            "settings-new-exclude",
-            &mut new_pattern,
-            320.0,
-            "dist/*",
-        );
-        if crate::ui::secondary_button(&mut row_ui, "Add", theme).clicked()
-            && !new_pattern.trim().is_empty()
-        {
-            next.push(new_pattern.trim().to_string());
-            new_pattern.clear();
-            changed = true;
-        }
+        list_row(ui, 36.0, |row_ui| {
+            text_field(
+                row_ui,
+                theme,
+                "settings-new-exclude",
+                &mut new_pattern,
+                exclude_field_w(row_ui),
+                "dist/*",
+            );
+            let add = right_aligned(row_ui, |ui| {
+                crate::ui::secondary_button(ui, "Add", theme).clicked()
+            });
+            if add && !new_pattern.trim().is_empty() {
+                next.push(new_pattern.trim().to_string());
+                new_pattern.clear();
+                changed = true;
+            }
+        });
         ui.ctx().data_mut(|d| d.insert_temp(new_id, new_pattern));
         let cleaned: Vec<String> = next
             .into_iter()
@@ -2902,6 +3034,37 @@ fn workspace_files(
         action.edited |= changed;
         ui.add_space(4.0);
     }
+}
+
+/// One row of an editable list under a setting: indented to the text gutter
+/// and spanning to the control column's right edge, so the list's fields line
+/// up with the rows above it and its buttons sit at the same right edge.
+fn list_row(ui: &mut Ui, height: f32, build: impl FnOnce(&mut Ui)) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let inner_h = crate::ui::FIELD_H.min(height - 10.0);
+    let off = (height - inner_h) * 0.5;
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(egui::Rect::from_min_max(
+                pos2(rect.left() + PAD, rect.top() + off),
+                pos2(rect.right() - EDGE, rect.top() + off + inner_h),
+            ))
+            .layout(Layout::left_to_right(egui::Align::Center)),
+    );
+    row_ui.spacing_mut().item_spacing.x = 8.0;
+    build(&mut row_ui);
+}
+
+/// Runs `build` in the remaining space, aligned to the row's right edge.
+fn right_aligned<R>(ui: &mut Ui, build: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.with_layout(Layout::right_to_left(egui::Align::Center), build)
+        .inner
+}
+
+/// How wide an exclude-pattern field may grow: room for the label column's
+/// list row minus its right-aligned button.
+fn exclude_field_w(ui: &Ui) -> f32 {
+    (ui.available_width() - 84.0).clamp(160.0, 320.0)
 }
 
 fn normalize_association_key(ext: &str) -> String {
@@ -2970,16 +3133,16 @@ fn setting(
     control: impl FnOnce(&mut Ui) -> bool,
 ) -> RowOut {
     let width = ui.available_width();
-    // Wide column: the control sits at the right, VS Code's two-column row. A
-    // narrow one wraps it under the description rather than squeezing the
-    // words into a sliver, which is what VS Code does in a small group too.
+    // Wide column: the control sits at the right in one fixed-width column,
+    // VS Code's two-column row. A narrow one wraps it under the description
+    // rather than squeezing the words into a sliver.
     let stacked = width < 560.0;
-    let control_w = if stacked {
-        (width - PAD * 2.0).min(260.0)
+    let column_w = if stacked {
+        (width - PAD * 2.0).min(control_w.max(CONTROL_W))
     } else {
-        control_w.min((width - 200.0).max(72.0))
+        control_w.max(CONTROL_W).min((width - 200.0).max(72.0))
     };
-    let zone = if stacked { 0.0 } else { control_w + 30.0 };
+    let zone = if stacked { 0.0 } else { column_w + 30.0 };
     let text_w = (width - PAD * 2.0 - zone).max(96.0);
     let title_galley = ui.painter().layout_no_wrap(
         crate::design::ellipsize(title, text_w, 6.6),
@@ -2996,7 +3159,7 @@ fn setting(
     let row_h = if stacked {
         text_h + control_h + 32.0
     } else {
-        (text_h + 24.0).max(control_h + 22.0).max(52.0)
+        (text_h + 24.0).max(control_h + 24.0).max(52.0)
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
 
@@ -3027,7 +3190,7 @@ fn setting(
     // flag cannot decide whether it exists: check the arrow's rect too.
     let hit = egui::Rect::from_center_size(
         pos2(
-            rect.right() - EDGE - if stacked { 0.0 } else { control_w } - 18.0,
+            rect.right() - EDGE - if stacked { 0.0 } else { column_w } - 18.0,
             top + 6.0,
         ),
         Vec2::splat(18.0),
@@ -3064,20 +3227,21 @@ fn setting(
         (
             egui::Rect::from_min_size(
                 pos2(rect.left() + PAD, top + text_h + 10.0),
-                vec2(control_w, control_h),
+                vec2(column_w, control_h),
             ),
             Layout::left_to_right(egui::Align::Min),
         )
     } else {
         (
             egui::Rect::from_min_size(
-                pos2(rect.right() - EDGE - control_w, top),
-                vec2(control_w, control_h),
+                pos2(rect.right() - EDGE - column_w, top),
+                vec2(column_w, control_h),
             ),
             Layout::right_to_left(egui::Align::Min),
         )
     };
     let mut zone_ui = ui.new_child(egui::UiBuilder::new().max_rect(control_rect).layout(layout));
+    zone_ui.set_clip_rect(control_rect.intersect(ui.clip_rect()));
     zone_ui.spacing_mut().item_spacing.x = 6.0;
     out.changed = control(&mut zone_ui);
 
