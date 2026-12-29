@@ -634,24 +634,334 @@ fn split_rects(rect: egui::Rect, ratio: f32, below: bool) -> (egui::Rect, egui::
     }
 }
 
-struct Toast {
+pub struct Toast {
     text: String,
     error: bool,
-    at: Instant,
     /// When set, the toast text is a link that opens this URL.
     url: Option<String>,
+    ttl: Duration,
+    /// Time left before the toast expires; frozen while hovered.
+    remaining: Duration,
+    /// When the toast appeared (drives the entrance fade only).
+    born: Instant,
+    /// Clock of the last tick, so time advances by real elapsed time.
+    last_tick: Instant,
+    hovered: bool,
+    /// Card rect painted last frame, so hover is known before painting.
+    last_rect: Option<egui::Rect>,
 }
 
 impl Toast {
-    fn ttl(&self) -> Duration {
-        Duration::from_secs(if self.url.is_some() {
+    pub fn new(text: impl Into<String>, error: bool, url: Option<String>, now: Instant) -> Self {
+        let ttl = Duration::from_secs(if url.is_some() {
             12
-        } else if self.error {
+        } else if error {
             8
         } else {
             4
-        })
+        });
+        Self {
+            text: text.into(),
+            error,
+            url,
+            ttl,
+            remaining: ttl,
+            born: now,
+            last_tick: now,
+            hovered: false,
+            last_rect: None,
+        }
     }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    pub fn remaining(&self) -> Duration {
+        self.remaining
+    }
+
+    pub fn is_hovered(&self) -> bool {
+        self.hovered
+    }
+
+    pub fn expired(&self) -> bool {
+        self.remaining.is_zero()
+    }
+
+    /// Fraction of lifetime left: 1.0 just created, 0.0 about to expire.
+    pub fn progress(&self) -> f32 {
+        if self.ttl.is_zero() {
+            0.0
+        } else {
+            (self.remaining.as_secs_f32() / self.ttl.as_secs_f32()).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn age(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.born)
+    }
+
+    /// Entrance/exit fade; a hovered toast is always fully opaque so it can
+    /// never fade away under the pointer.
+    pub fn opacity(&self, now: Instant) -> f32 {
+        if self.hovered {
+            return 1.0;
+        }
+        let fade_in = (self.age(now).as_secs_f32() / 0.15).clamp(0.0, 1.0);
+        let fade_out = (self.remaining.as_secs_f32() / 0.25).clamp(0.0, 1.0);
+        (fade_in * fade_out).clamp(0.0, 1.0)
+    }
+
+    /// Advance the clock by real elapsed time; hovering pauses the countdown
+    /// and never restarts the entrance fade.
+    pub fn tick(&mut self, now: Instant, hovered: bool) {
+        let dt = now.saturating_duration_since(self.last_tick);
+        self.last_tick = now;
+        self.hovered = hovered;
+        if !hovered {
+            self.remaining = self.remaining.saturating_sub(dt);
+        }
+    }
+
+    /// Repeats within the dedup window restart the full lifetime.
+    pub fn refresh(&mut self, now: Instant) {
+        self.remaining = self.ttl;
+        self.born = now;
+        self.last_tick = now;
+        self.hovered = false;
+        self.last_rect = None;
+    }
+}
+
+/// What one painted frame of the toast layer did.
+#[derive(Default)]
+pub struct ToastLayer {
+    /// URL of a clicked link toast.
+    pub open_url: Option<String>,
+    /// Card rects in paint order (oldest first).
+    pub rects: Vec<egui::Rect>,
+}
+
+const TOAST_MAX_WIDTH: f32 = 420.0;
+const TOAST_MIN_WIDTH: f32 = 240.0;
+const TOAST_PAD: f32 = 12.0;
+const TOAST_CLOSE: f32 = 20.0;
+const TOAST_GAP: f32 = 8.0;
+const TOAST_BAR: f32 = 2.0;
+
+fn toast_galley(ui: &Ui, toast: &Toast, color: Color32, wrap: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        toast.text.clone(),
+        egui::TextFormat {
+            font_id: FontId::proportional(12.0),
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: wrap.max(8.0),
+        max_rows: 3,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    ui.ctx().fonts_mut(|f| f.layout_job(job))
+}
+
+fn toast_text_color(toast: &Toast, theme: &theme::Theme) -> Color32 {
+    if toast.error {
+        theme.red
+    } else if toast.url.is_some() {
+        theme.accent
+    } else {
+        theme.text
+    }
+}
+
+/// Paints the toast stack in the bottom-right corner, updates hover/pause
+/// state, applies clicks (link or close button, plus Esc for the newest), and
+/// removes toasts that were closed or ran out of time.
+pub fn show_toast_layer(
+    ctx: &egui::Context,
+    toasts: &mut Vec<Toast>,
+    esc: bool,
+) -> ToastLayer {
+    let mut layer = ToastLayer::default();
+    if toasts.is_empty() {
+        return layer;
+    }
+    let theme = *theme::active();
+    let now = Instant::now();
+    let pointer = ctx.input(|i| i.pointer.hover_pos());
+    for toast in toasts.iter_mut() {
+        let hover = match (pointer, toast.last_rect) {
+            (Some(p), Some(r)) => r.contains(p),
+            _ => false,
+        };
+        toast.tick(now, hover);
+    }
+    toasts.retain(|t| !t.expired());
+    if toasts.is_empty() {
+        return layer;
+    }
+    let wrap = TOAST_MAX_WIDTH - TOAST_PAD * 2.0 - TOAST_CLOSE - space::S;
+    let natural_text = toasts
+        .iter()
+        .map(|t| {
+            let color = toast_text_color(t, &theme);
+            let mut job = egui::text::LayoutJob::single_section(
+                t.text.clone(),
+                egui::TextFormat {
+                    font_id: FontId::proportional(12.0),
+                    color,
+                    ..Default::default()
+                },
+            );
+            job.wrap.max_width = wrap;
+            ctx.fonts_mut(|f| f.layout_job(job)).size().x
+        })
+        .fold(0.0, f32::max);
+    let card_width = (natural_text + TOAST_PAD * 2.0 + TOAST_CLOSE + space::S)
+        .clamp(TOAST_MIN_WIDTH, TOAST_MAX_WIDTH);
+    let mut dismiss: Option<usize> = None;
+    let mut open_url: Option<String> = None;
+    let area = egui::Area::new(Id::unique("toasts"))
+        .order(crate::ui::MODAL_ORDER)
+        .anchor(
+            egui::Align2::RIGHT_BOTTOM,
+            vec2(-space::XL, -(space::STATUSBAR + space::M)),
+        )
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = TOAST_GAP;
+            for (i, toast) in toasts.iter_mut().enumerate() {
+                let color = toast_text_color(toast, &theme);
+                let galley = toast_galley(ui, toast, color, wrap);
+                let height = (galley.size().y + TOAST_PAD * 2.0).max(40.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(card_width, height), Sense::hover());
+                layer.rects.push(rect);
+                let is_hovered = pointer.map_or(false, |p| rect.contains(p));
+                toast.hovered = is_hovered;
+                toast.last_rect = Some(rect);
+                ui.set_opacity(if is_hovered { 1.0 } else { toast.opacity(now) });
+                let radius = CornerRadius::same(space::RADIUS_M + 2);
+                let painter = ui.painter();
+                painter.add(
+                    egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    }
+                    .as_shape(rect, radius),
+                );
+                painter.rect(
+                    rect,
+                    radius,
+                    theme.surface_hi,
+                    Stroke::new(
+                        1.0,
+                        if toast.error {
+                            theme.red.gamma_multiply(0.7)
+                        } else {
+                            theme.border_strong
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(
+                    egui::pos2(
+                        rect.left() + TOAST_PAD,
+                        rect.center().y - galley.size().y / 2.0,
+                    ),
+                    galley,
+                    color,
+                );
+                let track_left = rect.left() + 6.0;
+                let track_right = rect.right() - 6.0;
+                let bar_rect = egui::Rect::from_min_max(
+                    egui::pos2(track_left, rect.bottom() - TOAST_BAR - 1.0),
+                    egui::pos2(
+                        track_left + (track_right - track_left) * toast.progress(),
+                        rect.bottom() - 1.0,
+                    ),
+                );
+                let bar_color = if toast.error {
+                    theme.red
+                } else {
+                    theme.accent
+                };
+                painter.rect_filled(bar_rect, CornerRadius::same(1), bar_color);
+                if let Some(url) = &toast.url {
+                    let text_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + TOAST_PAD, rect.top()),
+                        egui::pos2(
+                            rect.right() - TOAST_PAD - TOAST_CLOSE - space::S,
+                            rect.bottom(),
+                        ),
+                    );
+                    let link = ui.interact(
+                        text_rect,
+                        Id::unique(("toast-link", i)),
+                        Sense::click(),
+                    );
+                    if link.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if link.clicked() {
+                        open_url = Some(url.clone());
+                    }
+                }
+                let close_rect = egui::Rect::from_center_size(
+                    egui::pos2(
+                        rect.right() - TOAST_PAD - TOAST_CLOSE / 2.0 + 4.0,
+                        rect.center().y,
+                    ),
+                    Vec2::splat(TOAST_CLOSE),
+                );
+                let close =
+                    ui.interact(close_rect, Id::unique(("toast-close", i)), Sense::click());
+                let close_color = if close.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        close_rect,
+                        CornerRadius::same(space::RADIUS_S),
+                        Color32::from_white_alpha(12),
+                    );
+                    theme.text
+                } else {
+                    theme.text_dim
+                };
+                crate::icons::paint(
+                    ui.painter(),
+                    close_rect.shrink(5.0),
+                    crate::icons::Icon::Close,
+                    close_color,
+                    1.4,
+                );
+                if close.clicked() {
+                    dismiss = Some(i);
+                }
+            }
+        });
+    ctx.move_to_top(area.response.layer_id);
+    if esc && dismiss.is_none() {
+        dismiss = Some(toasts.len() - 1);
+    }
+    if let Some(i) = dismiss {
+        if i < toasts.len() {
+            toasts.remove(i);
+        }
+    }
+    toasts.retain(|t| !t.expired());
+    if !toasts.is_empty() {
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+    layer.open_url = open_url;
+    layer
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1983,46 +2293,38 @@ _Exported from OxiCode_
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
-        let mut text = text.into();
-        let mut lines: Vec<&str> = text.lines().take(4).collect();
-        if text.lines().count() > 4 {
-            lines.push("…");
-        }
-        text = lines.join(
-            "
-",
-        );
-        if text.chars().count() > 320 {
-            let cut: String = text.chars().take(317).collect();
-            text = format!("{cut}…");
-        }
-        if let Some(last) = self.toasts.last_mut() {
-            if last.text == text
-                && last.error == error
-                && last.at.elapsed() < Duration::from_millis(400)
-            {
-                last.at = Instant::now();
-                return;
-            }
-        }
-        self.toasts.push(Toast {
-            text,
-            error,
-            at: Instant::now(),
-            url: None,
-        });
-        if self.toasts.len() > 4 {
-            self.toasts.remove(0);
-        }
+        self.push_toast(text.into(), error, None);
     }
 
     /// Toast whose text is a link: clicking it opens `url` in the browser.
     fn toast_link(&mut self, text: impl Into<String>, url: impl Into<String>) {
-        self.toast(text, false);
+        self.push_toast(text.into(), false, Some(url.into()));
+    }
+
+    fn push_toast(&mut self, mut text: String, error: bool, url: Option<String>) {
+        let mut lines: Vec<&str> = text.lines().take(4).collect();
+        if text.lines().count() > 4 {
+            lines.push("…");
+        }
+        text = lines.join("\n");
+        if text.chars().count() > 320 {
+            let cut: String = text.chars().take(317).collect();
+            text = format!("{cut}…");
+        }
+        let now = Instant::now();
         if let Some(last) = self.toasts.last_mut() {
-            last.url = Some(url.into());
-            last.error = false;
-            last.at = Instant::now();
+            if last.text == text
+                && last.error == error
+                && last.url == url
+                && last.age(now) < Duration::from_millis(400)
+            {
+                last.refresh(now);
+                return;
+            }
+        }
+        self.toasts.push(Toast::new(text, error, url, now));
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
         }
     }
 
@@ -11212,138 +11514,13 @@ _Exported from OxiCode_
     }
 
     fn toasts(&mut self, ctx: &egui::Context) {
-        self.toasts.retain(|t| t.at.elapsed() < t.ttl());
         if self.toasts.is_empty() {
             return;
         }
-        const WIDTH: f32 = 340.0;
-        const PAD: f32 = 12.0;
-        const CLOSE: f32 = 20.0;
-        let theme = *theme::active();
-        let mut dismiss: Option<usize> = None;
-        let mut hovered: Option<usize> = None;
-        let mut open_url: Option<String> = None;
-        let area = egui::Area::new(Id::unique("toasts"))
-            .order(crate::ui::MODAL_ORDER)
-            .anchor(
-                egui::Align2::RIGHT_BOTTOM,
-                vec2(-space::XL, -(space::STATUSBAR + space::M)),
-            )
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = space::S;
-                for (i, toast) in self.toasts.iter().enumerate() {
-                    let age = toast.at.elapsed().as_secs_f32();
-                    let fade_in = (age / 0.15).clamp(0.0, 1.0);
-                    let fade_out = ((toast.ttl().as_secs_f32() - age) / 0.25).clamp(0.0, 1.0);
-                    ui.set_opacity((fade_in * fade_out).clamp(0.0, 1.0));
-                    let color = if toast.error {
-                        theme.red
-                    } else if toast.url.is_some() {
-                        theme.accent
-                    } else {
-                        theme.text
-                    };
-                    let galley = ui.painter().layout(
-                        toast.text.clone(),
-                        FontId::proportional(12.0),
-                        color,
-                        WIDTH - PAD * 2.0 - CLOSE - space::S,
-                    );
-                    let height = (galley.size().y + PAD * 2.0).max(40.0);
-                    let (rect, _) = ui.allocate_exact_size(vec2(WIDTH, height), Sense::hover());
-                    let radius = CornerRadius::same(space::RADIUS_M + 2);
-                    let painter = ui.painter();
-                    painter.add(
-                        egui::epaint::Shadow {
-                            offset: [0, 8],
-                            blur: 24,
-                            spread: 0,
-                            color: Color32::from_black_alpha(150),
-                        }
-                        .as_shape(rect, radius),
-                    );
-                    painter.rect(
-                        rect,
-                        radius,
-                        theme.surface_hi,
-                        Stroke::new(
-                            1.0,
-                            if toast.error {
-                                theme.red.gamma_multiply(0.7)
-                            } else {
-                                theme.border_strong
-                            },
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-                    painter.galley(
-                        egui::pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0),
-                        galley,
-                        color,
-                    );
-                    if let Some(url) = &toast.url {
-                        let text_rect = egui::Rect::from_min_max(
-                            egui::pos2(rect.left() + PAD, rect.top()),
-                            egui::pos2(rect.right() - PAD - CLOSE - space::S, rect.bottom()),
-                        );
-                        let link = ui.interact(
-                            text_rect,
-                            Id::unique(("toast-link", i)),
-                            Sense::click(),
-                        );
-                        if link.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if link.clicked() {
-                            open_url = Some(url.clone());
-                        }
-                    }
-                    let close_rect = egui::Rect::from_center_size(
-                        egui::pos2(rect.right() - PAD - CLOSE / 2.0 + 4.0, rect.center().y),
-                        Vec2::splat(CLOSE),
-                    );
-                    let close =
-                        ui.interact(close_rect, Id::unique(("toast-close", i)), Sense::click());
-                    let close_color = if close.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        ui.painter().rect_filled(
-                            close_rect,
-                            CornerRadius::same(space::RADIUS_S),
-                            Color32::from_white_alpha(12),
-                        );
-                        theme.text
-                    } else {
-                        theme.text_dim
-                    };
-                    crate::icons::paint(
-                        ui.painter(),
-                        close_rect.shrink(5.0),
-                        crate::icons::Icon::Close,
-                        close_color,
-                        1.4,
-                    );
-                    if close.clicked() {
-                        dismiss = Some(i);
-                    }
-                    if ui.rect_contains_pointer(rect) {
-                        hovered = Some(i);
-                    }
-                }
-            });
-        ctx.move_to_top(area.response.layer_id);
-        if let Some(url) = open_url {
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let layer = show_toast_layer(ctx, &mut self.toasts, esc);
+        if let Some(url) = layer.open_url {
             let _ = crate::update::open_url(&url);
-        }
-        if let Some(i) = hovered.filter(|_| dismiss.is_none()) {
-            if let Some(toast) = self.toasts.get_mut(i) {
-                toast.at = Instant::now();
-            }
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
-        if let Some(i) = dismiss {
-            if i < self.toasts.len() {
-                self.toasts.remove(i);
-            }
         }
     }
 
