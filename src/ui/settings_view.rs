@@ -200,6 +200,32 @@ pub fn show(
     scope: &mut Scope,
     theme: &Theme,
 ) -> SettingsAction {
+    show_impl(ui, settings, view, page, scope, theme, true)
+}
+
+/// Settings as an editor tab: the editor tab strip already carries the
+/// "Settings" tab and its close control, so this variant skips the view's own
+/// title strip and keeps the search box and pages.
+pub fn show_tab(
+    ui: &mut Ui,
+    settings: &mut Settings,
+    view: View<'_>,
+    page: &mut Page,
+    scope: &mut Scope,
+    theme: &Theme,
+) -> SettingsAction {
+    show_impl(ui, settings, view, page, scope, theme, false)
+}
+
+fn show_impl(
+    ui: &mut Ui,
+    settings: &mut Settings,
+    view: View<'_>,
+    page: &mut Page,
+    scope: &mut Scope,
+    theme: &Theme,
+    with_tab: bool,
+) -> SettingsAction {
     let View {
         status,
         has_workspace,
@@ -253,7 +279,8 @@ pub fn show(
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, theme.bg);
 
-    let tab_rect = egui::Rect::from_min_max(full.min, pos2(full.right(), full.top() + TAB_H));
+    let tab_h = if with_tab { TAB_H } else { 0.0 };
+    let tab_rect = egui::Rect::from_min_max(full.min, pos2(full.right(), full.top() + tab_h));
     let search_rect = egui::Rect::from_min_max(
         pos2(full.left(), tab_rect.bottom()),
         pos2(full.right(), tab_rect.bottom() + SEARCH_H),
@@ -264,7 +291,9 @@ pub fn show(
     );
     let body = egui::Rect::from_min_max(pos2(full.left(), scope_rect.bottom()), full.max);
 
-    settings_tab(ui, tab_rect, theme, &mut action);
+    if with_tab {
+        settings_tab(ui, tab_rect, theme, &mut action);
+    }
     let query_changed = search_row(ui, search_rect, theme, &mut st, &mut action);
     let list_left = body.left()
         + if body.width() >= RAIL_MIN_W {
