@@ -15,6 +15,8 @@ pub enum PaletteMode {
     Workspace,
     /// Recent workspaces: switch to or remove a previously opened workspace.
     Recent,
+    /// Color themes: Dark, Light and every imported VS Code theme.
+    Themes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +25,7 @@ pub enum Command {
     Save,
     SaveAll,
     ReopenTab,
+    PinTab,
     GotoLine,
     GotoSymbol,
     GotoDefinition,
@@ -38,6 +41,10 @@ pub enum Command {
     ToggleTerminal,
     SplitTerminal,
     FindInTerminal,
+    RunLastCommand,
+    CopyLastCommandOutput,
+    PreviousPrompt,
+    NextPrompt,
     ToggleWrap,
     MarkdownPreview,
     ReplaceInFile,
@@ -67,8 +74,7 @@ pub enum Command {
     OpenTrash,
     FileHistory,
     OpenRecentWorkspace,
-    ToggleGhostText,
-    SuggestCompletion,
+    EditWithAi,
     ToggleInlineChanges,
     StashChanges,
     PopStash,
@@ -80,7 +86,14 @@ pub enum Command {
     DebugPause,
     DebugStop,
     ToggleBreakpoint,
+    ToggleMinimap,
     ManagePromptTemplates,
+    SettingsJson,
+    WorkspaceSettingsJson,
+    SelectTheme,
+    GenerateCommitMessage,
+    PushOpenPr,
+    OpenPullRequests,
 }
 
 pub struct PaletteState {
@@ -103,6 +116,13 @@ impl Default for PaletteState {
     }
 }
 
+/// What the theme palette can pick: a built-in mode or a stored import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Builtin(crate::theme::Mode),
+    Imported(String),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PaletteAction {
     OpenFile(String),
@@ -111,6 +131,26 @@ pub enum PaletteAction {
     GotoLine(usize),
     /// Jump to a 1-based line in a workspace-relative file.
     GotoInFile(String, usize),
+    /// Switch the colour theme from the palette.
+    Theme(ThemeChoice),
+}
+
+/// The themes the palette offers: Dark, Light, then every imported theme.
+pub fn theme_choices() -> Vec<(String, ThemeChoice)> {
+    let mut out = vec![
+        (
+            "Dark".to_string(),
+            ThemeChoice::Builtin(crate::theme::Mode::Dark),
+        ),
+        (
+            "Light".to_string(),
+            ThemeChoice::Builtin(crate::theme::Mode::Light),
+        ),
+    ];
+    for imported in crate::theme_import::list() {
+        out.push((imported.name, ThemeChoice::Imported(imported.key)));
+    }
+    out
 }
 
 pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
@@ -120,6 +160,7 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Save File", Command::Save, "Ctrl+S"),
         ("Save All Files", Command::SaveAll, "Ctrl+Alt+S"),
         ("Reopen Closed Tab", Command::ReopenTab, "Ctrl+Shift+T"),
+        ("Pin Tab", Command::PinTab, "Alt+P"),
         ("Close Tab", Command::CloseTab, "Ctrl+W"),
         ("Close All Editors", Command::CloseAllTabs, "Ctrl+K W"),
         ("Go to Line…", Command::GotoLine, "Ctrl+G"),
@@ -158,7 +199,24 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Toggle Terminal", Command::ToggleTerminal, "Ctrl+`"),
         ("Split Terminal", Command::SplitTerminal, "Ctrl+Shift+5"),
         ("Find in Terminal", Command::FindInTerminal, "Ctrl+F"),
+        (
+            "Run Last Command",
+            Command::RunLastCommand,
+            "Ctrl+Alt+Shift+Up",
+        ),
+        (
+            "Copy Last Command Output",
+            Command::CopyLastCommandOutput,
+            "Ctrl+Alt+Shift+Down",
+        ),
+        (
+            "Jump to Previous Prompt",
+            Command::PreviousPrompt,
+            "Ctrl+Up",
+        ),
+        ("Jump to Next Prompt", Command::NextPrompt, "Ctrl+Down"),
         ("Word Wrap", Command::ToggleWrap, "Alt+Z"),
+        ("Toggle Minimap", Command::ToggleMinimap, "Ctrl+Alt+Shift+M"),
         ("Markdown Preview", Command::MarkdownPreview, "Ctrl+K V"),
         ("Toggle Sidebar", Command::ToggleSidebar, "Ctrl+B"),
         ("Toggle Agent Panel", Command::ToggleAgent, "Ctrl+J"),
@@ -167,6 +225,13 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Refresh Agent", Command::RefreshAgent, ""),
         ("Restart Kilo Kernel", Command::RestartAgent, ""),
         ("Open Settings", Command::Settings, "Ctrl+,"),
+        ("Open Settings (UI)", Command::Settings, "Ctrl+,"),
+        ("Open Settings (JSON)", Command::SettingsJson, ""),
+        (
+            "Open Workspace Settings (JSON)",
+            Command::WorkspaceSettingsJson,
+            "",
+        ),
         ("Open Trash…", Command::OpenTrash, ""),
         ("File History…", Command::FileHistory, ""),
         (
@@ -175,8 +240,7 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
             "Ctrl+Shift+R",
         ),
         ("Run All Tests", Command::RunAllTests, "Ctrl+Shift+Alt+R"),
-        ("Toggle Ghost-Text Completion", Command::ToggleGhostText, ""),
-        ("Suggest Completion", Command::SuggestCompletion, "Alt+\\"),
+        ("Edit with AI…", Command::EditWithAi, "Ctrl+Alt+E"),
         ("Toggle Inline Changes", Command::ToggleInlineChanges, ""),
         ("Stash Changes…", Command::StashChanges, ""),
         ("Pop Latest Stash", Command::PopStash, ""),
@@ -192,6 +256,18 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
             "Manage Prompt Templates…",
             Command::ManagePromptTemplates,
             "",
+        ),
+        ("Select Color Theme…", Command::SelectTheme, "Ctrl+K Ctrl+T"),
+        (
+            "Generate Commit Message",
+            Command::GenerateCommitMessage,
+            "Ctrl+Alt+M",
+        ),
+        ("Push & Open PR", Command::PushOpenPr, "Ctrl+Alt+U"),
+        (
+            "Open Pull Requests",
+            Command::OpenPullRequests,
+            "Ctrl+Alt+L",
         ),
     ]
 }
@@ -1151,7 +1227,18 @@ pub fn show(
     let mut cmds: Vec<(&'static str, Command, &'static str)> = Vec::new();
     let mut syms: Vec<&OutlineSymbol> = Vec::new();
     let mut ws_syms: Vec<(String, String, usize)> = Vec::new();
-    if state.mode == PaletteMode::Workspace {
+    let mut theme_items: Vec<(String, ThemeChoice)> = Vec::new();
+    if state.mode == PaletteMode::Themes {
+        let q = state.query.trim().to_lowercase();
+        theme_items = theme_choices()
+            .into_iter()
+            .filter(|(label, _)| {
+                q.is_empty()
+                    || label.to_lowercase().contains(&q)
+                    || fuzzy_score(&q, label).is_some()
+            })
+            .collect();
+    } else if state.mode == PaletteMode::Workspace {
         let needle = state.query.trim().to_lowercase();
         ws_syms = workspace_symbols
             .iter()
@@ -1186,7 +1273,7 @@ pub fn show(
         syms = scored.into_iter().map(|(_, sym)| sym).take(120).collect();
     } else if state.mode == PaletteMode::Files {
         hits = file_hits(files, recent, &state.query);
-    } else {
+    } else if state.mode == PaletteMode::Commands {
         let q = state.query.trim().to_lowercase();
         cmds = commands()
             .into_iter()
@@ -1199,6 +1286,7 @@ pub fn show(
         PaletteMode::Symbols => syms.len(),
         PaletteMode::Workspace => ws_syms.len(),
         PaletteMode::Recent => 0,
+        PaletteMode::Themes => theme_items.len(),
     };
     state.selected = state.selected.min(count.saturating_sub(1));
 
@@ -1272,6 +1360,7 @@ pub fn show(
                                             "Search symbols across the workspace…"
                                         }
                                         PaletteMode::Recent => "Search recent workspaces…",
+                                        PaletteMode::Themes => "Pick a color theme…",
                                     },
                                 ),
                             );
@@ -1308,6 +1397,9 @@ pub fn show(
                                         PaletteAction::GotoInFile(hit.1.clone(), hit.2)
                                     }
                                     PaletteMode::Recent => PaletteAction::GotoLine(0),
+                                    PaletteMode::Themes => {
+                                        PaletteAction::Theme(theme_items[state.selected].1.clone())
+                                    }
                                 });
                                 close = true;
                             }
@@ -1438,6 +1530,53 @@ pub fn show(
                                         close = true;
                                     }
                                 }
+                            } else if state.mode == PaletteMode::Themes {
+                                if theme_items.is_empty() {
+                                    empty_hint(ui, "No matching themes", theme);
+                                }
+                                let custom_name = theme::custom_name();
+                                for (idx, (label, choice)) in theme_items.iter().enumerate() {
+                                    let selected = idx == state.selected;
+                                    let current = match choice {
+                                        ThemeChoice::Imported(_) => {
+                                            custom_name.as_deref() == Some(label.as_str())
+                                        }
+                                        ThemeChoice::Builtin(mode) => {
+                                            custom_name.is_none()
+                                                && match mode {
+                                                    crate::theme::Mode::Dark => !theme::is_light(),
+                                                    crate::theme::Mode::Light => theme::is_light(),
+                                                    crate::theme::Mode::System => {
+                                                        theme::mode() == crate::theme::Mode::System
+                                                    }
+                                                }
+                                        }
+                                    };
+                                    let resp = row(ui, panel_w, selected, theme, |ui| {
+                                        ui.label(
+                                            RichText::new(label.as_str())
+                                                .size(12.5)
+                                                .color(theme.text),
+                                        );
+                                        if current {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add_space(theme::space::M);
+                                                    ui.label(
+                                                        RichText::new("current")
+                                                            .size(9.5)
+                                                            .color(theme.text_disabled),
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                    if resp.clicked() {
+                                        action = Some(PaletteAction::Theme(choice.clone()));
+                                        close = true;
+                                    }
+                                }
                             } else {
                                 if cmds.is_empty() {
                                     empty_hint(ui, "No matching commands", theme);
@@ -1485,6 +1624,7 @@ pub fn show(
                                 PaletteMode::Symbols => "Ctrl+Shift+O  go to symbol in file",
                                 PaletteMode::Workspace => "Ctrl+T  symbols in workspace",
                                 PaletteMode::Recent => "recent workspaces",
+                                PaletteMode::Themes => "color themes",
                             })
                             .size(10.0)
                             .color(theme.text_faint),
@@ -2263,7 +2403,7 @@ mod tests {
 
     #[test]
     fn symbols_ignore_comments() {
-        let lines = ["// fn ghost() {}", "    // class Nope:", "let x = 1;"];
+        let lines = ["// fn hidden() {}", "    // class Nope:", "let x = 1;"];
         assert!(file_symbols(&lines).is_empty());
     }
 

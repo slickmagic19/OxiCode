@@ -224,6 +224,10 @@ pub struct AgentData {
     /// card in the transcript until the user retries or dismisses it.
     pub run_error: Option<String>,
     pub signin: SignInState,
+    /// A sign-out request failed; the card shows the concrete error and the
+    /// retry / force / restart actions until it succeeds or is dismissed.
+    pub signout_error: Option<String>,
+    pub signout_pending: bool,
     pub installing: bool,
     /// Signed-in Kilo account, when there is one.
     pub profile: Option<crate::agent::types::Profile>,
@@ -254,6 +258,8 @@ impl Default for AgentData {
             error: None,
             run_error: None,
             signin: SignInState::default(),
+            signout_error: None,
+            signout_pending: false,
             installing: false,
             profile: None,
             titles: HashMap::new(),
@@ -427,17 +433,17 @@ pub struct AgentUi {
     pub mention_dismissed: Option<String>,
     /// Saved prompt templates, mirrored to the config dir.
     pub templates: Vec<crate::config::PromptTemplate>,
-    pub template_name: String,
     /// Per-turn checkpoints the transcript can offer as "Revert this turn".
     pub turn_checkpoints: Vec<crate::checkpoints::TurnCheckpointView>,
     /// Checkpoint id awaiting the person's confirm click.
     pub revert_confirm: Option<u64>,
-    /// Collapsible conversation sidebar (left column of the panel).
-    pub sidebar_open: bool,
-    pub sidebar_search: String,
-    pub sidebar_renaming: Option<(String, String)>,
-    pub sidebar_confirm_delete: Option<String>,
-    pub sidebar_undo: Option<UndoDelete>,
+    /// Chats popup in the chat header: search, list, rename, delete/undo.
+    pub chats_popup_open: bool,
+    pub chats_focus_search: bool,
+    pub chats_search: String,
+    pub chats_renaming: Option<(String, String)>,
+    pub chats_confirm_delete: Option<String>,
+    pub chats_undo: Option<UndoDelete>,
     /// Two independent conversations side by side.
     pub split: bool,
     /// The pane the sidebar's click goes to, and a badge click sets it.
@@ -451,9 +457,10 @@ pub struct AgentUi {
     /// Agent edits staged and waiting for Apply / Reject in the review strip.
     pub pending_edits: Vec<crate::agent::pending::PendingEdit>,
     pub pending_open: bool,
-    /// Header model dropdown is open, and the anchor it hangs from.
-    pub header_model_open: bool,
-    pub model_anchor: Option<egui::Rect>,
+    /// Templates popup in the chat header: saved prompts + manager entry.
+    pub templates_popup_open: bool,
+    pub templates_focus_search: bool,
+    pub templates_search: String,
     /// Prompt templates manager window.
     pub templates_open: bool,
     pub templates_draft: ManagerDraft,
@@ -464,10 +471,61 @@ impl AgentUi {
         Self {
             changes_open: true,
             todos_open: true,
-            sidebar_open: true,
             pending_open: true,
             ..Default::default()
         }
+    }
+
+    /// Open/close the chats popup; opening seeds the search focus.
+    pub fn toggle_chats_popup(&mut self) {
+        self.chats_popup_open = !self.chats_popup_open;
+        self.chats_focus_search = self.chats_popup_open;
+        if !self.chats_popup_open {
+            self.chats_renaming = None;
+            self.chats_confirm_delete = None;
+        }
+    }
+
+    pub fn close_chats_popup(&mut self) {
+        self.chats_popup_open = false;
+        self.chats_focus_search = false;
+        self.chats_renaming = None;
+        self.chats_confirm_delete = None;
+    }
+
+    pub fn chat_items(&self, data: &AgentData) -> Vec<crate::agent::sessions::SessionListItem> {
+        crate::agent::sessions::session_items(
+            &data.store,
+            &data.sessions,
+            &data.titles,
+            &self.chats_search,
+        )
+    }
+
+    pub fn toggle_templates_popup(&mut self) {
+        self.templates_popup_open = !self.templates_popup_open;
+        self.templates_focus_search = self.templates_popup_open;
+    }
+
+    pub fn close_templates_popup(&mut self) {
+        self.templates_popup_open = false;
+        self.templates_focus_search = false;
+    }
+
+    /// Templates matching the popup search (name or body), in saved order.
+    pub fn template_matches(&self) -> Vec<&crate::config::PromptTemplate> {
+        let terms: Vec<String> = self
+            .templates_search
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .collect();
+        self.templates
+            .iter()
+            .filter(|t| {
+                let hay = format!("{} {}", t.name, t.prompt).to_lowercase();
+                terms.iter().all(|term| hay.contains(term))
+            })
+            .collect()
     }
 
     /// Pane B's state, created lazily so single-chat sessions pay nothing.
@@ -586,6 +644,9 @@ pub enum AgentAction {
     Suggest(String),
     SignIn,
     CancelSignIn,
+    OpenSignInUrl(String),
+    RetrySignOut,
+    ForceSignOut,
     InstallKilo,
     KeepChange {
         path: String,
@@ -602,8 +663,6 @@ pub enum AgentAction {
     OpenLink(crate::links::LinkTarget),
     /// Restore the files a turn changed to their pre-turn content.
     RevertTurn(u64),
-    /// Collapse/expand the conversation sidebar.
-    ToggleSessionSidebar,
     /// Switch between one chat and two side-by-side chats.
     ToggleSplit,
     /// Commit an inline rename from the sidebar.
@@ -783,7 +842,7 @@ pub fn show(
     ui.painter().rect_filled(avail, 0, theme.panel);
     ui.allocate_rect(avail, Sense::hover());
 
-    // 0) Header: sidebar toggle, active chat title, split toggle.
+    // 0) Slim header: active chat title, Split, Chats and Templates popups.
     let header_rect = egui::Rect::from_min_max(
         avail.min,
         egui::pos2(avail.right(), avail.top() + sessions::HEADER_H),
@@ -804,34 +863,8 @@ pub fn show(
         top = strip.bottom();
     }
 
-    // 1) Collapsible conversation sidebar.
-    let mut left = avail.left();
-    if state.sidebar_open && avail.width() >= 300.0 {
-        let want = (avail.width() * 0.32).clamp(150.0, 205.0);
-        let w = want.min((avail.width() - 200.0).max(0.0));
-        if w >= 110.0 {
-            let sb_rect = egui::Rect::from_min_max(
-                egui::pos2(left, top),
-                egui::pos2(left + w, avail.bottom()),
-            );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(sb_rect.right(), sb_rect.top()),
-                    egui::pos2(sb_rect.right(), sb_rect.bottom()),
-                ],
-                Stroke::new(1.0, theme.border),
-            );
-            let inner = egui::Rect::from_min_max(
-                sb_rect.min,
-                egui::pos2(sb_rect.right() - 1.0, sb_rect.bottom()),
-            );
-            let mut sb_ui = child_ui(ui, inner);
-            sessions::sidebar(&mut sb_ui, data, state, theme, &mut actions);
-            left = sb_rect.right() + 1.0;
-        }
-    }
-
-    let content = egui::Rect::from_min_max(egui::pos2(left, top), avail.max);
+    // The chatbox spans the full panel width; chats live in the header popup.
+    let content = egui::Rect::from_min_max(egui::pos2(avail.left(), top), avail.max);
     if content.width() > 40.0 && content.height() > 20.0 {
         if state.split && content.width() >= 300.0 {
             let mid = content.center().x;
@@ -1071,7 +1104,8 @@ fn show_pane(
         if let Some(target) = state.chat_scroll.take() {
             scroll = scroll.vertical_scroll_offset(target.max(0.0));
         }
-        let signin_open = data.signin.waiting || data.signin.error.is_some();
+        let signin_open =
+            data.signin.is_open() || data.signout_error.is_some() || data.signout_pending;
         let out = scroll.show(&mut list_ui, |ui| {
             ui.add_space(16.0);
             let view_w = ui.available_width();
@@ -1510,51 +1544,12 @@ fn todos_section(ui: &mut Ui, data: &AgentData, state: &mut AgentUi, theme: &The
 
 fn ui_state_card(ui: &mut Ui, data: &AgentData, theme: &Theme, actions: &mut Vec<AgentAction>) {
     let width = ui.available_width();
-    if data.signin.waiting || data.signin.error.is_some() {
-        egui::Frame::new()
-            .fill(theme.surface)
-            .stroke(Stroke::new(1.0, theme.border_strong))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.set_width(width - 24.0);
-                ui.label(
-                    egui::RichText::new("Sign in to Kilo Code")
-                        .size(12.5)
-                        .strong()
-                        .color(theme.text),
-                );
-                if let Some(err) = &data.signin.error {
-                    ui.label(egui::RichText::new(err).size(11.0).color(theme.red));
-                }
-                if let Some(code) = &data.signin.code {
-                    ui.label(
-                        egui::RichText::new(format!("Code: {code}"))
-                            .font(theme::mono_font(12.0))
-                            .color(theme.accent),
-                    );
-                }
-                if let Some(url) = &data.signin.url {
-                    ui.label(
-                        egui::RichText::new(crate::design::ellipsize(url, width - 60.0, 6.0))
-                            .size(11.0)
-                            .color(theme.text_faint),
-                    );
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if style::small_button(ui, "Open browser", theme, true).clicked() {
-                        if let Some(url) = &data.signin.url {
-                            let _ = std::process::Command::new("rundll32")
-                                .args(["url.dll,FileProtocolHandler", url])
-                                .spawn();
-                        }
-                    }
-                    if style::small_button(ui, "Cancel", theme, true).clicked() {
-                        actions.push(AgentAction::CancelSignIn);
-                    }
-                });
-            });
+    if data.signout_error.is_some() || data.signout_pending {
+        signout_card(ui, data, theme, width, actions);
+        return;
+    }
+    if data.signin.is_open() {
+        signin_card(ui, data, theme, width, actions);
         return;
     }
     // A starting kernel draws nothing here: the panel is already showing the
@@ -1562,6 +1557,264 @@ fn ui_state_card(ui: &mut Ui, data: &AgentData, theme: &Theme, actions: &mut Vec
     if let AgentStatus::Offline(msg) = &data.status {
         offline_card(ui, width, theme, msg, actions);
     }
+}
+
+fn card_frame(ui: &mut Ui, theme: &Theme, width: f32, body: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(theme.surface)
+        .stroke(Stroke::new(1.0, theme.border_strong))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(width - 24.0);
+            body(ui);
+        });
+}
+
+fn small_spinner(ui: &mut Ui, theme: &Theme, color: egui::Color32) {
+    let radius = 5.5;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(radius * 2.0 + 4.0, radius * 2.0 + 2.0),
+        Sense::hover(),
+    );
+    let center = rect.center();
+    let now = ui.input(|i| i.time) as f32;
+    ui.painter()
+        .circle_stroke(center, radius, Stroke::new(1.0, theme.border_strong));
+    let steps = 10;
+    let phase = (now * 2.4) % std::f32::consts::TAU;
+    let mut last: Option<egui::Pos2> = None;
+    for i in 0..=steps {
+        let angle = phase + (i as f32 / steps as f32) * std::f32::consts::FRAC_PI_2;
+        let point = center + egui::vec2(angle.cos(), angle.sin()) * radius;
+        if let Some(prev) = last {
+            ui.painter()
+                .line_segment([prev, point], Stroke::new(1.6, color));
+        }
+        last = Some(point);
+    }
+    ui.ctx().request_repaint();
+}
+
+fn signin_card(
+    ui: &mut Ui,
+    data: &AgentData,
+    theme: &Theme,
+    width: f32,
+    actions: &mut Vec<AgentAction>,
+) {
+    let signin = &data.signin;
+    card_frame(ui, theme, width, |ui| {
+        ui.horizontal(|ui| {
+            icons::show(ui, Icon::SignIn, 14.0, theme.accent_text);
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new("Sign in to Kilo Code")
+                    .size(12.5)
+                    .strong()
+                    .color(theme.text),
+            );
+        });
+        ui.add_space(4.0);
+
+        if signin.is_starting() && signin.code.is_none() && signin.url.is_none() {
+            ui.horizontal(|ui| {
+                small_spinner(ui, theme, theme.accent);
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("Starting Kilo sign-in…")
+                        .size(11.5)
+                        .color(theme.text_dim),
+                );
+            });
+        }
+
+        if let Some(code) = &signin.code {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Your one-time code")
+                    .size(11.0)
+                    .color(theme.text_dim),
+            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(code)
+                        .font(theme::mono_font(20.0))
+                        .strong()
+                        .color(theme.accent_text),
+                );
+                ui.add_space(6.0);
+                if style::small_button(ui, "Copy code", theme, true).clicked() {
+                    ui.ctx().copy_text(code.clone());
+                }
+            });
+        }
+
+        if let Some(err) = &signin.error {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(egui::RichText::new(err).size(11.0).color(theme.red))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new("Run this in a terminal: kilo account login --device")
+                    .font(theme::mono_font(10.5))
+                    .color(theme.text_faint),
+            );
+        }
+
+        if let Some(open_err) = &signin.browser_error {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("Could not open browser — copy the link instead.")
+                    .size(11.0)
+                    .color(theme.red),
+            );
+            if !open_err.trim().is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(open_err)
+                            .size(10.0)
+                            .color(theme.text_faint),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            }
+        }
+
+        if let Some(url) = &signin.url {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("Paste the code yourself at: {url}"))
+                        .font(theme::mono_font(10.5))
+                        .color(theme.text_dim),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        }
+
+        let can_open = signin.url.is_some() && signin.is_waiting();
+        if can_open {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if crate::ui::primary_button(ui, "Open browser & sign in", None, theme).clicked() {
+                    if let Some(code) = &signin.code {
+                        ui.ctx().copy_text(code.clone());
+                    }
+                    if let Some(url) = &signin.url {
+                        actions.push(AgentAction::OpenSignInUrl(url.clone()));
+                    }
+                }
+                if let Some(url) = &signin.url {
+                    if style::small_button(ui, "Copy link", theme, true).clicked() {
+                        ui.ctx().copy_text(url.clone());
+                    }
+                }
+            });
+        } else if let Some(url) = &signin.url {
+            // Failed or timed out but the challenge is still on screen.
+            ui.add_space(8.0);
+            if style::small_button(ui, "Copy link", theme, true).clicked() {
+                ui.ctx().copy_text(url.clone());
+            }
+        }
+
+        if signin.is_waiting() && signin.code.is_some() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                small_spinner(ui, theme, theme.accent);
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("Waiting for you to approve in your browser…")
+                        .size(11.0)
+                        .color(theme.text_dim),
+                );
+            });
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if signin.has_failed() {
+                if style::small_button(ui, "Try again", theme, true).clicked() {
+                    actions.push(AgentAction::SignIn);
+                }
+            }
+            if signin.is_waiting() {
+                if style::small_button(ui, "Cancel", theme, true).clicked() {
+                    actions.push(AgentAction::CancelSignIn);
+                }
+            } else if signin.has_failed() {
+                if style::small_button(ui, "Dismiss", theme, true).clicked() {
+                    actions.push(AgentAction::CancelSignIn);
+                }
+            }
+        });
+    });
+}
+
+fn signout_card(
+    ui: &mut Ui,
+    data: &AgentData,
+    theme: &Theme,
+    width: f32,
+    actions: &mut Vec<AgentAction>,
+) {
+    card_frame(ui, theme, width, |ui| {
+        ui.horizontal(|ui| {
+            icons::show(ui, Icon::Warning, 14.0, theme.yellow);
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(if data.signout_pending {
+                    "Signing out of Kilo Code…"
+                } else {
+                    "Could not sign out of Kilo Code"
+                })
+                .size(12.5)
+                .strong()
+                .color(theme.text),
+            );
+        });
+        if let Some(err) = &data.signout_error {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(egui::RichText::new(err).size(11.0).color(theme.red))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(
+                    "Retry uses the Kilo server again. Sign out (force) runs `kilo account logout`; Restart Kilo reconnects the kernel.",
+                )
+                .size(10.5)
+                .color(theme.text_faint),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if style::small_button(ui, "Retry", theme, true).clicked() {
+                    actions.push(AgentAction::RetrySignOut);
+                }
+                if style::small_button(ui, "Sign out (force)", theme, true).clicked() {
+                    actions.push(AgentAction::ForceSignOut);
+                }
+                if style::small_button(ui, "Restart Kilo", theme, true).clicked() {
+                    actions.push(AgentAction::Restart);
+                }
+            });
+        } else if data.signout_pending {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                small_spinner(ui, theme, theme.accent);
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("Asking the Kilo server to clear the account…")
+                        .size(11.0)
+                        .color(theme.text_dim),
+                );
+            });
+        }
+    });
 }
 
 /// The kernel never arrived: what happened, and the one button that retries.
@@ -1777,5 +2030,97 @@ mod tests {
     fn tool_names_read_like_sentences() {
         assert_eq!(upper_first("edit"), "Edit");
         assert_eq!(upper_first(""), "");
+    }
+
+    fn popup_test_data() -> AgentData {
+        let server: Vec<SessionInfo> = serde_json::from_value(serde_json::json!([
+            {"id": "ses_a", "title": "Fix parser bug", "time": {"created": 1u64, "updated": 1798444200000u64}},
+            {"id": "ses_b", "title": "Draft release notes", "time": {"created": 1u64, "updated": 1798443600000u64}},
+        ]))
+        .unwrap();
+        let mut store = crate::agent::sessions::SessionStore::new();
+        store.upsert_server(&server, "C:/work/app", 1798444300000);
+        let msg = |text: &str| -> Message {
+            serde_json::from_value(serde_json::json!({
+                "info": {"role": "user"},
+                "parts": [{"type": "text", "text": text}],
+            }))
+            .unwrap()
+        };
+        store.sync_messages(
+            "ses_a",
+            &[msg("Why does the tokenizer choke on tabs?")],
+            None,
+            1,
+        );
+        store.sync_messages("ses_b", &[msg("Write the v0.1.28 changelog")], None, 2);
+        AgentData {
+            sessions: server,
+            active: Some("ses_a".into()),
+            store,
+            ..AgentData::default()
+        }
+    }
+
+    #[test]
+    fn chats_popup_opens_and_closes_with_search_focus() {
+        let mut ui = AgentUi::new();
+        assert!(!ui.chats_popup_open);
+        ui.toggle_chats_popup();
+        assert!(ui.chats_popup_open && ui.chats_focus_search);
+        ui.chats_focus_search = false;
+        ui.chats_search = "tokenizer".into();
+        ui.toggle_chats_popup();
+        assert!(!ui.chats_popup_open);
+        assert!(!ui.chats_focus_search);
+        ui.chats_popup_open = true;
+        ui.close_chats_popup();
+        assert!(!ui.chats_popup_open);
+    }
+
+    #[test]
+    fn chats_popup_search_filters_titles_and_message_content() {
+        let data = popup_test_data();
+        let mut ui = AgentUi::new();
+        assert_eq!(ui.chat_items(&data).len(), 2);
+        ui.chats_search = "release".into();
+        let by_title = ui.chat_items(&data);
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].id, "ses_b");
+        ui.chats_search = "tokenizer".into();
+        let by_content = ui.chat_items(&data);
+        assert_eq!(by_content.len(), 1);
+        assert_eq!(by_content[0].id, "ses_a");
+        ui.chats_search = "no such words".into();
+        assert!(ui.chat_items(&data).is_empty());
+        ui.chats_search.clear();
+        assert_eq!(ui.chat_items(&data).len(), 2);
+    }
+
+    #[test]
+    fn templates_popup_search_filters_names_and_bodies() {
+        let mut ui = AgentUi::new();
+        ui.templates = vec![
+            crate::config::PromptTemplate {
+                name: "Review diff".into(),
+                prompt: "Review the diff for bugs".into(),
+            },
+            crate::config::PromptTemplate {
+                name: "Write tests".into(),
+                prompt: "Add unit tests covering the new behavior".into(),
+            },
+        ];
+        assert_eq!(ui.template_matches().len(), 2);
+        ui.templates_search = "diff".into();
+        assert_eq!(ui.template_matches().len(), 1);
+        assert_eq!(ui.template_matches()[0].name, "Review diff");
+        ui.templates_search = "behavior".into();
+        assert_eq!(ui.template_matches()[0].name, "Write tests");
+        ui.templates_search = "missing".into();
+        assert!(ui.template_matches().is_empty());
+        ui.toggle_templates_popup();
+        assert!(ui.templates_popup_open && ui.templates_focus_search);
+        ui.close_templates_popup();
+        assert!(!ui.templates_popup_open && !ui.templates_focus_search);
     }
 }

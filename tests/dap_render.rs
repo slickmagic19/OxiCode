@@ -423,6 +423,9 @@ fn editor_style() -> EditorStyle {
         wrap: false,
         rainbow: false,
         sticky: 0,
+        whitespace: oxicode::config::WhitespaceMode::Off,
+        ruler: 0,
+        minimap: false,
         indent: None,
         problems: Vec::new(),
         breakpoints: vec![(1, true), (2, true), (4, false)],
@@ -534,7 +537,7 @@ fn gutter_click_reports_the_line_to_toggle_a_breakpoint() {
         selection_action: None,
         run_test: None,
         toggle_breakpoint: None,
-        ghost_done: false,
+        selection_anchor: None,
     };
     // Two frames first so the layout settles, then click in the gutter on the
     // breakpoint-dot column of the third text row (0-based line 2).

@@ -1,13 +1,117 @@
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// Where the in-app Kilo device sign-in is in its lifecycle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SignInPhase {
+    #[default]
+    Idle,
+    /// The login command was launched but has not printed the code yet.
+    Starting,
+    /// The code and verification URL were shown; polling for approval.
+    Waiting,
+    Succeeded,
+    Cancelled,
+    Failed,
+    TimedOut,
+}
+
 /// In-app Kilo account sign-in (device flow).
 #[derive(Clone, Debug, Default)]
 pub struct SignInState {
+    pub phase: SignInPhase,
     pub waiting: bool,
     pub url: Option<String>,
     pub code: Option<String>,
     pub error: Option<String>,
+    /// Set when the browser could not be launched, so the card can show the
+    /// URL and copy buttons prominently instead.
+    pub browser_error: Option<String>,
+}
+
+impl SignInState {
+    /// Idle → Starting: the user asked to sign in and the command is launching.
+    pub fn begin(&mut self) {
+        self.phase = SignInPhase::Starting;
+        self.waiting = true;
+        self.url = None;
+        self.code = None;
+        self.error = None;
+        self.browser_error = None;
+    }
+
+    /// Starting/Waiting → Waiting once the verification URL or code arrives.
+    /// Late events after a cancel or success are ignored.
+    pub fn challenge(&mut self, url: Option<String>, code: Option<String>) {
+        if !matches!(self.phase, SignInPhase::Starting | SignInPhase::Waiting) {
+            return;
+        }
+        if url.is_some() {
+            self.url = url;
+        }
+        if code.is_some() {
+            self.code = code;
+        }
+        if self.url.is_some() || self.code.is_some() {
+            self.phase = SignInPhase::Waiting;
+        }
+        self.waiting = true;
+        self.error = None;
+    }
+
+    pub fn succeed(&mut self) {
+        self.phase = SignInPhase::Succeeded;
+        self.waiting = false;
+        self.error = None;
+        self.browser_error = None;
+    }
+
+    pub fn fail(&mut self, message: impl Into<String>) {
+        if matches!(self.phase, SignInPhase::Cancelled | SignInPhase::Succeeded) {
+            return;
+        }
+        self.phase = SignInPhase::Failed;
+        self.waiting = false;
+        self.error = Some(message.into());
+    }
+
+    pub fn timeout(&mut self, message: impl Into<String>) {
+        if matches!(self.phase, SignInPhase::Cancelled | SignInPhase::Succeeded) {
+            return;
+        }
+        self.phase = SignInPhase::TimedOut;
+        self.waiting = false;
+        self.error = Some(message.into());
+    }
+
+    pub fn cancel(&mut self) {
+        self.phase = SignInPhase::Cancelled;
+        self.waiting = false;
+        self.error = None;
+        self.browser_error = None;
+    }
+
+    pub fn is_starting(&self) -> bool {
+        self.phase == SignInPhase::Starting
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        matches!(self.phase, SignInPhase::Starting | SignInPhase::Waiting)
+    }
+
+    pub fn is_open(&self) -> bool {
+        matches!(
+            self.phase,
+            SignInPhase::Starting
+                | SignInPhase::Waiting
+                | SignInPhase::Failed
+                | SignInPhase::TimedOut
+        )
+    }
+
+    pub fn has_failed(&self) -> bool {
+        matches!(self.phase, SignInPhase::Failed | SignInPhase::TimedOut)
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -722,5 +826,73 @@ world"
         .unwrap();
         assert!(msg.is_assistant());
         assert_eq!(msg.plain_text(), "hi");
+    }
+
+    #[test]
+    fn sign_in_state_runs_through_its_phases() {
+        let mut state = SignInState::default();
+        assert_eq!(state.phase, SignInPhase::Idle);
+        assert!(!state.is_open());
+
+        state.begin();
+        assert_eq!(state.phase, SignInPhase::Starting);
+        assert!(state.is_waiting());
+
+        state.challenge(
+            Some("https://uts.kiloapps.io/device".into()),
+            Some("DVTT-RMMK".into()),
+        );
+        assert_eq!(state.phase, SignInPhase::Waiting);
+        assert!(state.is_open());
+        assert_eq!(state.url.as_deref(), Some("https://uts.kiloapps.io/device"));
+        assert_eq!(state.code.as_deref(), Some("DVTT-RMMK"));
+
+        state.succeed();
+        assert_eq!(state.phase, SignInPhase::Succeeded);
+        assert!(!state.waiting);
+        assert!(!state.is_open());
+    }
+
+    #[test]
+    fn sign_in_failure_cancel_and_timeout_are_distinct() {
+        let mut failed = SignInState::default();
+        failed.begin();
+        failed.challenge(None, Some("ABCD-EFGH".into()));
+        failed.fail("device code expired");
+        assert_eq!(failed.phase, SignInPhase::Failed);
+        assert_eq!(failed.error.as_deref(), Some("device code expired"));
+        assert!(failed.has_failed());
+        assert!(!failed.waiting);
+
+        let mut timed_out = SignInState::default();
+        timed_out.begin();
+        timed_out.timeout("Sign-in timed out");
+        assert_eq!(timed_out.phase, SignInPhase::TimedOut);
+        assert!(timed_out.has_failed());
+        assert_eq!(timed_out.error.as_deref(), Some("Sign-in timed out"));
+
+        let mut cancelled = SignInState::default();
+        cancelled.begin();
+        cancelled.challenge(Some("https://example.com".into()), Some("CODE".into()));
+        cancelled.cancel();
+        assert_eq!(cancelled.phase, SignInPhase::Cancelled);
+        assert!(!cancelled.is_open());
+        assert!(cancelled.error.is_none());
+    }
+
+    #[test]
+    fn late_sign_in_events_cannot_reopen_a_closed_flow() {
+        let mut state = SignInState::default();
+        state.begin();
+        state.cancel();
+        state.challenge(Some("https://example.com".into()), Some("LATE".into()));
+        assert_eq!(state.phase, SignInPhase::Cancelled);
+        assert!(state.code.is_none());
+
+        let mut done = SignInState::default();
+        done.begin();
+        done.succeed();
+        done.fail("too late");
+        assert_eq!(done.phase, SignInPhase::Succeeded);
     }
 }

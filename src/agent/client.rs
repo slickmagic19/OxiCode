@@ -242,8 +242,13 @@ impl KiloClient {
     }
 
     pub fn sign_out(&self) -> Result<(), String> {
-        self.request("DELETE", "/provider/kilo/oauth", None)
-            .map(|_| ())
+        let value = self
+            .request("DELETE", "/auth/kilo", None)
+            .map_err(|e| map_sign_out_error(&e))?;
+        if value.as_bool() == Some(false) {
+            return Err(map_sign_out_error("HTTP 200 returned false"));
+        }
+        Ok(())
     }
 
     pub fn models(&self) -> Result<Vec<ModelRef>, String> {
@@ -320,7 +325,8 @@ impl KiloClient {
     }
 
     /// Synchronous prompt: blocks until the run finishes and returns the
-    /// assistant message. Used for short one-shot requests such as ghost text.
+    /// assistant message. Used for short one-shot requests such as commit
+    /// messages and inline AI edits.
     pub fn prompt_sync(&self, id: &str, payload: &Value) -> Result<Value, String> {
         self.request("POST", &format!("/session/{id}/message"), Some(payload))
     }
@@ -354,6 +360,90 @@ impl KiloClient {
     }
 }
 
+/// Turn a raw sign-out failure into a message that says what went wrong and
+/// what the person can try, while keeping the concrete error visible.
+pub fn map_sign_out_error(raw: &str) -> String {
+    let text = raw.trim();
+    if text.contains("HTTP 404") {
+        format!(
+            "This Kilo server does not support sign-out (DELETE /auth/kilo returned 404). Update the Kilo Code CLI, or run `kilo account logout` in a terminal. Details: {text}"
+        )
+    } else if text.contains("HTTP 401") || text.contains("HTTP 403") {
+        format!(
+            "Kilo refused the sign-out request ({text}). Switch the Kilo server's mode off, or run `kilo account logout` in a terminal."
+        )
+    } else if text.contains("HTTP 200 returned false")
+        || text.to_lowercase().contains("not signed in")
+    {
+        "Kilo reported no signed-in account to clear. Restart Kilo, then try signing out again."
+            .to_string()
+    } else if text.contains("HTTP 5") {
+        format!("The Kilo server failed while signing out ({text}). Restart Kilo, then try again.")
+    } else if text.contains("failed:") || text.contains("error sending request") {
+        format!(
+            "Could not reach the Kilo server to sign out ({text}). Restart Kilo, then try again."
+        )
+    } else {
+        format!("Could not sign out of Kilo Code: {text}")
+    }
+}
+
+/// One-shot prompt against the running Kilo kernel: opens a throwaway
+/// session, waits for the reply text and deletes the session. Used for short
+/// helpers like commit messages and pull request drafts; call it from a
+/// background thread, never from the UI thread.
+pub fn one_shot(
+    prompt: &str,
+    model: Option<&crate::config::ModelChoice>,
+) -> Result<String, String> {
+    let base = crate::agent::endpoint::kilo_base().ok_or_else(|| {
+        "Kilo is not connected. Sign in from the agent panel, then try again.".to_string()
+    })?;
+    let client = KiloClient::new(base, auth_from_env());
+    let session = client
+        .create_session(Some("OxiCode helper"))
+        .map_err(sign_in_hint)?;
+    let result = (|| {
+        let mut payload = json!({
+            "parts": [{ "type": "text", "text": prompt }],
+        });
+        if let Some(model) = model {
+            if !model.provider_id.is_empty() && !model.model_id.is_empty() {
+                payload["model"] = json!({
+                    "providerID": model.provider_id,
+                    "modelID": model.model_id,
+                });
+            }
+        }
+        let reply = client
+            .prompt_sync(&session.id, &payload)
+            .map_err(sign_in_hint)?;
+        let text = crate::agent::endpoint::extract_reply_text(&reply);
+        if text.trim().is_empty() {
+            return Err("The model returned an empty reply. Try again.".to_string());
+        }
+        Ok(text)
+    })();
+    let _ = client.delete_session(&session.id);
+    result
+}
+
+fn sign_in_hint(err: String) -> String {
+    let lower = err.to_lowercase();
+    if lower.contains("http 401")
+        || lower.contains("unauthor")
+        || lower.contains("sign in")
+        || lower.contains("not signed")
+        || lower.contains("not connected")
+        || lower.contains("auth")
+    {
+        return format!(
+            "Not signed in to Kilo. Sign in from the agent panel, then try again. ({err})"
+        );
+    }
+    err
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,5 +471,60 @@ mod tests {
         assert_eq!(b64(b"fo"), "Zm8=");
         assert_eq!(b64(b"foo"), "Zm9v");
         assert_eq!(b64(b"kilo:secret"), "a2lsbzpzZWNyZXQ=");
+    }
+
+    #[test]
+    fn sign_out_deletes_the_auth_entry_not_the_enrollment() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntrue",
+            );
+            request
+        });
+        let client = KiloClient::new(format!("http://{addr}"), None);
+        assert!(client.sign_out().is_ok(), "HTTP 200 true signs out");
+        let request = server.join().expect("server");
+        let first = request.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("DELETE /auth/kilo"),
+            "sign-out must call DELETE /auth/kilo, got: {first}"
+        );
+    }
+
+    #[test]
+    fn sign_out_maps_404_to_a_clear_endpoint_hint() {
+        let msg = map_sign_out_error("DELETE /auth/kilo → HTTP 404 Not Found");
+        assert!(msg.contains("does not support sign-out"));
+        assert!(msg.contains("kilo account logout"));
+        assert!(msg.contains("HTTP 404"), "keeps the concrete error");
+    }
+
+    #[test]
+    fn sign_out_maps_unreachable_server_to_restart_hint() {
+        let msg = map_sign_out_error("DELETE /auth/kilo failed: error sending request");
+        assert!(msg.contains("Could not reach the Kilo server"));
+        assert!(msg.contains("Restart Kilo"));
+        assert!(msg.contains("error sending request"));
+    }
+
+    #[test]
+    fn sign_out_maps_false_result_to_restart_hint() {
+        let msg = map_sign_out_error("HTTP 200 returned false");
+        assert!(msg.contains("no signed-in account"));
+        assert!(msg.contains("Restart Kilo"));
+    }
+
+    #[test]
+    fn sign_out_mapping_keeps_unknown_errors_verbatim() {
+        let msg = map_sign_out_error("some unexpected failure");
+        assert!(msg.starts_with("Could not sign out of Kilo Code:"));
+        assert!(msg.contains("some unexpected failure"));
     }
 }

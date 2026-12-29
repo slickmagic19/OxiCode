@@ -110,10 +110,14 @@ pub struct OxiApp {
     snippet_palette: crate::snippets::SnippetPaletteState,
     /// Side-by-side Markdown preview beside the focused editor (Ctrl+K V).
     preview: crate::ui::preview_view::PreviewState,
-    /// Inline AI ghost-text completion: debounce, worker and cancellation.
-    ghost: crate::completion::GhostController,
-    /// Set by Suggest Completion so the next editor frame asks manually.
-    ghost_manual: bool,
+    /// Inline AI edit ("Edit with AI…") and AI diagnostic fix popup.
+    ai_edit: crate::ai_edit::AiEdit,
+    /// Open-file index the current AI edit applies to.
+    ai_edit_idx: Option<usize>,
+    /// Selection anchor reported by the focused editor for popup placement.
+    editor_anchor: Option<egui::Rect>,
+    /// Diagnostic whose LSP quick fix was requested by "Fix this diagnostic".
+    lsp_fix_problem: Option<crate::diagnostics::Diagnostic>,
     settings_open: bool,
     settings_page: settings_view::Page,
     /// The HTTP client, open over the editor area like Thunder Client's panel.
@@ -159,7 +163,7 @@ pub struct OxiApp {
     test_last_target: Option<TestTarget>,
     window_focused: bool,
     attention: bool,
-    closed_tabs: Vec<(std::path::PathBuf, crate::editor::Pos)>,
+    closed_tabs: editor_view::ClosedTabs,
     last_watch: Instant,
     last_recovery: Instant,
     pending_recovery: Vec<(std::path::PathBuf, String)>,
@@ -268,6 +272,12 @@ enum JobResult {
     Index(Vec<String>),
     Search(Vec<SearchHit>),
     Symbols(PathBuf, crate::symbols::SymbolIndex),
+    /// Result of checking whether the pushed branch already has a pull request.
+    GitPrChecked(Result<Option<crate::git::GhPrInfo>, String>),
+    /// Result of the Open Pull Requests command's `gh pr view` lookup.
+    GitOpenPr(Result<Option<crate::git::GhPrInfo>, String>),
+    /// Result of `gh pr create` from the Push & Open PR dialog.
+    GitPrCreated(Result<String, String>),
 }
 
 use crate::ui::sidebar::{self, View as SidebarView};
@@ -628,11 +638,19 @@ struct Toast {
     text: String,
     error: bool,
     at: Instant,
+    /// When set, the toast text is a link that opens this URL.
+    url: Option<String>,
 }
 
 impl Toast {
     fn ttl(&self) -> Duration {
-        Duration::from_secs(if self.error { 8 } else { 4 })
+        Duration::from_secs(if self.url.is_some() {
+            12
+        } else if self.error {
+            8
+        } else {
+            4
+        })
     }
 }
 
@@ -722,6 +740,7 @@ impl OxiApp {
         }
         theme::set_accent(settings.accent());
         theme::set_mode(settings.mode());
+        crate::theme_import::apply_choice(settings.custom_theme());
         theme::apply_style(&cc.egui_ctx, settings.mono_size, settings.ui_scale);
         crate::clipboard::watch_paste(cc.egui_ctx.clone());
         crate::agent::kilo::cleanup_recorded_servers();
@@ -828,8 +847,10 @@ impl OxiApp {
             file_history: crate::ui::history_view::HistoryState::default(),
             snippet_palette: crate::snippets::SnippetPaletteState::default(),
             preview: crate::ui::preview_view::PreviewState::default(),
-            ghost: crate::completion::GhostController::new(app_dir.clone()),
-            ghost_manual: false,
+            ai_edit: crate::ai_edit::AiEdit::new(app_dir.clone()),
+            ai_edit_idx: None,
+            editor_anchor: None,
+            lsp_fix_problem: None,
             settings_open: false,
             api_open: false,
             api: crate::api::Api::new(crate::api::store_path(None)),
@@ -867,7 +888,7 @@ impl OxiApp {
             test_last_target: None,
             window_focused: true,
             attention: false,
-            closed_tabs: Vec::new(),
+            closed_tabs: editor_view::ClosedTabs::default(),
             last_watch: Instant::now(),
             last_recovery: Instant::now(),
             pending_recovery,
@@ -953,9 +974,9 @@ impl OxiApp {
                             .as_deref()
                             .is_some_and(|folder| std::path::Path::new(folder) == ws.as_path())
                     };
-                let (files, active, cursor, split_open, split_file) =
+                let (files, active, cursor, split_open, split_file, pinned) =
                     if fresh || !app.settings.restore_session {
-                        (Vec::new(), None, None, false, None)
+                        (Vec::new(), None, None, false, None, Vec::new())
                     } else if session_matches {
                         (
                             session.open_files.clone(),
@@ -963,6 +984,7 @@ impl OxiApp {
                             session.cursor,
                             session.split_open,
                             session.split_file.clone(),
+                            session.pinned_tabs.clone(),
                         )
                     } else {
                         (
@@ -971,15 +993,23 @@ impl OxiApp {
                             None,
                             app.settings.split_open,
                             app.settings.split_file.clone(),
+                            Vec::new(),
                         )
                     };
                 for rel in files {
                     if let Some(path) = app.resolve_workspace_path(&rel) {
                         if path.is_file() {
                             app.open_file(path, None, None);
+                            if pinned.contains(&rel) {
+                                if let Some(idx) = app.active {
+                                    app.open[idx].pinned = true;
+                                    app.open[idx].preview = false;
+                                }
+                            }
                         }
                     }
                 }
+                editor_view::sort_pins(&mut app.open, &mut app.active);
                 if let Some(rel) = active {
                     if let Some(path) = app.resolve_workspace_path(&rel) {
                         if let Some(i) = app
@@ -1028,6 +1058,19 @@ impl OxiApp {
                 "Word wrap on"
             } else {
                 "Word wrap off"
+            },
+            false,
+        );
+    }
+
+    fn toggle_minimap(&mut self) {
+        self.settings.minimap = !self.settings.minimap;
+        self.save_user_settings();
+        self.toast(
+            if self.settings.minimap {
+                "Minimap on"
+            } else {
+                "Minimap off"
             },
             false,
         );
@@ -1332,6 +1375,128 @@ impl OxiApp {
         }
     }
 
+    /// Show the terminal panel on the edge Settings chose: below the editor
+    /// or docked to its right, resizing like the bottom panel either way.
+    fn show_terminal_panel(&mut self, ui: &mut Ui) {
+        let right = self
+            .settings
+            .terminal_position
+            .eq_ignore_ascii_case("right");
+        self.terminal.dock_right = right;
+        self.terminal.integration = self.settings.terminal_integration;
+        crate::terminal::set_integration_enabled(self.settings.terminal_integration);
+        self.terminal.shell = self.settings.terminal_shell.clone();
+        let frame = Frame::new()
+            .fill(theme::active().panel)
+            .inner_margin(Margin::ZERO);
+        let resp = if right {
+            let width = crate::ui::terminal_view::right_dock_width(
+                ui.available_width(),
+                self.terminal.side_width(),
+            );
+            self.terminal.width = width;
+            egui::Panel::right("terminal-shell")
+                .resizable(false)
+                .default_size(width)
+                .min_size(width)
+                .max_size(width)
+                .frame(frame)
+                .show(ui, |ui| self.terminal_panel_ui(ui))
+        } else {
+            let term_h = crate::ui::terminal_view::bottom_dock_height(
+                ui.available_height(),
+                self.terminal.height,
+            );
+            self.terminal.height = term_h;
+            egui::Panel::bottom("terminal-shell")
+                .resizable(false)
+                .default_size(term_h)
+                .min_size(term_h)
+                .max_size(term_h)
+                .frame(frame)
+                .show(ui, |ui| self.terminal_panel_ui(ui))
+        };
+        self.last_terminal_rect = resp.response.rect;
+        self.settings.terminal_height = self.terminal.height;
+        self.settings.terminal_visible = self.terminal.visible;
+    }
+
+    fn terminal_panel_ui(&mut self, ui: &mut Ui) {
+        let outcome = crate::ui::terminal_view::show(ui, &mut self.terminal, theme::active());
+        if outcome.split_toggle {
+            let cwd = self
+                .workspace
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            self.terminal.toggle_split(&cwd);
+        }
+        if outcome.clear {
+            self.terminal.clear_active();
+        }
+        if let Some(target) = outcome.open_link {
+            let mut bases = Vec::new();
+            if let Some(term) = self.terminal.active_term() {
+                bases.push(term.cwd.clone());
+            }
+            if let Some(ws) = self.workspace.clone() {
+                bases.push(ws);
+            }
+            self.open_link_target(&target, &bases);
+        }
+        if let Some(idx) = outcome.select_tab {
+            self.terminal.select(idx);
+        }
+        if let Some(idx) = outcome.close_tab {
+            self.terminal.close_tab(idx);
+        }
+        if outcome.new_tab {
+            let cwd = self.workspace_cwd();
+            self.terminal.new_tab(&cwd);
+        }
+        if outcome.run_task {
+            self.open_task_palette();
+        }
+        if outcome.show_problems {
+            self.problems_open = true;
+            self.diag_pending = true;
+        }
+        if outcome.run_last {
+            self.terminal.reset_prompt_jump();
+            self.terminal.run_last();
+        }
+        if outcome.toggle_size {
+            if self.terminal.dock_right {
+                self.terminal.width = if self.terminal.width > 560.0 {
+                    420.0
+                } else {
+                    640.0
+                };
+            } else {
+                self.terminal.height = if self.terminal.height > 300.0 {
+                    200.0
+                } else {
+                    380.0
+                };
+                self.settings.terminal_height = self.terminal.height;
+            }
+        }
+        if outcome.resize_delta.abs() > f32::EPSILON {
+            self.terminal.height =
+                (self.terminal.height + outcome.resize_delta).clamp(150.0, 420.0);
+            self.settings.terminal_height = self.terminal.height;
+        }
+        if outcome.restart {
+            let cwd = self
+                .workspace
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            self.terminal.restart(&cwd);
+        }
+        if outcome.close {
+            self.terminal.close();
+        }
+    }
+
     fn toggle_terminal(&mut self) {
         if self.terminal.visible {
             self.terminal.close();
@@ -1373,6 +1538,154 @@ impl OxiApp {
         self.open_file(path, None, None);
     }
 
+    /// Open the user's `settings.json` in an editor tab, writing the current
+    /// settings to it first when the file does not exist yet.
+    fn open_settings_json(&mut self) {
+        let path = crate::workspace_settings::user_settings_path();
+        if !path.is_file() {
+            self.save_user_settings();
+        }
+        if !path.is_file() {
+            let _ = crate::workspace_settings::write_settings_file(&path, &self.user_settings);
+        }
+        self.settings_open = false;
+        self.open_file(path, None, None);
+    }
+
+    /// Open the workspace's `.oxicode/settings.json` in an editor tab,
+    /// creating it with `{}` when it is missing.
+    fn open_workspace_settings_json(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            self.toast("Open a folder first to add workspace settings", true);
+            return;
+        };
+        let path = crate::workspace_settings::workspace_settings_path(&root);
+        if let Err(e) = crate::workspace_settings::ensure_workspace_settings_file(&path) {
+            self.toast(format!("Could not create workspace settings: {e}"), true);
+            return;
+        }
+        self.settings_open = false;
+        self.open_file(path, None, None);
+    }
+
+    /// After an editor save, reload live settings when the saved file was
+    /// `settings.json` or a workspace's `.oxicode/settings.json`. Invalid
+    /// JSON keeps the last good settings and reports where parsing failed.
+    fn reload_saved_settings_file(&mut self, path: &Path, text: &str) {
+        if crate::workspace_settings::is_user_settings_path(path) {
+            match crate::workspace_settings::parse_settings(text) {
+                Ok(parsed) => {
+                    self.user_settings = parsed;
+                    self.refresh_settings();
+                    self.apply_reloaded_settings();
+                    self.toast("Settings reloaded", false);
+                }
+                Err(err) => self.toast(
+                    format!(
+                        "{} — keeping last good settings",
+                        err.describe("settings.json")
+                    ),
+                    true,
+                ),
+            }
+        } else if crate::workspace_settings::is_workspace_settings_path(path, &self.roots()) {
+            match crate::workspace_settings::validate_workspace_json(text) {
+                Ok(_) => {
+                    self.workspace_settings = WorkspaceSettings::load(self.workspace.as_deref());
+                    self.refresh_settings();
+                    self.apply_reloaded_settings();
+                    self.toast("Workspace settings reloaded", false);
+                }
+                Err(err) => self.toast(
+                    format!(
+                        "{} — keeping last good settings",
+                        err.describe(".oxicode/settings.json")
+                    ),
+                    true,
+                ),
+            }
+        }
+    }
+
+    fn apply_reloaded_settings(&mut self) {
+        crate::theme::set_accent(self.settings.accent());
+        crate::theme::set_mode(self.settings.mode());
+        crate::config::set_file_associations(&self.settings.file_associations);
+        self.index.clear();
+        self.index_pending = false;
+        self.ws_symbols_pending = false;
+        self.symbol_index_root = None;
+        if self.workspace.is_some() {
+            self.tree.invalidate();
+            self.ensure_index();
+            self.ensure_workspace_symbols();
+        }
+    }
+
+    /// Pick a VS Code theme JSON, copy it into the config themes folder and
+    /// switch to it at once.
+    fn import_theme_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import VS Code color theme")
+            .add_filter("VS Code theme", &["json", "jsonc"])
+            .pick_file()
+        else {
+            return;
+        };
+        match crate::theme_import::import_file(&crate::config::Settings::themes_dir(), &path) {
+            Ok(imported) => {
+                self.apply_user_theme(ctx, Some(&imported.key), None);
+                self.toast(format!("Imported theme “{}”", imported.name), false);
+            }
+            Err(err) => self.toast(format!("Theme import failed: {err}"), true),
+        }
+    }
+
+    /// Persist a colour-theme pick from the palette or the settings view and
+    /// repaint with it immediately.
+    fn apply_user_theme(
+        &mut self,
+        ctx: &egui::Context,
+        custom: Option<&str>,
+        mode: Option<crate::theme::Mode>,
+    ) {
+        if let Some(mode) = mode {
+            self.settings.set_mode(mode);
+            self.user_settings.set_mode(mode);
+        }
+        self.settings.set_custom_theme(custom);
+        self.user_settings.set_custom_theme(custom);
+        self.save_user_settings();
+        crate::theme::set_accent(self.settings.accent());
+        crate::theme::set_mode(self.settings.mode());
+        crate::theme_import::apply_choice(self.settings.custom_theme());
+        crate::theme::apply_style(ctx, self.settings.mono_size, self.settings.ui_scale);
+        self.saved_toast_at = Some(Instant::now());
+    }
+
+    fn select_theme(&mut self, choice: palette::ThemeChoice, ctx: &egui::Context) {
+        match choice {
+            palette::ThemeChoice::Builtin(mode) => {
+                self.apply_user_theme(ctx, None, Some(mode));
+                self.toast(format!("Color theme: {}", mode.label()), false);
+            }
+            palette::ThemeChoice::Imported(key) => {
+                let found =
+                    crate::theme_import::load_in(&crate::config::Settings::themes_dir(), &key);
+                match found {
+                    Some(imported) => {
+                        self.apply_user_theme(ctx, Some(&imported.key), None);
+                        self.toast(format!("Color theme: {}", imported.name), false);
+                    }
+                    None => self.toast(
+                        "That imported theme is no longer in the themes folder",
+                        true,
+                    ),
+                }
+            }
+        }
+    }
+
     /// Open the Run Task picker, rescanning the workspace for tasks.
     fn open_task_palette(&mut self) {
         let root = self.workspace.clone();
@@ -1408,8 +1721,13 @@ impl OxiApp {
             }
             _ => root,
         };
-        if self.terminal.open_task(&cwd, &task.label, &task.command) {
+        let reuse = self.settings.reuse_task_terminals;
+        if self
+            .terminal
+            .open_task_reuse(&cwd, &task.label, &task.command, reuse)
+        {
             self.settings.terminal_visible = true;
+            self.terminal.poll_tasks();
         } else {
             self.toast("Could not start a shell for the task", true);
         }
@@ -1691,9 +2009,20 @@ _Exported from OxiCode_
             text,
             error,
             at: Instant::now(),
+            url: None,
         });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
+        }
+    }
+
+    /// Toast whose text is a link: clicking it opens `url` in the browser.
+    fn toast_link(&mut self, text: impl Into<String>, url: impl Into<String>) {
+        self.toast(text, false);
+        if let Some(last) = self.toasts.last_mut() {
+            last.url = Some(url.into());
+            last.error = false;
+            last.at = Instant::now();
         }
     }
 
@@ -1864,6 +2193,9 @@ _Exported from OxiCode_
             root: root.clone(),
             kilo_bin: self.settings.kilo_bin.clone(),
             session: session.clone(),
+        });
+        self.agent_cmd.send(Cmd::ConfigureOllama {
+            base_url: self.settings.ollama_base_url.clone(),
         });
         self.load_workspace_settings(Some(root.as_path()));
         self.reload_agent();
@@ -2084,12 +2416,23 @@ _Exported from OxiCode_
         self.open_file_mode(path, line, col, false);
     }
 
+    /// Open a URL in the browser, showing a copyable fallback when the shell
+    /// cannot launch it.
+    fn open_external_link(&mut self, url: &str) {
+        if let Err(e) = crate::update::open_url(url) {
+            self.toast(
+                format!("Could not open browser — copy the link instead: {url} ({e})"),
+                true,
+            );
+        }
+    }
+
     /// Follow a clicked link: URLs go to the browser, files open in the editor
     /// at the referenced line.
     fn open_link_target(&mut self, target: &crate::links::LinkTarget, bases: &[PathBuf]) {
         let refs: Vec<&std::path::Path> = bases.iter().map(|p| p.as_path()).collect();
         match crate::links::resolve_target(target, &refs) {
-            crate::links::LinkAction::OpenUrl(url) => crate::update::open_url(&url),
+            crate::links::LinkAction::OpenUrl(url) => self.open_external_link(&url),
             crate::links::LinkAction::OpenFile { path, line, col } => {
                 if path.is_file() {
                     self.open_file(path, line, col);
@@ -2186,8 +2529,8 @@ _Exported from OxiCode_
     }
 
     /// Mount a file that has already been read into a new tab. Files past
-    /// the 500 KB highlight cap open as plain text so the highlighter, ghost
-    /// text and language-server document sync all stay off for them.
+    /// the 500 KB highlight cap open as plain text so the highlighter and
+    /// language-server document sync all stay off for them.
     fn open_text_tab(
         &mut self,
         path: PathBuf,
@@ -2209,7 +2552,7 @@ _Exported from OxiCode_
         if skip {
             buffer.lang = crate::lang::Lang::Plain;
             crate::logging::info(format!(
-                "Opened large file {} ({} KB): highlighting, ghost text and LSP off",
+                "Opened large file {} ({} KB): highlighting and LSP off",
                 path.display(),
                 text.len() / 1024
             ));
@@ -2473,6 +2816,13 @@ _Exported from OxiCode_
             .filter_map(|file| file.buffer.path.as_ref())
             .map(|path| self.rel_key(path))
             .collect();
+        session.pinned_tabs = self
+            .open
+            .iter()
+            .filter(|file| file.pinned)
+            .filter_map(|file| file.buffer.path.as_ref())
+            .map(|path| self.rel_key(path))
+            .collect();
         let active = self.active.and_then(|idx| self.open.get(idx));
         session.active_file = active
             .and_then(|file| file.buffer.path.as_ref())
@@ -2538,6 +2888,7 @@ _Exported from OxiCode_
                     }
                 }
                 self.toast(format!("Saved {name}"), false);
+                self.reload_saved_settings_file(&path, &saved_text);
                 self.tree.invalidate();
                 self.refresh_recovery();
                 self.diag_pending = true;
@@ -2712,18 +3063,105 @@ _Exported from OxiCode_
     }
 
     /// Ctrl+K W: clear every editor group, the way VS Code's close-all does.
+    /// Pinned tabs survive unless closed explicitly; the rest go onto the
+    /// reopen stack left-most last, so Ctrl+Shift+T brings them back in order.
     fn close_all_tabs(&mut self) {
-        if self.open.iter().any(|f| f.buffer.dirty) {
+        if self
+            .open
+            .iter()
+            .any(|f| editor_view::close_all_closes(f) && f.buffer.dirty)
+        {
             self.toast("Save your changes before closing all editors", true);
             return;
         }
-        self.open.clear();
-        self.active = None;
+        let mut i = self.open.len();
+        while i > 0 {
+            i -= 1;
+            if editor_view::close_all_closes(&self.open[i]) {
+                let removed = self.open.remove(i);
+                self.record_closed(&removed);
+                self.active = match self.active {
+                    Some(a) if a == i => {
+                        if self.open.is_empty() {
+                            None
+                        } else {
+                            Some(a.min(self.open.len() - 1))
+                        }
+                    }
+                    Some(a) if a > i => Some(a - 1),
+                    other => other,
+                };
+            }
+        }
         if let Some(pane) = self.second.as_mut() {
-            pane.open.clear();
-            pane.active = None;
+            let mut j = pane.open.len();
+            while j > 0 {
+                j -= 1;
+                if pane.open[j].pinned {
+                    continue;
+                }
+                pane.open.remove(j);
+                pane.active = match pane.active {
+                    Some(a) if a == j => {
+                        if pane.open.is_empty() {
+                            None
+                        } else {
+                            Some(a.min(pane.open.len() - 1))
+                        }
+                    }
+                    Some(a) if a > j => Some(a - 1),
+                    other => other,
+                };
+            }
         }
         self.remember_open_files();
+    }
+
+    /// Close every unpinned tab except the one at `keep` (tab context menu).
+    fn close_others(&mut self, keep: usize) {
+        if keep >= self.open.len() {
+            return;
+        }
+        let keep_path = self.open[keep].buffer.path.clone();
+        let mut i = self.open.len();
+        while i > 0 {
+            i -= 1;
+            if editor_view::close_others_keeps(&self.open, keep, i) {
+                continue;
+            }
+            self.request_close(i);
+        }
+        if let Some(pos) = keep_path.as_ref().and_then(|p| {
+            self.open
+                .iter()
+                .position(|f| f.buffer.path.as_deref() == Some(p.as_path()))
+        }) {
+            self.active = Some(pos);
+        } else if !self.open.is_empty() {
+            self.active = Some(keep.min(self.open.len() - 1));
+        } else {
+            self.active = None;
+        }
+    }
+
+    /// Pin or unpin the focused tab; pinned tabs sort to the left edge.
+    fn toggle_pin_active(&mut self) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        let pin = self.open.get(idx).is_some_and(|file| !file.pinned);
+        editor_view::set_pinned(&mut self.open, &mut self.active, idx, pin);
+        self.remember_open_files();
+    }
+
+    /// Move a closed tab onto the reopen stack unless it was only a preview.
+    fn record_closed(&mut self, removed: &OpenFile) {
+        if removed.preview {
+            return;
+        }
+        if let Some(closed) = editor_view::ClosedTab::from_tab(removed) {
+            self.closed_tabs.push(closed);
+        }
     }
 
     fn save_active(&mut self) {
@@ -2737,12 +3175,7 @@ _Exported from OxiCode_
             return;
         }
         let removed = self.open.remove(idx);
-        if let Some(path) = removed.buffer.path.clone() {
-            self.closed_tabs.push((path, removed.buffer.cursor));
-            if self.closed_tabs.len() > 24 {
-                self.closed_tabs.remove(0);
-            }
-        }
+        self.record_closed(&removed);
         self.active = match self.active {
             Some(a) if a == idx => {
                 if self.open.is_empty() {
@@ -2758,14 +3191,24 @@ _Exported from OxiCode_
     }
 
     fn reopen_closed(&mut self) {
-        if let Some((path, cursor)) = self.closed_tabs.pop() {
-            if path.exists() {
-                self.open_file(path, Some(cursor.line + 1), Some(cursor.col));
-            } else {
-                self.toast("That file no longer exists", true);
-            }
-        } else {
+        let Some(closed) = self.closed_tabs.pop() else {
             self.toast("No recently closed tabs", false);
+            return;
+        };
+        if !closed.path.exists() {
+            self.toast("That file no longer exists", true);
+            return;
+        }
+        self.open_file(
+            closed.path.clone(),
+            Some(closed.line + 1),
+            Some(closed.col + 1),
+        );
+        if let Some(idx) = self.active {
+            if self.open[idx].buffer.path.as_deref() == Some(closed.path.as_path()) {
+                self.open[idx].view.scroll_y = closed.scroll;
+                self.open[idx].preview = false;
+            }
         }
     }
 
@@ -2926,6 +3369,7 @@ _Exported from OxiCode_
     }
 
     fn poll_jobs(&mut self) {
+        self.git.poll_ai();
         while let Ok(job) = self.jobs_rx.try_recv() {
             match job {
                 JobResult::Index(mut files) => {
@@ -2944,100 +3388,208 @@ _Exported from OxiCode_
                         self.ws_symbols_pending = false;
                     }
                 }
+                JobResult::GitPrChecked(result) => self.pr_checked(result),
+                JobResult::GitOpenPr(result) => self.pr_open_result(result),
+                JobResult::GitPrCreated(result) => self.pr_created(result),
             }
         }
     }
 
-    /// Collect a finished completion request and paint it into the active
-    /// editor when it still lines up with the caret.
-    fn poll_ghost(&mut self, now: f64) {
-        if let Some((caret, text)) = self.ghost.poll(now) {
-            if let Some(idx) = self.active {
-                if let Some(file) = self.open.get_mut(idx) {
-                    if crate::completion::Caret::of(&file.buffer) == caret {
-                        file.view.ghost.show(text, caret);
-                    }
-                }
-            }
-        }
+    /// Check whether the branch that was just pushed already has a pull
+    /// request; a branch without one opens the draft dialog.
+    fn spawn_pr_check(&self, root: PathBuf) {
+        let tx = self.jobs_tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::git::gh_pr_for_branch(&root, None);
+            let _ = tx.send(JobResult::GitPrChecked(result));
+        });
     }
 
-    /// Per-frame ghost-text policy for the focused editor: track edits, ask
-    /// for a suggestion after a typing pause, and keep a wake-up scheduled so
-    /// the debounce fires without waiting for a mouse move.
-    fn ghost_frame(&mut self, ctx: &egui::Context, idx: usize, now: f64, manual: bool) {
-        self.ghost.sync(
-            self.settings.ghost_text_enabled,
-            self.settings.ghost_text_disabled_languages.clone(),
-        );
-        let (caret, lang, focused, context) = {
-            let Some(file) = self.open.get(idx) else {
-                return;
-            };
-            (
-                crate::completion::Caret::of(&file.buffer),
-                file.buffer.lang,
-                file.view.keyboard,
-                crate::completion::context_at(&file.buffer),
-            )
-        };
-        let changed = self.ghost.gate.observe(now, caret);
-        if !focused {
-            return;
-        }
-        let gate = &self.ghost.gate;
-        if !gate.allowed(lang) {
-            return;
-        }
-        let empty = self
-            .open
-            .get(idx)
-            .is_none_or(|f| f.buffer.text().trim().is_empty());
-        if empty {
-            return;
-        }
-        let model = self.settings.model.clone();
-        if manual {
-            self.ghost
-                .maybe_request(now, caret, lang, context, model, true);
-        } else if !changed {
-            self.ghost
-                .maybe_request(now, caret, lang, context, model, false);
-        }
-        if self.ghost.gate.in_flight.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        } else if !manual
-            && self.ghost.gate.shown.is_none()
-            && self.ghost.gate.dismissed_at != Some(caret)
-        {
-            let wait = self.ghost.gate.debounce - (now - self.ghost.gate.last_edit_at);
-            if wait > -0.5 {
-                ctx.request_repaint_after(Duration::from_secs_f64(wait.max(0.0) + 0.02));
+    fn pr_checked(&mut self, result: Result<Option<crate::git::GhPrInfo>, String>) {
+        match result {
+            Ok(None) => self.open_pr_dialog(),
+            Ok(Some(info)) => {
+                self.toast_link(
+                    format!("Pull request #{} is already open: {}", info.number, info.url),
+                    info.url.clone(),
+                );
             }
-        }
-    }
-
-    fn toggle_ghost_text(&mut self) {
-        self.settings.ghost_text_enabled = !self.settings.ghost_text_enabled;
-        if !self.settings.ghost_text_enabled {
-            if let Some(idx) = self.active {
-                let caret = crate::completion::Caret::of(&self.open[idx].buffer);
-                self.ghost.dismiss(caret);
-                self.open[idx].view.ghost.clear();
-            }
-        }
-        self.save_user_settings();
-        self.toast(
-            format!(
-                "Ghost-text completion {}",
-                if self.settings.ghost_text_enabled {
-                    "on"
+            Err(err) => {
+                if err == crate::git::GH_MISSING_HELP {
+                    self.toast(err, true);
                 } else {
-                    "off"
+                    self.toast(format!("Pushed, but could not check pull requests: {err}"), true);
                 }
+            }
+        }
+    }
+
+    fn pr_open_result(&mut self, result: Result<Option<crate::git::GhPrInfo>, String>) {
+        match result {
+            Ok(Some(info)) => {
+                let _ = crate::update::open_url(&info.url);
+                self.toast_link(
+                    format!("Opened pull request #{}: {}", info.number, info.url),
+                    info.url.clone(),
+                );
+            }
+            Ok(None) => self.toast(
+                "No pull request exists for this branch yet. Push & Open PR creates one.",
+                false,
             ),
-            false,
-        );
+            Err(err) => self.toast(err, true),
+        }
+    }
+
+    fn pr_created(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(url) => {
+                self.git.pr_dialog = None;
+                self.toast_link(format!("Pull request created: {url}"), url);
+            }
+            Err(err) => {
+                if let Some(dialog) = self.git.pr_dialog.as_mut() {
+                    dialog.creating = false;
+                    dialog.error = Some(err);
+                } else {
+                    self.toast(err, true);
+                }
+            }
+        }
+    }
+
+    /// Ask the assistant for a commit message from the staged (or working)
+    /// diff. The reply fills the message box for review; nothing is committed.
+    fn generate_commit_message(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            self.git.commit_ai = crate::ui::git_view::AiState::Error(
+                "Open a folder inside a git repository first.".into(),
+            );
+            return;
+        };
+        let status = crate::git::status(&root);
+        if !status.repo {
+            self.git.commit_ai = crate::ui::git_view::AiState::Error(
+                "This folder is not a git repository.".into(),
+            );
+            return;
+        }
+        match crate::git::commit_diff_text(&root) {
+            Ok(diff) => {
+                let files: Vec<String> = status
+                    .entries
+                    .iter()
+                    .map(|e| format!("{} ({})", e.path, e.label()))
+                    .collect();
+                let prompt = crate::git::build_commit_prompt(&status.branch, &files, &diff);
+                let model = self.settings.model.clone();
+                self.git
+                    .start_commit_message(
+                        std::sync::Arc::new(crate::ui::git_view::KiloAssistant { model }),
+                        prompt,
+                    );
+            }
+            Err(err) => {
+                self.git.commit_ai = crate::ui::git_view::AiState::Error(err);
+            }
+        }
+    }
+
+    /// Push the current branch and then check for an existing pull request.
+    fn push_branch(&mut self, offer_pr: bool) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        match crate::git::push(&root) {
+            Ok(msg) => {
+                self.toast(msg, false);
+                self.refresh_git();
+                if offer_pr {
+                    self.spawn_pr_check(root);
+                }
+            }
+            Err(err) => self.toast(err, true),
+        }
+    }
+
+    /// Open the Push & Open PR dialog with a fallback draft and start the AI
+    /// draft for the branch's commits and diff.
+    fn open_pr_dialog(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let branch = self.git.status.branch.clone();
+        if branch.is_empty() || branch == "HEAD" {
+            self.toast("Check out a branch first, then open a pull request.", true);
+            return;
+        }
+        let bases = crate::git::branches(&root).unwrap_or_default();
+        let base = crate::git::pr_base_default(&bases);
+        let commits = crate::git::branch_commits(&root, &base).unwrap_or_default();
+        let draft = crate::git::fallback_pr_draft(&branch, &commits);
+        self.git.open_pr_dialog(&branch, bases, draft);
+        let diff = crate::git::branch_diff_text(&root, &base).unwrap_or_default();
+        let prompt = crate::git::build_pr_prompt(&branch, &base, &commits, &diff);
+        let model = self.settings.model.clone();
+        self.git
+            .start_pr_draft(
+                std::sync::Arc::new(crate::ui::git_view::KiloAssistant { model }),
+                prompt,
+            );
+    }
+
+    /// Run `gh pr create` off the UI thread for the dialog's draft.
+    fn create_pull_request(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let Some(dialog) = self.git.pr_dialog.as_mut() else {
+            return;
+        };
+        if dialog.creating {
+            return;
+        }
+        let title = dialog.title.trim().to_string();
+        if title.is_empty() {
+            dialog.error = Some("Write a pull request title first.".into());
+            return;
+        }
+        dialog.creating = true;
+        dialog.error = None;
+        let base = dialog.base.clone();
+        let body = dialog.body.clone();
+        let branch = dialog.branch.clone();
+        let tx = self.jobs_tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::git::gh_pr_create(&root, &base, &title, &body, Some(&branch));
+            let _ = tx.send(JobResult::GitPrCreated(result));
+        });
+    }
+
+    /// Open the current branch's pull request in the browser, or report
+    /// gracefully that it has none.
+    fn open_pull_requests(&mut self) {
+        let Some(root) = self.workspace.clone() else {
+            self.toast("Open a folder inside a GitHub repository first.", true);
+            return;
+        };
+        let tx = self.jobs_tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::git::gh_pr_for_branch(&root, None);
+            let _ = tx.send(JobResult::GitOpenPr(result));
+        });
+    }
+
+    fn pr_modal(&mut self, ctx: &egui::Context) {
+        if self.git.pr_dialog.is_none() {
+            return;
+        }
+        let outcome = crate::ui::git_view::pr_dialog(ctx, &mut self.git, theme::active());
+        if outcome.create {
+            self.create_pull_request();
+        } else if outcome.close {
+            self.git.pr_dialog = None;
+        }
     }
 
     fn poll_agent(&mut self) {
@@ -3074,17 +3626,14 @@ _Exported from OxiCode_
                 Ev::Connected(ok) => self.agent.connected = ok,
                 Ev::Notice(text) => self.toast(text, false),
                 Ev::SignIn { url, code } => {
-                    self.agent.signin.waiting = true;
-                    self.agent.signin.error = None;
-                    if url.is_some() {
-                        self.agent.signin.url = url;
+                    if self.agent.signin.phase == crate::agent::types::SignInPhase::Idle {
+                        self.agent.signin.begin();
                     }
-                    if code.is_some() {
-                        self.agent.signin.code = code;
-                    }
+                    self.agent.signin.challenge(url, code);
                 }
                 Ev::SignedIn => {
-                    self.agent.signin = crate::agent::types::SignInState::default();
+                    self.agent.signin.succeed();
+                    self.agent.signout_error = None;
                     self.toast("Signed in to Kilo Code", false);
                     self.agent_cmd.send(Cmd::Refresh);
                 }
@@ -3092,10 +3641,29 @@ _Exported from OxiCode_
                     self.agent.profile = profile;
                 }
                 Ev::SignInFailed(text) => {
-                    self.agent.signin.waiting = false;
+                    self.agent.signin.fail(text.clone());
                     self.agent.installing = false;
-                    self.toast(text.clone(), true);
-                    self.agent.signin.error = Some(text);
+                    self.toast(text, true);
+                    self.agent_open = true;
+                }
+                Ev::SignInTimedOut(text) => {
+                    self.agent.signin.timeout(text.clone());
+                    self.agent.installing = false;
+                    self.toast(text, true);
+                    self.agent_open = true;
+                }
+                Ev::SignedOut => {
+                    self.agent.profile = None;
+                    self.agent.signout_error = None;
+                    self.agent.signout_pending = false;
+                    self.agent.signin = crate::agent::types::SignInState::default();
+                    self.toast("Signed out of Kilo Code", false);
+                }
+                Ev::SignOutFailed(text) => {
+                    self.agent.signout_pending = false;
+                    self.agent.signout_error = Some(text.clone());
+                    self.toast(text, true);
+                    self.agent_open = true;
                 }
                 Ev::Installing(active) => self.agent.installing = active,
                 Ev::Catalog { models, agents } => {
@@ -3525,9 +4093,6 @@ _Exported from OxiCode_
                     self.save_agent_store();
                     self.agent_cmd.send(Cmd::DeleteSession(id));
                 }
-                AgentAction::ToggleSessionSidebar => {
-                    self.agent_ui.sidebar_open = !self.agent_ui.sidebar_open;
-                }
                 AgentAction::ToggleSplit => {
                     if !self.agent_ui.split {
                         let active = self.agent.active.clone();
@@ -3545,7 +4110,6 @@ _Exported from OxiCode_
                         if let Some(second) = self.agent_ui.second.as_deref_mut() {
                             second.templates = templates;
                             second.mention_files = mention_files;
-                            second.sidebar_open = false;
                         }
                     } else {
                         self.agent_ui.toggle_split(None, None);
@@ -3586,6 +4150,8 @@ _Exported from OxiCode_
                 AgentAction::Restart => {
                     self.agent.status = crate::agent::AgentStatus::Starting;
                     self.agent.error = None;
+                    self.agent.signout_error = None;
+                    self.agent.signout_pending = false;
                     self.agent_cmd.send(Cmd::Restart);
                 }
                 AgentAction::AttachPaths(paths) => {
@@ -3865,10 +4431,29 @@ _Exported from OxiCode_
                     self.agent_ui.composer = text;
                     self.agent_ui.focus_composer = true;
                 }
-                AgentAction::SignIn => self.agent_cmd.send(Cmd::SignIn),
+                AgentAction::SignIn => {
+                    self.agent.signin.begin();
+                    self.agent.signout_error = None;
+                    self.agent.signout_pending = false;
+                    self.agent_cmd.send(Cmd::SignIn);
+                }
                 AgentAction::CancelSignIn => {
-                    self.agent.signin.waiting = false;
+                    self.agent.signin.cancel();
                     self.agent_cmd.send(Cmd::CancelSignIn);
+                }
+                AgentAction::OpenSignInUrl(url) => match crate::update::open_url(&url) {
+                    Ok(()) => self.agent.signin.browser_error = None,
+                    Err(e) => self.agent.signin.browser_error = Some(e),
+                },
+                AgentAction::RetrySignOut => {
+                    self.agent.signout_pending = true;
+                    self.agent.signout_error = None;
+                    self.agent_cmd.send(Cmd::SignOut);
+                }
+                AgentAction::ForceSignOut => {
+                    self.agent.signout_pending = true;
+                    self.agent.signout_error = None;
+                    self.agent_cmd.send(Cmd::ForceSignOut);
                 }
                 AgentAction::InstallKilo => self.agent_cmd.send(Cmd::InstallKilo),
                 AgentAction::RevertTurn(id) => match self.checkpoints.revert(id) {
@@ -4285,17 +4870,8 @@ _Exported from OxiCode_
         if consume("format_document") {
             self.format_active();
         }
-        if Self::consume_shortcut(ctx, egui::Key::Backslash, false, false, true) {
-            if let Some(idx) = self.active {
-                if let Some(file) = self.open.get_mut(idx) {
-                    file.view.ghost.clear();
-                }
-                let caret = crate::completion::Caret::of(&self.open[idx].buffer);
-                self.ghost.dismiss(caret);
-                self.ghost.gate.dismissed_at = None;
-                self.ghost.gate.last_caret = None;
-                self.ghost_manual = true;
-            }
+        if hit("edit_with_ai") {
+            self.begin_ai_edit();
         }
         if hit("workspace_symbols") {
             self.open_palette(PaletteMode::Workspace);
@@ -4321,6 +4897,9 @@ _Exported from OxiCode_
         }
         if hit("api_panel") {
             self.api_open = !self.api_open;
+        }
+        if hit("select_theme") {
+            self.open_palette(PaletteMode::Themes);
         }
         if hit("split_editor") {
             self.toggle_split();
@@ -4357,6 +4936,9 @@ _Exported from OxiCode_
         }
         if hit("reopen_closed") {
             self.reopen_closed();
+        }
+        if hit("pin_tab") {
+            self.toggle_pin_active();
         }
         if hit("save_all") {
             self.save_all();
@@ -4398,6 +4980,24 @@ _Exported from OxiCode_
         if hit("split_terminal") {
             self.toggle_terminal_split();
         }
+        if self.terminal.visible && self.terminal.input_focused {
+            if hit("prev_prompt") {
+                self.terminal
+                    .jump_prompt(crate::terminal::PromptStep::Previous);
+            }
+            if hit("next_prompt") {
+                self.terminal.jump_prompt(crate::terminal::PromptStep::Next);
+            }
+            if hit("run_last_command") {
+                self.terminal.reset_prompt_jump();
+                self.terminal.run_last();
+            }
+            if hit("copy_last_command_output") {
+                if let Some(text) = self.terminal.last_output() {
+                    ctx.copy_text(text);
+                }
+            }
+        }
         if hit("toggle_agent") {
             self.agent_open = !self.agent_open;
         }
@@ -4406,6 +5006,9 @@ _Exported from OxiCode_
         }
         if consume("word_wrap") {
             self.toggle_word_wrap();
+        }
+        if consume("toggle_minimap") {
+            self.toggle_minimap();
         }
         if hit("close_tab") && self.active.is_some() {
             if let Some(idx) = self.active {
@@ -5012,11 +5615,13 @@ _Exported from OxiCode_
                     ui.close();
                 }
                 if crate::ui::menu_item(ui, theme, "Documentation", "", true) {
-                    crate::update::open_url("https://github.com/slickmagic19/OxiCode#readme");
+                    let url = "https://github.com/slickmagic19/OxiCode#readme";
+                    self.open_external_link(url);
                     ui.close();
                 }
                 if crate::ui::menu_item(ui, theme, "Release Notes", "", true) {
-                    crate::update::open_url(&crate::update::releases_page(crate::update::REPO));
+                    let url = crate::update::releases_page(crate::update::REPO);
+                    self.open_external_link(&url);
                     ui.close();
                 }
                 if crate::ui::menu_item(ui, theme, "Keyboard Shortcuts", "Ctrl+K Ctrl+R", true) {
@@ -5522,7 +6127,8 @@ _Exported from OxiCode_
                     self.run_test_at_cursor(ctx)
                 }
                 PaletteAction::Command(palette::Command::RunAllTests) => self.run_all_tests(ctx),
-                PaletteAction::Command(cmd) => self.run_command(cmd),
+                PaletteAction::Command(cmd) => self.run_command(cmd, ctx),
+                PaletteAction::Theme(choice) => self.select_theme(choice, ctx),
                 PaletteAction::GotoLine(line) => {
                     if let Some(idx) = self.active {
                         self.goto(idx, line, 1);
@@ -5573,7 +6179,7 @@ _Exported from OxiCode_
         }
     }
 
-    fn run_command(&mut self, cmd: palette::Command) {
+    fn run_command(&mut self, cmd: palette::Command, ctx: &egui::Context) {
         use palette::Command as C;
         match cmd {
             C::OpenFolder => self.choose_folder(),
@@ -5582,6 +6188,7 @@ _Exported from OxiCode_
             C::Save => self.save_active(),
             C::SaveAll => self.save_all(),
             C::ReopenTab => self.reopen_closed(),
+            C::PinTab => self.toggle_pin_active(),
             C::GotoLine => self.goto = Some(String::new()),
             C::GotoSymbol => self.open_palette(PaletteMode::Symbols),
             C::GotoDefinition => self.goto_definition(),
@@ -5656,7 +6263,37 @@ _Exported from OxiCode_
                 let pane = self.terminal.focused_pane();
                 self.terminal.search_in_mut(pane).open();
             }
+            C::RunLastCommand => {
+                if !self.terminal.visible {
+                    self.toggle_terminal();
+                }
+                self.terminal.reset_prompt_jump();
+                if !self.terminal.run_last() {
+                    self.toast("No terminal command to re-run".to_string(), true);
+                }
+            }
+            C::CopyLastCommandOutput => match self.terminal.last_output() {
+                Some(text) => {
+                    ctx.copy_text(text);
+                    self.toast("Copied last command output".to_string(), false);
+                }
+                None => self.toast("No terminal output to copy".to_string(), true),
+            },
+            C::PreviousPrompt => {
+                if !self.terminal.visible {
+                    self.toggle_terminal();
+                }
+                self.terminal
+                    .jump_prompt(crate::terminal::PromptStep::Previous);
+            }
+            C::NextPrompt => {
+                if !self.terminal.visible {
+                    self.toggle_terminal();
+                }
+                self.terminal.jump_prompt(crate::terminal::PromptStep::Next);
+            }
             C::ToggleWrap => self.toggle_word_wrap(),
+            C::ToggleMinimap => self.toggle_minimap(),
             C::MarkdownPreview => self.preview.toggle(),
             C::ShowGit => {
                 self.sidebar_open = true;
@@ -5667,7 +6304,8 @@ _Exported from OxiCode_
                 self.agent_ui.templates_open = true;
                 self.agent_open = true;
             }
-            C::ToggleGhostText => self.toggle_ghost_text(),
+            C::SelectTheme => self.open_palette(PaletteMode::Themes),
+            C::EditWithAi => self.begin_ai_edit(),
             C::ToggleInlineChanges => {
                 self.inline_changes = !self.inline_changes;
                 self.inline_key = None;
@@ -5693,18 +6331,19 @@ _Exported from OxiCode_
                     self.toast("Popped stash@{0}", false);
                 }
             }
-            C::SuggestCompletion => {
-                if let Some(idx) = self.active {
-                    if let Some(file) = self.open.get_mut(idx) {
-                        file.view.ghost.clear();
-                    }
-                    let caret = crate::completion::Caret::of(&self.open[idx].buffer);
-                    self.ghost.dismiss(caret);
-                    self.ghost.gate.dismissed_at = None;
-                    self.ghost.gate.last_caret = None;
-                    self.ghost_manual = true;
-                }
+            C::GenerateCommitMessage => {
+                self.sidebar_open = true;
+                self.sidebar_view = SidebarView::Git;
+                self.refresh_git();
+                self.generate_commit_message();
             }
+            C::PushOpenPr => {
+                self.sidebar_open = true;
+                self.sidebar_view = SidebarView::Git;
+                self.refresh_git();
+                self.push_branch(true);
+            }
+            C::OpenPullRequests => self.open_pull_requests(),
             C::ToggleFullAuto => {
                 self.settings.full_auto = !self.settings.full_auto;
                 self.save_user_settings();
@@ -5717,6 +6356,8 @@ _Exported from OxiCode_
                 );
             }
             C::Settings => self.settings_open = !self.settings_open,
+            C::SettingsJson => self.open_settings_json(),
+            C::WorkspaceSettingsJson => self.open_workspace_settings_json(),
             C::OpenTrash => self.trash.open(),
             C::FileHistory => self.open_file_history(),
             C::NewSession => {
@@ -6512,6 +7153,7 @@ _Exported from OxiCode_
                     match result {
                         Ok(()) => {
                             self.git.message.clear();
+                            self.git.commit_ai = crate::ui::git_view::AiState::Idle;
                             self.toast("Committed".to_string(), false);
                             self.refresh_git();
                         }
@@ -6559,7 +7201,16 @@ _Exported from OxiCode_
                     self.git_action_msg(crate::git::pull, "Pulled");
                 }
                 if outcome.push {
-                    self.git_action_msg(crate::git::push, "Pushed");
+                    self.push_branch(true);
+                }
+                if outcome.push_open_pr {
+                    self.push_branch(true);
+                }
+                if outcome.open_pull_requests {
+                    self.open_pull_requests();
+                }
+                if outcome.generate_commit_message {
+                    self.generate_commit_message();
                 }
                 if let Some(message) = outcome.stash_push {
                     if self.git_action(|root| crate::git::stash_push(root, &message)) {
@@ -6687,6 +7338,7 @@ _Exported from OxiCode_
                     let mut close: Option<usize> = None;
                     let mut close_others: Option<usize> = None;
                     let mut pin: Option<usize> = None;
+                    let mut pin_toggle: Option<usize> = None;
                     let mut move_other: Option<usize> = None;
                     let mut split = false;
                     let mut tab_rects: Vec<egui::Rect> = Vec::with_capacity(self.open.len());
@@ -6700,7 +7352,7 @@ _Exported from OxiCode_
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| "Untitled".into());
                         let dirty = file.buffer.dirty;
-                        let width = design::tab_width(&name);
+                        let width = editor_view::tab_slot_width(file, &name);
                         let (rect, resp) = ui
                             .allocate_exact_size(vec2(width, space::TAB), Sense::click_and_drag());
                         tab_rects.push(rect);
@@ -6751,6 +7403,13 @@ _Exported from OxiCode_
                                 ui.close();
                             }
                             ui.separator();
+                            if ui
+                                .button(if file.pinned { "Unpin Tab" } else { "Pin Tab" })
+                                .clicked()
+                            {
+                                pin_toggle = Some(idx);
+                                ui.close();
+                            }
                             if ui.button("Close").clicked() {
                                 close = Some(idx);
                                 ui.close();
@@ -6792,60 +7451,10 @@ _Exported from OxiCode_
                                 Stroke::new(1.0, theme::active().border_soft),
                             );
                         }
-                        let icon = file
-                            .buffer
-                            .path
-                            .as_ref()
-                            .map(|p| crate::file_icons::for_path(p))
-                            .unwrap_or_else(|| crate::file_icons::FileIcon {
-                                icon: Icon::File,
-                                color: theme::active().text_faint,
-                            });
-                        let icon_color = crate::file_icons::tab_icon_color(icon, active);
-                        icons::paint(
-                            ui.painter(),
-                            egui::Rect::from_min_size(
-                                rect.min + vec2(space::M, 12.0),
-                                vec2(14.0, 14.0),
-                            ),
-                            icon.icon,
-                            icon_color,
-                            1.1,
-                        );
                         if resp.double_clicked() {
                             pin = Some(idx);
                         }
-                        let label = design::ellipsize(&name, width - 56.0, 6.8);
-                        let font = if active {
-                            theme::ui_medium(12.5)
-                        } else {
-                            theme::ui_font(12.5)
-                        };
-                        let color = if active {
-                            theme::active().text
-                        } else {
-                            theme::active().text_dim
-                        };
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(
-                            &label,
-                            0.0,
-                            egui::TextFormat {
-                                font_id: font,
-                                color,
-                                italics: file.preview,
-                                ..Default::default()
-                            },
-                        );
-                        let galley = ui.painter().layout_job(job);
-                        ui.painter().galley(
-                            pos2(
-                                rect.left() + space::M + 19.0,
-                                rect.center().y - galley.size().y * 0.5,
-                            ),
-                            galley,
-                            color,
-                        );
+                        editor_view::paint_tab(ui, rect, file, active, &name);
                         let close_rect = egui::Rect::from_center_size(
                             pos2(rect.right() - 16.0, rect.center().y),
                             vec2(18.0, 18.0),
@@ -6895,6 +7504,8 @@ _Exported from OxiCode_
                                             a => a,
                                         });
                                     }
+                                    // Pinned tabs stay left-most whatever the drop.
+                                    editor_view::sort_pins(&mut self.open, &mut self.active);
                                     self.remember_open_files();
                                 }
                             }
@@ -6913,24 +7524,20 @@ _Exported from OxiCode_
                             file.preview = false;
                         }
                     }
+                    if let Some(idx) = pin_toggle {
+                        let to = self.open.get(idx).is_some_and(|f| !f.pinned);
+                        editor_view::set_pinned(&mut self.open, &mut self.active, idx, to);
+                        self.remember_open_files();
+                    }
                     if let Some(idx) = close {
                         self.request_close(idx);
                     }
-                    // A pinned tab loses the italic preview styling at once.
+                    // A double-clicked (promoted) tab loses the italic styling at once.
                     if pin.is_some() {
                         ui.ctx().request_repaint();
                     }
                     if let Some(keep) = close_others {
-                        let mut i = self.open.len();
-                        while i > 0 {
-                            i -= 1;
-                            if i != keep {
-                                self.request_close(i);
-                            }
-                        }
-                        if keep < self.open.len() {
-                            self.active = Some(keep.min(self.open.len().saturating_sub(1)));
-                        }
+                        self.close_others(keep);
                     }
                 });
             });
@@ -7127,6 +7734,9 @@ _Exported from OxiCode_
                 } else {
                     0
                 },
+                whitespace: self.settings.render_whitespace,
+                ruler: self.settings.editor_ruler_column,
+                minimap: self.settings.minimap,
                 indent: self.settings.indent_width,
                 problems: self
                     .merged_problems()
@@ -7223,19 +7833,14 @@ _Exported from OxiCode_
                     EditorCommand::GotoDefinition => self.goto_definition(),
                     EditorCommand::InsertSnippet => self.open_snippet_palette(),
                     EditorCommand::RevertChange(line) => self.revert_inline_change(idx, line),
+                    EditorCommand::EditWithAi => self.begin_ai_edit(),
                 }
             }
             if let Some(action) = out.selection_action {
                 self.selection_agent_action(idx, action);
             }
             if focused {
-                if out.ghost_done {
-                    let caret = crate::completion::Caret::of(&self.open[idx].buffer);
-                    self.ghost.dismiss(caret);
-                }
-                let now = ui.input(|i| i.time);
-                let manual = std::mem::take(&mut self.ghost_manual);
-                self.ghost_frame(ui.ctx(), idx, now, manual);
+                self.editor_anchor = out.selection_anchor;
             }
             if out.zoom != 0.0 {
                 let next = if out.zoom <= -1000.0 {
@@ -7585,11 +8190,16 @@ _Exported from OxiCode_
                     .position(|f| f.buffer.path.as_deref() == Some(path.as_path()));
                 if let Some(keep) = keep {
                     for idx in (0..self.open.len()).rev() {
-                        if idx != keep {
+                        if !editor_view::close_others_keeps(&self.open, keep, idx) {
                             self.close_tab(idx);
                         }
                     }
-                    self.active = Some(0);
+                    self.active = Some(
+                        self.open
+                            .iter()
+                            .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
+                            .unwrap_or(0),
+                    );
                 }
             }
             FsAction::CopyPath(path) => {
@@ -7705,11 +8315,7 @@ _Exported from OxiCode_
                 self.tree.open.insert(updated);
             }
         }
-        self.closed_tabs = self
-            .closed_tabs
-            .drain(..)
-            .map(|(path, pos)| (fs_ops::remap_path(&path, from, to).unwrap_or(path), pos))
-            .collect();
+        self.closed_tabs.remap(from, to);
         if self.switcher.open {
             self.switcher.open = false;
             self.switcher.order.clear();
@@ -8056,6 +8662,8 @@ _Exported from OxiCode_
         }
         if sign_in {
             self.agent_open = true;
+            self.agent.signin.begin();
+            self.agent.signout_error = None;
             self.agent_cmd.send(Cmd::SignIn);
         }
         if toggle_eol {
@@ -8399,6 +9007,21 @@ _Exported from OxiCode_
             return;
         }
         if form.submit {
+            if form.ollama || form.provider.trim().eq_ignore_ascii_case("ollama") {
+                let model_id = form.model_id.trim().to_string();
+                if model_id.is_empty() {
+                    form.error = Some("Enter an Ollama model name, for example qwen2.5-coder:7b.".into());
+                    form.submit = false;
+                    self.add_model = Some(form);
+                    return;
+                }
+                self.settings.ollama_model = model_id.clone();
+                self.settings.model = Some(crate::agent::ollama::choice_for(&model_id));
+                self.save_user_settings();
+                crate::agent::ollama::probe_async(&self.settings.ollama_base_url);
+                self.toast(format!("Using Ollama model {model_id}"), false);
+                return;
+            }
             let Some(path) = crate::model_config::config_path() else {
                 form.error = Some("Could not locate Kilo's config folder.".into());
                 form.submit = false;
@@ -8506,12 +9129,7 @@ _Exported from OxiCode_
         let files: Vec<(PathBuf, String)> = self
             .open
             .iter()
-            .filter_map(|f| {
-                f.buffer
-                    .path
-                    .as_ref()
-                    .map(|p| (p.clone(), f.buffer.text()))
-            })
+            .filter_map(|f| f.buffer.path.as_ref().map(|p| (p.clone(), f.buffer.text())))
             .filter(|(_, text)| !crate::fs_ops::skip_highlighting(text.len()))
             .collect();
         for (path, text) in files {
@@ -8528,6 +9146,7 @@ _Exported from OxiCode_
             self.problems.clone(),
             self.lsp_problems.clone(),
             self.lint_problems.clone(),
+            self.terminal.task_problems(),
         ])
     }
 
@@ -8670,6 +9289,152 @@ _Exported from OxiCode_
         }
         if let Err(message) = self.lsp.code_actions(&path, line, len, &line_text) {
             self.toast(message, true);
+        }
+    }
+
+    /// "Edit with AI…": open the instruction box above the selection (or the
+    /// current line) of the active editor.
+    fn begin_ai_edit(&mut self) {
+        let Some(idx) = self.active else {
+            self.toast("Open a file to edit with AI", true);
+            return;
+        };
+        self.ai_edit.model = self.settings.model.clone();
+        let anchor = self.editor_anchor;
+        if !self.ai_edit.begin_edit(&self.open[idx].buffer, anchor) {
+            self.toast(
+                "Select some code or place the caret on a line to edit",
+                true,
+            );
+            return;
+        }
+        self.ai_edit_idx = Some(idx);
+    }
+
+    /// Ask the AI to fix the line a diagnostic points at.
+    fn ai_fix_problem(&mut self, problem: &crate::diagnostics::Diagnostic) {
+        let same = self
+            .active
+            .and_then(|idx| self.open.get(idx))
+            .and_then(|f| f.buffer.path.clone())
+            .as_deref()
+            == Some(problem.path.as_path());
+        if !same {
+            self.open_file(problem.path.clone(), Some(problem.line), Some(problem.col));
+        }
+        let Some(idx) = self.active else {
+            return;
+        };
+        self.ai_edit.model = self.settings.model.clone();
+        let line = problem.line.saturating_sub(1);
+        let message = format!("{}: {}", problem.severity.label(), problem.message);
+        let anchor = if same { self.editor_anchor } else { None };
+        if !self
+            .ai_edit
+            .begin_fix(&self.open[idx].buffer, line, &message, anchor)
+        {
+            self.toast("That line has nothing for the AI to fix", true);
+            return;
+        }
+        self.ai_edit_idx = Some(idx);
+    }
+
+    /// "Fix this diagnostic": use an LSP quick fix when one is offered,
+    /// otherwise fall back to an AI rewrite of the line behind a diff preview.
+    fn fix_problem(&mut self, problem: &crate::diagnostics::Diagnostic) {
+        let same = self
+            .active
+            .and_then(|idx| self.open.get(idx))
+            .and_then(|f| f.buffer.path.clone())
+            .as_deref()
+            == Some(problem.path.as_path());
+        if !same {
+            self.open_file(problem.path.clone(), Some(problem.line), Some(problem.col));
+        }
+        if self.lsp_prepare(&problem.path).is_ok() {
+            if let Some(idx) = self.active {
+                let file = &self.open[idx];
+                if file.buffer.path.as_deref() == Some(problem.path.as_path()) {
+                    let line = problem
+                        .line
+                        .saturating_sub(1)
+                        .min(file.buffer.line_count().saturating_sub(1));
+                    let line_text = file.buffer.line(line).to_string();
+                    let len = line_text.chars().count();
+                    if self
+                        .lsp
+                        .code_actions(&problem.path, line, len, &line_text)
+                        .is_ok()
+                    {
+                        self.lsp_fix_problem = Some(problem.clone());
+                        return;
+                    }
+                }
+            }
+        }
+        self.ai_fix_problem(problem);
+    }
+
+    /// Apply the preferred (or first) quick fix for a problem. Returns false
+    /// when the server offered nothing so the caller can fall back to the AI.
+    fn apply_problem_quick_fix(&mut self, actions: &[crate::lsp::CodeAction]) -> bool {
+        let Some(action) = actions
+            .iter()
+            .find(|a| a.preferred)
+            .or_else(|| actions.first())
+        else {
+            return false;
+        };
+        if let Some(edit) = action.edit.clone() {
+            let files = self.lsp_preview(&edit);
+            if !files.is_empty() {
+                self.apply_file_previews(&files, &action.title);
+                return true;
+            }
+        }
+        self.toast(format!("{} needs no edit", action.title), false);
+        true
+    }
+
+    fn poll_ai_edit(&mut self, ctx: &egui::Context) {
+        self.ai_edit.poll();
+        if matches!(self.ai_edit.stage, crate::ai_edit::Stage::Requesting) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn ai_edit_popup(&mut self, ctx: &egui::Context) {
+        let action = crate::ui::ai_edit_view::show(ctx, &mut self.ai_edit, theme::active());
+        use crate::ui::ai_edit_view::AiEditAction as A;
+        match action {
+            A::None => {}
+            A::Submit => {
+                self.ai_edit.submit();
+            }
+            A::Regenerate => {
+                self.ai_edit.regenerate();
+            }
+            A::Reject | A::Dismiss => {
+                self.ai_edit.dismiss();
+                self.ai_edit_idx = None;
+            }
+            A::Accept => self.accept_ai_edit(),
+        }
+    }
+
+    fn accept_ai_edit(&mut self) {
+        let Some(idx) = self.ai_edit_idx.or(self.active) else {
+            self.ai_edit.dismiss();
+            return;
+        };
+        let Some(file) = self.open.get_mut(idx) else {
+            self.ai_edit.dismiss();
+            return;
+        };
+        if self.ai_edit.accept(&mut file.buffer) {
+            file.preview = false;
+            self.ai_edit_idx = None;
+            self.toast("Applied AI edit", false);
         }
     }
 
@@ -8874,7 +9639,11 @@ _Exported from OxiCode_
         let root = self
             .workspace
             .clone()
-            .or_else(|| active.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf())))
+            .or_else(|| {
+                active
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            })
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let lang_hint = active
             .as_deref()
@@ -8882,10 +9651,12 @@ _Exported from OxiCode_
         let configs = crate::dap::load_launch_configs(&root);
         let config = configs
             .iter()
-            .find(|config| match (config.language(active.as_deref()), lang_hint) {
-                (Some(a), Some(b)) => a == b,
-                _ => false,
-            })
+            .find(
+                |config| match (config.language(active.as_deref()), lang_hint) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                },
+            )
             .or_else(|| configs.first())
             .cloned()
             .or_else(|| {
@@ -9099,12 +9870,18 @@ _Exported from OxiCode_
                     }
                 }
                 crate::lsp::LspEvent::CodeActions { actions } => {
-                    let anchor = self.lsp_anchor(ctx);
-                    self.lsp_quick_fix = Some(crate::lsp::QuickFixUi {
-                        actions,
-                        selected: 0,
-                        anchor,
-                    });
+                    if let Some(problem) = self.lsp_fix_problem.take() {
+                        if !self.apply_problem_quick_fix(&actions) {
+                            self.ai_fix_problem(&problem);
+                        }
+                    } else {
+                        let anchor = self.lsp_anchor(ctx);
+                        self.lsp_quick_fix = Some(crate::lsp::QuickFixUi {
+                            actions,
+                            selected: 0,
+                            anchor,
+                        });
+                    }
                 }
                 crate::lsp::LspEvent::Signature { help } => {
                     let title = self.word_at_caret().unwrap_or_else(|| "Signature".into());
@@ -9116,6 +9893,12 @@ _Exported from OxiCode_
                     });
                 }
                 crate::lsp::LspEvent::RequestFailed { what, message } => {
+                    if what == "quick fix" {
+                        if let Some(problem) = self.lsp_fix_problem.take() {
+                            self.ai_fix_problem(&problem);
+                            continue;
+                        }
+                    }
                     self.toast(format!("LSP {what} failed: {message}"), true);
                 }
                 crate::lsp::LspEvent::Error { message } => self.toast(message, true),
@@ -10069,6 +10852,7 @@ _Exported from OxiCode_
         self.refresh_settings();
         crate::theme::set_accent(self.settings.accent());
         crate::theme::set_mode(self.settings.mode());
+        crate::theme_import::apply_choice(self.settings.custom_theme());
         crate::config::set_file_associations(&self.settings.file_associations);
     }
 
@@ -10093,6 +10877,10 @@ _Exported from OxiCode_
             settings_view::Scope::Workspace => self.settings.clone(),
         };
         let before = shown.clone();
+        settings_view::set_workspace_override_count(
+            ui.ctx(),
+            crate::workspace_settings::override_count(&self.workspace_settings),
+        );
         let action = settings_view::show(
             ui,
             &mut shown,
@@ -10127,6 +10915,9 @@ _Exported from OxiCode_
                 }
             }
             self.refresh_settings();
+            self.agent_cmd.send(Cmd::ConfigureOllama {
+                base_url: self.settings.ollama_base_url.clone(),
+            });
         }
         self.apply_settings(action, ui.ctx());
     }
@@ -10134,8 +10925,12 @@ _Exported from OxiCode_
     fn apply_settings(&mut self, action: settings_view::SettingsAction, ctx: &egui::Context) {
         {
             if action.edited {
+                if let Some(key) = action.remove_theme.clone() {
+                    crate::theme_import::remove_in(&crate::config::Settings::themes_dir(), &key);
+                }
                 crate::theme::set_accent(self.settings.accent());
                 crate::theme::set_mode(self.settings.mode());
+                crate::theme_import::apply_choice(self.settings.custom_theme());
                 crate::config::set_file_associations(&self.settings.file_associations);
                 self.index.clear();
                 self.index_pending = false;
@@ -10154,6 +10949,9 @@ _Exported from OxiCode_
                 self.applied_font = self.settings.mono_size;
                 self.applied_scale = self.settings.ui_scale;
                 self.save_user_settings();
+                self.agent_cmd.send(Cmd::ConfigureOllama {
+                    base_url: self.settings.ollama_base_url.clone(),
+                });
                 self.saved_toast_at = Some(Instant::now());
             }
             if action.restart {
@@ -10178,10 +10976,19 @@ _Exported from OxiCode_
                     .as_ref()
                     .map(|r| r.page.clone())
                     .unwrap_or_else(|| crate::update::releases_page(crate::update::REPO));
-                crate::update::open_url(&url);
+                self.open_external_link(&url);
             }
             if action.open_tasks_json {
                 self.open_tasks_json();
+            }
+            if action.open_settings_json {
+                self.open_settings_json();
+            }
+            if action.open_workspace_settings_json {
+                self.open_workspace_settings_json();
+            }
+            if action.import_theme {
+                self.import_theme_dialog(ctx);
             }
             if action.install_shell || action.uninstall_shell {
                 let (result, done) = if action.install_shell {
@@ -10201,24 +11008,22 @@ _Exported from OxiCode_
                 }
             }
             if action.sign_in || action.sign_in_again {
-                if action.sign_in_again {
-                    self.agent_cmd.send(Cmd::SignOut);
-                    self.agent.profile = None;
-                }
-                self.agent.signin = crate::agent::types::SignInState {
-                    waiting: true,
-                    ..Default::default()
-                };
+                self.agent.signin.begin();
+                self.agent.signout_error = None;
+                self.agent.signout_pending = false;
                 self.agent_cmd.send(Cmd::SignIn);
                 self.settings_open = false;
                 self.agent_open = true;
             }
             if action.sign_out {
+                self.agent.signout_error = None;
+                self.agent.signout_pending = true;
                 self.agent_cmd.send(Cmd::SignOut);
-                self.agent.profile = None;
-                self.agent.signin = crate::agent::types::SignInState::default();
                 self.agent_open = true;
-                self.toast("Signed out of Kilo Code", false);
+            }
+            if action.restart {
+                self.agent.signout_error = None;
+                self.agent.signout_pending = false;
             }
             if action.test_sound {
                 let kind = crate::notify::Kind::Complete;
@@ -10378,7 +11183,7 @@ _Exported from OxiCode_
                         ui.add_space(space::S);
                         ui.label(
                             RichText::new(
-                                "Opening it may be slow while it loads. Files over 500 KB open without syntax highlighting, ghost text or language-server features.",
+                                "Opening it may be slow while it loads. Files over 500 KB open without syntax highlighting or language-server features.",
                             )
                             .size(11.5)
                             .color(theme::active().text_faint),
@@ -10417,6 +11222,7 @@ _Exported from OxiCode_
         let theme = *theme::active();
         let mut dismiss: Option<usize> = None;
         let mut hovered: Option<usize> = None;
+        let mut open_url: Option<String> = None;
         let area = egui::Area::new(Id::unique("toasts"))
             .order(crate::ui::MODAL_ORDER)
             .anchor(
@@ -10430,7 +11236,13 @@ _Exported from OxiCode_
                     let fade_in = (age / 0.15).clamp(0.0, 1.0);
                     let fade_out = ((toast.ttl().as_secs_f32() - age) / 0.25).clamp(0.0, 1.0);
                     ui.set_opacity((fade_in * fade_out).clamp(0.0, 1.0));
-                    let color = if toast.error { theme.red } else { theme.text };
+                    let color = if toast.error {
+                        theme.red
+                    } else if toast.url.is_some() {
+                        theme.accent
+                    } else {
+                        theme.text
+                    };
                     let galley = ui.painter().layout(
                         toast.text.clone(),
                         FontId::proportional(12.0),
@@ -10469,6 +11281,23 @@ _Exported from OxiCode_
                         galley,
                         color,
                     );
+                    if let Some(url) = &toast.url {
+                        let text_rect = egui::Rect::from_min_max(
+                            egui::pos2(rect.left() + PAD, rect.top()),
+                            egui::pos2(rect.right() - PAD - CLOSE - space::S, rect.bottom()),
+                        );
+                        let link = ui.interact(
+                            text_rect,
+                            Id::unique(("toast-link", i)),
+                            Sense::click(),
+                        );
+                        if link.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if link.clicked() {
+                            open_url = Some(url.clone());
+                        }
+                    }
                     let close_rect = egui::Rect::from_center_size(
                         egui::pos2(rect.right() - PAD - CLOSE / 2.0 + 4.0, rect.center().y),
                         Vec2::splat(CLOSE),
@@ -10502,6 +11331,9 @@ _Exported from OxiCode_
                 }
             });
         ctx.move_to_top(area.response.layer_id);
+        if let Some(url) = open_url {
+            let _ = crate::update::open_url(&url);
+        }
         if let Some(i) = hovered.filter(|_| dismiss.is_none()) {
             if let Some(toast) = self.toasts.get_mut(i) {
                 toast.at = Instant::now();
@@ -10564,11 +11396,21 @@ _Exported from OxiCode_
                 }
                 DragEdge::Terminal => {
                     if self.last_terminal_rect != egui::Rect::NOTHING {
-                        self.terminal.height =
-                            (self.last_terminal_rect.bottom() - p.y).clamp(150.0, 420.0);
-                        self.settings.terminal_height = self.terminal.height;
+                        if self
+                            .settings
+                            .terminal_position
+                            .eq_ignore_ascii_case("right")
+                        {
+                            self.terminal.width =
+                                (self.last_terminal_rect.right() - p.x).clamp(260.0, 720.0);
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        } else {
+                            self.terminal.height =
+                                (self.last_terminal_rect.bottom() - p.y).clamp(150.0, 420.0);
+                            self.settings.terminal_height = self.terminal.height;
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                        }
                     }
-                    ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
                 }
             }
         }
@@ -10629,11 +11471,7 @@ impl eframe::App for OxiApp {
             }
         }
         self.poll_jobs();
-        let ghost_now = ctx.input(|i| i.time);
-        self.poll_ghost(ghost_now);
-        if self.ghost.gate.in_flight.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
+        self.poll_ai_edit(&ctx);
         self.poll_disk();
         self.poll_recovery();
         self.apply_recovery();
@@ -10654,6 +11492,10 @@ impl eframe::App for OxiApp {
         }
         self.poll_lsp(&ctx);
         self.poll_debug(&ctx);
+        self.terminal.poll_tasks();
+        if self.terminal.has_running_task() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
         if self.tests_open && self.workspace.is_some() && self.test_tree_root != self.workspace {
             self.refresh_test_tree();
         }
@@ -10804,85 +11646,7 @@ impl eframe::App for OxiApp {
         }
 
         if self.terminal.visible && !self.zen {
-            let term_h = self
-                .terminal
-                .height
-                .clamp(150.0, (ui.available_height() - 180.0).max(150.0));
-            self.terminal.height = term_h;
-            let panel = egui::Panel::bottom("terminal-shell")
-                .resizable(false)
-                .default_size(term_h)
-                .min_size(term_h)
-                .max_size(term_h)
-                .frame(
-                    Frame::new()
-                        .fill(theme::active().panel)
-                        .inner_margin(Margin::ZERO),
-                );
-            self.terminal.shell = self.settings.terminal_shell.clone();
-            let resp = panel.show(ui, |ui| {
-                let outcome =
-                    crate::ui::terminal_view::show(ui, &mut self.terminal, theme::active());
-                if outcome.split_toggle {
-                    let cwd = self
-                        .workspace
-                        .clone()
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                    self.terminal.toggle_split(&cwd);
-                }
-                if outcome.clear {
-                    self.terminal.clear_active();
-                }
-                if let Some(target) = outcome.open_link {
-                    let mut bases = Vec::new();
-                    if let Some(term) = self.terminal.active_term() {
-                        bases.push(term.cwd.clone());
-                    }
-                    if let Some(ws) = self.workspace.clone() {
-                        bases.push(ws);
-                    }
-                    self.open_link_target(&target, &bases);
-                }
-                if let Some(idx) = outcome.select_tab {
-                    self.terminal.select(idx);
-                }
-                if let Some(idx) = outcome.close_tab {
-                    self.terminal.close_tab(idx);
-                }
-                if outcome.new_tab {
-                    let cwd = self.workspace_cwd();
-                    self.terminal.new_tab(&cwd);
-                }
-                if outcome.run_task {
-                    self.open_task_palette();
-                }
-                if outcome.toggle_size {
-                    self.terminal.height = if self.terminal.height > 300.0 {
-                        200.0
-                    } else {
-                        380.0
-                    };
-                    self.settings.terminal_height = self.terminal.height;
-                }
-                if outcome.resize_delta.abs() > f32::EPSILON {
-                    self.terminal.height =
-                        (self.terminal.height + outcome.resize_delta).clamp(150.0, 420.0);
-                    self.settings.terminal_height = self.terminal.height;
-                }
-                if outcome.restart {
-                    let cwd = self
-                        .workspace
-                        .clone()
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                    self.terminal.restart(&cwd);
-                }
-                if outcome.close {
-                    self.terminal.close();
-                }
-            });
-            self.last_terminal_rect = resp.response.rect;
-            self.settings.terminal_height = self.terminal.height;
-            self.settings.terminal_visible = self.terminal.visible;
+            self.show_terminal_panel(ui);
         }
 
         if self.problems_open && !self.zen {
@@ -10899,6 +11663,7 @@ impl eframe::App for OxiApp {
                 );
             let workspace = self.workspace.clone();
             let merged = self.merged_problems();
+            let mut fix_problem: Option<crate::diagnostics::Diagnostic> = None;
             panel.show(ui, |ui| {
                 let outcome = crate::ui::problems_view::show(
                     ui,
@@ -10916,7 +11681,13 @@ impl eframe::App for OxiApp {
                 if let Some((path, line, col)) = outcome.jump {
                     self.open_file(path, Some(line), Some(col));
                 }
+                if let Some(i) = outcome.fix {
+                    fix_problem = merged.get(i).cloned();
+                }
             });
+            if let Some(problem) = fix_problem {
+                self.fix_problem(&problem);
+            }
         }
 
         if self.tests_open && !self.zen {
@@ -11188,15 +11959,31 @@ impl eframe::App for OxiApp {
         }
         if self.terminal.visible && self.last_terminal_rect != egui::Rect::NOTHING {
             let r = self.last_terminal_rect;
-            strips.push((
-                "split-terminal",
-                egui::Rect::from_min_max(
-                    pos2(r.left(), r.top() - 4.0),
-                    pos2(r.right(), r.top() + 4.0),
-                ),
-                DragEdge::Terminal,
-                egui::CursorIcon::ResizeVertical,
-            ));
+            if self
+                .settings
+                .terminal_position
+                .eq_ignore_ascii_case("right")
+            {
+                strips.push((
+                    "split-terminal",
+                    egui::Rect::from_min_max(
+                        pos2(r.left() - 4.0, r.top()),
+                        pos2(r.left() + 4.0, r.bottom()),
+                    ),
+                    DragEdge::Terminal,
+                    egui::CursorIcon::ResizeHorizontal,
+                ));
+            } else {
+                strips.push((
+                    "split-terminal",
+                    egui::Rect::from_min_max(
+                        pos2(r.left(), r.top() - 4.0),
+                        pos2(r.right(), r.top() + 4.0),
+                    ),
+                    DragEdge::Terminal,
+                    egui::CursorIcon::ResizeVertical,
+                ));
+            }
         }
         for (id, rect, edge, icon) in strips {
             let resp = ui.interact(rect, ui.scope_id().with(id), Sense::drag());
@@ -11240,8 +12027,10 @@ impl eframe::App for OxiApp {
         self.rename_modal(&ctx);
         self.lsp_rename_modal(&ctx);
         self.lsp_popups(&ctx);
+        self.ai_edit_popup(&ctx);
         self.discard_modal(&ctx);
         self.diff_modal(&ctx);
+        self.pr_modal(&ctx);
         self.fs_prompt(&ctx);
         self.trash_modal(&ctx);
         self.history_modal(&ctx);
@@ -11262,6 +12051,7 @@ impl eframe::App for OxiApp {
         } else if self.agent.is_busy()
             || matches!(self.agent.status, crate::agent::AgentStatus::Starting)
             || !self.toasts.is_empty()
+            || self.git.busy()
         {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else {
@@ -11732,6 +12522,9 @@ mod tests {
             wrap: *wrap,
             rainbow: false,
             sticky: 0,
+            whitespace: crate::config::WhitespaceMode::Off,
+            ruler: 0,
+            minimap: false,
             indent: None,
             problems: Vec::new(),
             breakpoints: Vec::new(),

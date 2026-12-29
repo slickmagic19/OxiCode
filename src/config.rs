@@ -15,6 +15,11 @@ impl ModelChoice {
         let id = id.strip_suffix(":free").unwrap_or(id);
         id.to_string()
     }
+
+    /// True when this selection targets the local Ollama provider.
+    pub fn is_ollama(&self) -> bool {
+        self.provider_id.eq_ignore_ascii_case(crate::agent::ollama::PROVIDER_ID)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -31,6 +36,9 @@ pub struct Settings {
     pub theme_mode: Option<String>,
     /// Colour theme key (`blue`, `violet`, …).
     pub theme_accent: Option<String>,
+    /// Imported VS Code theme key (file stem under the `themes/` folder);
+    /// `None` uses the built-in dark/light palette.
+    pub theme_custom: Option<String>,
     pub show_line_numbers: bool,
     /// Open files in a reusable preview tab until edited or double-clicked.
     pub preview_tabs: bool,
@@ -81,6 +89,13 @@ pub struct Settings {
     /// Shell profile id for new terminal sessions (`pwsh`, `powershell`,
     /// `cmd`, `bash`, `zsh`, `fish`, `wsl`); `None` picks the platform default.
     pub terminal_shell: Option<String>,
+    /// Running a task again reuses its terminal tab instead of opening another.
+    pub reuse_task_terminals: bool,
+    /// Where the integrated terminal docks: `bottom` or `right`.
+    pub terminal_position: String,
+    /// Track commands, exit codes and cwd from a lightweight prompt hook and
+    /// prompt parsing in terminal output.
+    pub terminal_integration: bool,
     pub open_files: Vec<String>,
     pub active_file: Option<String>,
     /// Collapsed regions per workspace-relative path, so folds come back with
@@ -103,6 +118,12 @@ pub struct Settings {
     pub sticky_scroll: bool,
     /// How many pinned headers sticky scroll may show at once.
     pub sticky_lines: usize,
+    /// Draw middle dots for spaces and arrows for tabs.
+    pub render_whitespace: WhitespaceMode,
+    /// Column where the vertical ruler is drawn; zero turns it off.
+    pub editor_ruler_column: usize,
+    /// Show the right-side minimap for files under its size limit.
+    pub minimap: bool,
     /// Spaces per indent level. `None` detects it from the file.
     pub indent_width: Option<usize>,
     /// Caret, column and scroll offset per workspace-relative path.
@@ -118,10 +139,59 @@ pub struct Settings {
     pub exclude_patterns: Vec<String>,
     /// Most-recently opened workspaces (one or more root folders each).
     pub recent_workspaces: Vec<RecentWorkspace>,
-    /// Show inline AI ghost-text suggestions after the caret.
-    pub ghost_text_enabled: bool,
-    /// Languages whose ghost-text suggestions are switched off.
-    pub ghost_text_disabled_languages: Vec<String>,
+    /// Ollama server base URL for the local model provider.
+    pub ollama_base_url: String,
+    /// The Ollama model used when the Ollama provider is selected.
+    pub ollama_model: String,
+}
+
+/// When the editor marks spaces and tabs: never, inside the selection, or on
+/// every visible line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhitespaceMode {
+    #[default]
+    Off,
+    Selection,
+    All,
+}
+
+impl<'de> Deserialize<'de> for WhitespaceMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ModeVisitor;
+        impl serde::de::Visitor<'_> for ModeVisitor {
+            type Value = WhitespaceMode;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("\"off\", \"selection\", \"all\" or a boolean")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<WhitespaceMode, E> {
+                Ok(if v {
+                    WhitespaceMode::All
+                } else {
+                    WhitespaceMode::Off
+                })
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<WhitespaceMode, E> {
+                match v.to_ascii_lowercase().as_str() {
+                    "off" | "none" | "false" => Ok(WhitespaceMode::Off),
+                    "selection" | "selected" => Ok(WhitespaceMode::Selection),
+                    "all" | "true" => Ok(WhitespaceMode::All),
+                    other => Err(E::unknown_variant(other, &["off", "selection", "all"])),
+                }
+            }
+        }
+        deserializer.deserialize_any(ModeVisitor)
+    }
+}
+
+impl WhitespaceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            WhitespaceMode::Off => "off",
+            WhitespaceMode::Selection => "selection",
+            WhitespaceMode::All => "all",
+        }
+    }
 }
 
 /// A named prompt the user saved from the agent composer.
@@ -231,6 +301,7 @@ fn workspace_owned(key: &str) -> bool {
     !matches!(
         key,
         "light_theme"
+            | "theme_custom"
             | "sidebar_open"
             | "agent_open"
             | "sidebar_width"
@@ -250,11 +321,11 @@ fn workspace_owned(key: &str) -> bool {
             | "split_open"
             | "split_file"
             | "caret"
-            | "ghost_text_enabled"
-            | "ghost_text_disabled_languages"
             | "terminal_height"
             | "terminal_visible"
-            | "terminal_shell"
+            | "reuse_task_terminals"
+            | "terminal_position"
+            | "terminal_integration"
             | "auto_check_updates"
             | "restore_session"
             | "keybindings"
@@ -358,6 +429,14 @@ impl WorkspaceSettings {
                     map.insert(key.clone(), value.clone());
                 }
             }
+            if let Some(theme) = self.values.get("theme").and_then(|v| v.as_str()) {
+                if crate::theme::Mode::from_key(theme).is_some() {
+                    map.insert(
+                        "theme_mode".to_string(),
+                        serde_json::Value::String(theme.to_string()),
+                    );
+                }
+            }
         }
         serde_json::from_value(base).unwrap_or_else(|_| user.clone())
     }
@@ -430,6 +509,15 @@ impl Settings {
         self.theme_accent = Some(accent.key().to_string());
     }
 
+    /// Key of the imported theme in use, if any.
+    pub fn custom_theme(&self) -> Option<&str> {
+        self.theme_custom.as_deref().filter(|key| !key.is_empty())
+    }
+
+    pub fn set_custom_theme(&mut self, key: Option<&str>) {
+        self.theme_custom = key.filter(|k| !k.is_empty()).map(str::to_string);
+    }
+
     /// The editor font key, never empty; `system` means the automatic pick.
     pub fn font_family_key(&self) -> &str {
         self.font_family
@@ -457,6 +545,7 @@ impl Default for Settings {
             light_theme: false,
             theme_mode: None,
             theme_accent: None,
+            theme_custom: None,
             show_line_numbers: true,
             preview_tabs: true,
             open_editors: true,
@@ -493,6 +582,9 @@ impl Default for Settings {
             terminal_height: 190.0,
             terminal_visible: true,
             terminal_shell: None,
+            reuse_task_terminals: true,
+            terminal_position: "bottom".to_string(),
+            terminal_integration: true,
             open_files: Vec::new(),
             active_file: None,
             folded: std::collections::BTreeMap::new(),
@@ -504,7 +596,10 @@ impl Default for Settings {
             rainbow_brackets: true,
             auto_close_brackets: true,
             sticky_scroll: true,
-            sticky_lines: 3,
+            sticky_lines: 2,
+            render_whitespace: WhitespaceMode::Off,
+            editor_ruler_column: 0,
+            minimap: true,
             indent_width: None,
             caret: std::collections::BTreeMap::new(),
             restore_session: true,
@@ -512,8 +607,8 @@ impl Default for Settings {
             file_associations: std::collections::BTreeMap::new(),
             exclude_patterns: Vec::new(),
             recent_workspaces: Vec::new(),
-            ghost_text_enabled: true,
-            ghost_text_disabled_languages: Vec::new(),
+            ollama_base_url: crate::agent::ollama::DEFAULT_BASE_URL.to_string(),
+            ollama_model: String::new(),
         }
     }
 }
@@ -533,6 +628,11 @@ impl Settings {
 
     pub fn path() -> PathBuf {
         Self::dir().join("settings.json")
+    }
+
+    /// Where imported VS Code themes are copied, one JSON file per theme.
+    pub fn themes_dir() -> PathBuf {
+        Self::dir().join("themes")
     }
 
     pub fn load() -> Self {
@@ -758,6 +858,8 @@ pub struct Session {
     pub cursor: Option<SessionCursor>,
     pub split_open: bool,
     pub split_file: Option<String>,
+    /// Workspace-relative keys of the tabs that were pinned.
+    pub pinned_tabs: Vec<String>,
 }
 
 impl Session {
@@ -886,6 +988,15 @@ mod tests {
     }
 
     #[test]
+    fn settings_tolerates_removed_ghost_text_keys() {
+        let back: Settings = serde_json::from_str(
+            r#"{"mono_size": 14, "ghost_text_enabled": true, "ghost_text_disabled_languages": ["Python"]}"#,
+        )
+        .unwrap();
+        assert_eq!(back.mono_size, 14.0);
+    }
+
+    #[test]
     fn first_run_has_no_folder() {
         let s = Settings::default();
         assert!(s.initial_folder().is_none());
@@ -924,12 +1035,14 @@ mod tests {
             cursor: Some(SessionCursor { line: 42, col: 7 }),
             split_open: true,
             split_file: Some("README.md".into()),
+            pinned_tabs: vec!["README.md".into()],
         };
         let text = serde_json::to_string(&session).unwrap();
         let back: Session = serde_json::from_str(&text).unwrap();
         assert_eq!(back, session);
         assert_eq!(back.cursor.unwrap().line, 42);
         assert_eq!(back.cursor.unwrap().col, 7);
+        assert_eq!(back.pinned_tabs, vec!["README.md".to_string()]);
     }
 
     #[test]
@@ -957,6 +1070,7 @@ mod tests {
             cursor: Some(SessionCursor { line: 3, col: 2 }),
             split_open: false,
             split_file: None,
+            ..Default::default()
         };
         let path = root.join("session.json");
         session.save_to(&path).unwrap();

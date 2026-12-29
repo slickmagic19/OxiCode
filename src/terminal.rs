@@ -1,9 +1,10 @@
 //! A small persistent shell panel. The process runs with piped stdio; a reader
 //! thread appends cleaned output to a bounded buffer for the UI to poll.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_OUTPUT: usize = 200_000;
@@ -29,10 +30,6 @@ impl ShellProfile {
             program: program.to_string(),
             args: args.iter().map(|a| a.to_string()).collect(),
         }
-    }
-
-    fn arg_refs(&self) -> Vec<&str> {
-        self.args.iter().map(|a| a.as_str()).collect()
     }
 }
 
@@ -230,6 +227,407 @@ pub fn search_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
     out
 }
 
+// ── Shell integration ───────────────────────────────────────────────────────
+//
+// Two layers, in priority order:
+//  1. A lightweight prompt hook injected into interactive bash sessions (a
+//     startup file that appends `<exit>\t<cwd>` to a state file before every
+//     prompt), read back into the execution log.
+//  2. Prompt parsing over the scrollback: OxiCode echoes every forwarded line
+//     as `❯ command`, and the shells that print their own prompts (bash, pwsh,
+//     cmd) are recognised so decorations and cwd tracking also work with no
+//     hook at all.
+
+static INTEGRATION_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Turn prompt-hook injection on or off (Settings → Terminal: Shell
+/// Integration). Prompt parsing and typed-command tracking work either way;
+/// this only gates the startup-file hook.
+pub fn set_integration_enabled(enabled: bool) {
+    INTEGRATION_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn integration_enabled() -> bool {
+    INTEGRATION_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Which prompt syntax a detected line uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    /// OxiCode's own echoed command line (`❯ command`).
+    Oxi,
+    PowerShell,
+    Cmd,
+    Bash,
+}
+
+/// One prompt line found in terminal output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptLine {
+    /// 0-based line index in the analysed text.
+    pub line: usize,
+    pub kind: PromptKind,
+    /// Directory the prompt shows, when the syntax exposes one.
+    pub cwd: Option<String>,
+    /// Command typed after the prompt on the same line, when there is one.
+    pub command: Option<String>,
+}
+
+/// Outcome of one executed command, as far as it can be known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandStatus {
+    Success,
+    Failure,
+    Unknown,
+}
+
+/// A gutter dot for one executed command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandDecoration {
+    /// 0-based line index of the prompt line the command ran on.
+    pub line: usize,
+    pub command: String,
+    pub status: CommandStatus,
+    pub exit_code: Option<i32>,
+}
+
+/// One command forwarded to the shell, with its exit code once the hook
+/// reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecRecord {
+    pub command: String,
+    pub exit_code: Option<i32>,
+}
+
+/// What the scrollback parser found: prompts, decorations, cwd and the output
+/// of the last command.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Analysis {
+    pub prompts: Vec<PromptLine>,
+    pub decorations: Vec<CommandDecoration>,
+    pub cwd: Option<String>,
+    pub last_output: String,
+}
+
+/// Detect a shell prompt at the start of `line`, with the directory it names
+/// and any command typed after it.
+pub fn detect_prompt(line: &str) -> Option<PromptLine> {
+    let text = line.trim_end_matches(['\r', '\n']);
+    let prompt = |kind: PromptKind, cwd: Option<String>, command: Option<String>| {
+        Some(PromptLine {
+            line: 0,
+            kind,
+            cwd,
+            command: command.filter(|c| !c.is_empty()),
+        })
+    };
+    if let Some(rest) = text.strip_prefix("❯") {
+        let rest = rest.strip_prefix(' ').unwrap_or(rest);
+        return prompt(PromptKind::Oxi, None, Some(rest.trim().to_string()));
+    }
+    if let Some((cwd, command)) = split_ps_prompt(text) {
+        return prompt(PromptKind::PowerShell, cwd, command);
+    }
+    if let Some((cwd, command)) = split_cmd_prompt(text) {
+        return prompt(PromptKind::Cmd, Some(cwd), command);
+    }
+    if let Some((cwd, command)) = split_bash_prompt(text) {
+        return prompt(PromptKind::Bash, cwd, command);
+    }
+    None
+}
+
+fn split_ps_prompt(line: &str) -> Option<(Option<String>, Option<String>)> {
+    let rest = line.strip_prefix("PS")?;
+    if let Some(after) = rest.strip_prefix('>') {
+        return Some((None, Some(after.trim_start().to_string())));
+    }
+    let inner = rest.strip_prefix(' ')?;
+    let gt = inner.find('>')?;
+    let path = inner[..gt].trim();
+    if path.is_empty() || path.contains(['"', '\'']) {
+        return None;
+    }
+    let looks_like_path = path.contains(['\\', '/', ':']) || path.starts_with('~');
+    if !looks_like_path {
+        return None;
+    }
+    Some((
+        Some(path.to_string()),
+        Some(inner[gt + 1..].trim_start().to_string()),
+    ))
+}
+
+fn split_cmd_prompt(line: &str) -> Option<(String, Option<String>)> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    let gt = line.find('>')?;
+    let path = &line[..gt];
+    if path.contains(['|', '&', ';', '"', '\'']) {
+        return None;
+    }
+    let looks_like_path = path.contains('\\') || path.len() <= 3;
+    if !looks_like_path {
+        return None;
+    }
+    Some((
+        path.to_string(),
+        Some(line[gt + 1..].trim_start().to_string()),
+    ))
+}
+
+fn split_bash_prompt(line: &str) -> Option<(Option<String>, Option<String>)> {
+    let mut body = line.trim_start();
+    // Optional `(venv)` / `(main)` prefix from a virtualenv or conda prompt.
+    if body.starts_with('(') {
+        if let Some(close) = body.find(") ") {
+            body = &body[close + 2..];
+        }
+    }
+    for (idx, ch) in body.char_indices() {
+        if ch != '$' && ch != '#' {
+            continue;
+        }
+        let after = &body[idx + 1..];
+        if !(after.is_empty() || after.starts_with(' ')) {
+            continue;
+        }
+        let prefix = body[..idx].trim();
+        if prefix.is_empty() {
+            continue;
+        }
+        let allowed = prefix.chars().all(|c| {
+            c.is_alphanumeric()
+                || matches!(
+                    c,
+                    '@' | ':' | '~' | '/' | '\\' | '.' | '-' | '_' | '(' | ')' | '[' | ']' | ' '
+                )
+        });
+        if !allowed {
+            continue;
+        }
+        let prompt_like = prefix.contains(':')
+            || prefix.contains('@')
+            || prefix.starts_with('~')
+            || prefix.starts_with('/');
+        if !prompt_like {
+            continue;
+        }
+        let cwd = if let Some((_, dir)) = prefix.rsplit_once(':') {
+            let dir = dir.trim();
+            (!dir.is_empty()).then(|| dir.to_string())
+        } else {
+            prefix
+                .split_whitespace()
+                .next()
+                .filter(|d| d.starts_with('~') || d.starts_with('/'))
+                .map(str::to_string)
+        };
+        return Some((cwd, Some(after.trim_start().to_string())));
+    }
+    None
+}
+
+/// Every prompt line in `output`, in order.
+pub fn detect_prompts(output: &str) -> Vec<PromptLine> {
+    let mut out = Vec::new();
+    for (idx, line) in output.lines().enumerate() {
+        if let Some(mut prompt) = detect_prompt(line) {
+            prompt.line = idx;
+            out.push(prompt);
+        }
+    }
+    out
+}
+
+/// Resolve a typed `cd` against the current directory; any other command
+/// leaves the directory alone.
+fn apply_cd(current: Option<&str>, command: &str) -> Option<String> {
+    let cmd = command.trim();
+    let arg = match cmd {
+        "cd" => return Some("~".into()),
+        _ => match cmd.strip_prefix("cd ") {
+            Some(rest) => rest.trim(),
+            None => return current.map(str::to_string),
+        },
+    };
+    let arg = arg.trim_matches(|c| c == '"' || c == '\'');
+    if arg.is_empty() || arg == "~" {
+        return Some("~".into());
+    }
+    let absolute = arg.starts_with('~')
+        || arg.starts_with('/')
+        || (arg.len() >= 2 && arg.as_bytes()[1] == b':');
+    if absolute {
+        return Some(arg.to_string());
+    }
+    match current {
+        Some(base) if !base.is_empty() && base != "~" => {
+            let sep = if base.contains('\\') { '\\' } else { '/' };
+            Some(format!(
+                "{}{}{}",
+                base.trim_end_matches(['/', '\\']),
+                sep,
+                arg
+            ))
+        }
+        _ => Some(arg.to_string()),
+    }
+}
+
+/// The output printed after the most recent command prompt, up to the next
+/// prompt (a shell prompt printed after the output) or the end of the text.
+pub fn last_command_output(text: &str, prompts: &[PromptLine]) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = prompts
+        .iter()
+        .rev()
+        .find(|p| p.kind == PromptKind::Oxi || p.command.as_deref().is_some_and(|c| !c.is_empty()));
+    let Some(start) = start else {
+        return String::new();
+    };
+    let end = prompts
+        .iter()
+        .find(|p| p.line > start.line)
+        .map(|p| p.line)
+        .unwrap_or(lines.len())
+        .min(lines.len());
+    let from = (start.line + 1).min(lines.len());
+    let mut out: Vec<&str> = lines[from..end].to_vec();
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+/// Parse prompts, pair typed commands with their exit codes and work out the
+/// current directory.
+pub fn analyze(output: &str, execs: &[ExecRecord]) -> Analysis {
+    let prompts = detect_prompts(output);
+    let mut decorations: Vec<CommandDecoration> = Vec::new();
+    let oxi_lines: Vec<usize> = prompts
+        .iter()
+        .filter(|p| p.kind == PromptKind::Oxi)
+        .map(|p| p.line)
+        .collect();
+    // Pair from the end: scrollback trimming can drop the oldest echoed
+    // prompts while the execution log keeps every command.
+    let skip = execs.len().saturating_sub(oxi_lines.len());
+    for (i, line) in oxi_lines.iter().enumerate() {
+        let Some(exec) = execs.get(skip + i) else {
+            continue;
+        };
+        let status = match exec.exit_code {
+            Some(0) => CommandStatus::Success,
+            Some(_) => CommandStatus::Failure,
+            None => CommandStatus::Unknown,
+        };
+        decorations.push(CommandDecoration {
+            line: *line,
+            command: exec.command.clone(),
+            status,
+            exit_code: exec.exit_code,
+        });
+    }
+    for prompt in prompts.iter().filter(|p| p.kind != PromptKind::Oxi) {
+        if let Some(command) = prompt.command.as_deref().filter(|c| !c.is_empty()) {
+            decorations.push(CommandDecoration {
+                line: prompt.line,
+                command: command.to_string(),
+                status: CommandStatus::Unknown,
+                exit_code: None,
+            });
+        }
+    }
+    decorations.sort_by_key(|d| d.line);
+    let mut cwd: Option<String> = None;
+    for prompt in &prompts {
+        if let Some(dir) = &prompt.cwd {
+            cwd = Some(dir.clone());
+        }
+        if prompt.kind == PromptKind::Oxi {
+            if let Some(cmd) = &prompt.command {
+                cwd = apply_cd(cwd.as_deref(), cmd);
+            }
+        }
+    }
+    let last_output = last_command_output(output, &prompts);
+    Analysis {
+        prompts,
+        decorations,
+        cwd,
+        last_output,
+    }
+}
+
+/// Where the previous/next prompt jump goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptStep {
+    Previous,
+    Next,
+}
+
+/// The prompt to jump to, given the current cursor (an index into `prompts`,
+/// `None` meaning "resting at the newest prompt"). Returns the new index and
+/// the line to scroll to.
+pub fn step_prompt(
+    prompts: &[usize],
+    cursor: Option<usize>,
+    step: PromptStep,
+) -> Option<(usize, usize)> {
+    let count = prompts.len();
+    if count == 0 {
+        return None;
+    }
+    let current = cursor.unwrap_or(count - 1).min(count - 1);
+    let target = match step {
+        PromptStep::Previous => current.saturating_sub(1),
+        PromptStep::Next => (current + 1).min(count - 1),
+    };
+    Some((target, prompts[target]))
+}
+
+/// Path in the forward-slash form git-bash expects (`C:\a` → `/c/a`).
+pub fn msys_path(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        format!("/{}{}", (bytes[0] as char).to_ascii_lowercase(), &text[2..])
+    } else {
+        text
+    }
+}
+
+/// Startup file for an interactive bash session: read the user's login setup
+/// like a normal shell, then report exit code and cwd before every prompt.
+pub fn bash_hook_script(state_file: &Path) -> String {
+    let state = msys_path(state_file);
+    format!(
+        "for __oxic_rc in /etc/profile \"$HOME/.bash_profile\" \"$HOME/.bashrc\"; do\n  [ -f \"$__oxic_rc\" ] && . \"$__oxic_rc\"\ndone\nunset __oxic_rc\n__oxic_report() {{ printf '%s\\t%s\\n' \"$?\" \"$PWD\" >> '{state}'; }}\nPROMPT_COMMAND='__oxic_report'\n"
+    )
+}
+
+/// Parse one line of the hook state file: `<exit code>\t<cwd>`.
+pub fn parse_hook_report(line: &str) -> Option<(i32, String)> {
+    let (code, cwd) = line.split_once('\t')?;
+    let code = code.trim().parse::<i32>().ok()?;
+    Some((code, cwd.trim_end_matches(['\r', '\n']).to_string()))
+}
+
+fn new_hook_state_file() -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("oxicode-hook-{}-{}.state", std::process::id(), seq))
+}
+
+#[derive(Default)]
+struct HookState {
+    read_pos: u64,
+    cwd: Option<String>,
+}
+
 pub struct Terminal {
     child: Child,
     stdin: ChildStdin,
@@ -245,6 +643,10 @@ pub struct Terminal {
     pub history: Vec<String>,
     pub history_index: Option<usize>,
     pub focus: bool,
+    /// Commands forwarded to the shell, oldest first.
+    pub execs: Vec<ExecRecord>,
+    hook_file: Option<PathBuf>,
+    hook: HookState,
 }
 
 impl Terminal {
@@ -268,10 +670,22 @@ impl Terminal {
         let title = title
             .map(|t| t.to_string())
             .unwrap_or_else(|| profile.name.clone());
-        let args = profile.arg_refs();
-        let mut term = Self::spawn_program(cwd, &title, &profile.program, &args)?;
+        let mut args = profile.args.clone();
+        let mut hook_file = None;
+        if integration_enabled() && profile.id == "bash" {
+            let state = new_hook_state_file();
+            let _ = std::fs::remove_file(&state);
+            let rc = state.with_extension("sh");
+            if std::fs::write(&rc, bash_hook_script(&state)).is_ok() {
+                args = vec!["--init-file".to_string(), msys_path(&rc), "-i".to_string()];
+                hook_file = Some(state);
+            }
+        }
+        let arg_refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        let mut term = Self::spawn_program(cwd, &title, &profile.program, &arg_refs)?;
         term.shell = profile.id;
         term.shell_name = profile.name;
+        term.hook_file = hook_file;
         Ok(term)
     }
 
@@ -339,6 +753,9 @@ impl Terminal {
             history: Vec::new(),
             history_index: None,
             focus: true,
+            execs: Vec::new(),
+            hook_file: None,
+            hook: HookState::default(),
         })
     }
 
@@ -354,6 +771,10 @@ impl Terminal {
         if line.trim().is_empty() {
             return;
         }
+        self.execs.push(ExecRecord {
+            command: line.clone(),
+            exit_code: None,
+        });
         if let Ok(mut guard) = self.buffer.lock() {
             guard.0.push_str(&format!("❯ {line}\n"));
             guard.1 += 1;
@@ -373,11 +794,79 @@ impl Terminal {
         let _ = self.stdin.flush();
     }
 
-    pub fn clear(&self) {
+    pub fn clear(&mut self) {
         if let Ok(mut guard) = self.buffer.lock() {
             guard.0.clear();
             guard.1 += 1;
         }
+        self.execs.clear();
+    }
+
+    /// Pull any new prompt-hook reports (exit code + cwd) into the execution
+    /// log. A report resolves the oldest command still waiting for an exit
+    /// code; the first prompt's report (before anything ran) is discarded.
+    pub fn sync_hook(&mut self) {
+        let Some(path) = self.hook_file.clone() else {
+            return;
+        };
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            return;
+        };
+        if file.seek(SeekFrom::Start(self.hook.read_pos)).is_err() {
+            return;
+        }
+        let mut chunk = String::new();
+        if file.read_to_string(&mut chunk).is_err() {
+            return;
+        }
+        let Some(last_newline) = chunk.rfind('\n') else {
+            return;
+        };
+        let complete = &chunk[..=last_newline];
+        self.hook.read_pos += complete.len() as u64;
+        for line in complete.lines() {
+            if let Some((code, cwd)) = parse_hook_report(line) {
+                if let Some(exec) = self.execs.iter_mut().find(|e| e.exit_code.is_none()) {
+                    exec.exit_code = Some(code);
+                }
+                if !cwd.is_empty() {
+                    self.hook.cwd = Some(cwd);
+                }
+            }
+        }
+    }
+
+    /// Working directory reported by the shell hook or a parsed prompt.
+    pub fn tracked_cwd(&self) -> Option<String> {
+        self.hook.cwd.clone()
+    }
+
+    /// Record an exit code for the oldest command still waiting for one.
+    pub fn record_exit(&mut self, code: i32) {
+        if let Some(exec) = self.execs.iter_mut().find(|e| e.exit_code.is_none()) {
+            exec.exit_code = Some(code);
+        }
+    }
+
+    pub fn set_tracked_cwd(&mut self, cwd: &str) {
+        self.hook.cwd = Some(cwd.to_string());
+    }
+
+    /// The last command line forwarded to the shell.
+    pub fn last_command(&self) -> Option<String> {
+        self.execs
+            .last()
+            .map(|e| e.command.clone())
+            .or_else(|| self.history.last().cloned())
+    }
+
+    /// Prompts, decorations and cwd for the given scrollback text.
+    pub fn analyze_output(&self, output: &str) -> Analysis {
+        let mut analysis = analyze(output, &self.execs);
+        if let Some(cwd) = &self.hook.cwd {
+            analysis.cwd = Some(cwd.clone());
+        }
+        analysis
     }
 
     /// Append cleaned output straight into the scrollback, as if the shell
@@ -396,6 +885,14 @@ impl Terminal {
 
     pub fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// The process exit code once the child has finished, else `None`.
+    pub fn exit_code(&mut self) -> Option<i32> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => status.code(),
+            _ => None,
+        }
     }
 
     pub fn history_up(&mut self) {
@@ -590,6 +1087,197 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(&text[hits[0].0..hits[0].1], "héllo");
         assert_eq!(&text[hits[1].0..hits[1].1], "héllo");
+    }
+
+    // ── shell integration ──────────────────────────────────────────────────
+
+    #[test]
+    fn detects_bash_prompts_with_cwd_and_command() {
+        let p = detect_prompt("user@dev:~/repo$ cargo test").unwrap();
+        assert_eq!(p.kind, PromptKind::Bash);
+        assert_eq!(p.cwd.as_deref(), Some("~/repo"));
+        assert_eq!(p.command.as_deref(), Some("cargo test"));
+
+        let p = detect_prompt("user@dev:/srv/app$ ").unwrap();
+        assert_eq!(p.kind, PromptKind::Bash);
+        assert_eq!(p.cwd.as_deref(), Some("/srv/app"));
+        assert_eq!(p.command, None);
+
+        let p = detect_prompt("~/project $ ls -la").unwrap();
+        assert_eq!(p.cwd.as_deref(), Some("~/project"));
+        assert_eq!(p.command.as_deref(), Some("ls -la"));
+
+        let p = detect_prompt("(venv) user@dev:~/api# make").unwrap();
+        assert_eq!(p.cwd.as_deref(), Some("~/api"));
+        assert_eq!(p.command.as_deref(), Some("make"));
+
+        assert!(detect_prompt("error: expected $foo").is_none());
+        assert!(detect_prompt("price$ ").is_none());
+        assert!(detect_prompt("cargo build finished").is_none());
+    }
+
+    #[test]
+    fn detects_pwsh_cmd_and_oxi_prompts() {
+        let p = detect_prompt("PS C:\\work> cargo test").unwrap();
+        assert_eq!(p.kind, PromptKind::PowerShell);
+        assert_eq!(p.cwd.as_deref(), Some("C:\\work"));
+        assert_eq!(p.command.as_deref(), Some("cargo test"));
+
+        let p = detect_prompt("PS C:\\Users\\dev>").unwrap();
+        assert_eq!(p.cwd.as_deref(), Some("C:\\Users\\dev"));
+        assert_eq!(p.command, None);
+
+        let p = detect_prompt("PS> Get-Date").unwrap();
+        assert_eq!(p.kind, PromptKind::PowerShell);
+        assert_eq!(p.cwd, None);
+        assert_eq!(p.command.as_deref(), Some("Get-Date"));
+
+        let p = detect_prompt("C:\\Users\\dev>dir /b").unwrap();
+        assert_eq!(p.kind, PromptKind::Cmd);
+        assert_eq!(p.cwd.as_deref(), Some("C:\\Users\\dev"));
+        assert_eq!(p.command.as_deref(), Some("dir /b"));
+
+        let p = detect_prompt("❯ echo hi").unwrap();
+        assert_eq!(p.kind, PromptKind::Oxi);
+        assert_eq!(p.command.as_deref(), Some("echo hi"));
+
+        assert!(detect_prompt("PS odd line without prompt").is_none());
+        assert!(detect_prompt("C: is a drive").is_none());
+    }
+
+    #[test]
+    fn decorations_follow_typed_commands_and_exit_codes() {
+        let output = "❯ cargo test\nrunning 3 tests\nerror: failed\n❯ echo hi\nhi\n❯ cargo build\n";
+        let execs = vec![
+            ExecRecord {
+                command: "cargo test".into(),
+                exit_code: Some(101),
+            },
+            ExecRecord {
+                command: "echo hi".into(),
+                exit_code: Some(0),
+            },
+            ExecRecord {
+                command: "cargo build".into(),
+                exit_code: None,
+            },
+        ];
+        let analysis = analyze(output, &execs);
+        let lines: Vec<usize> = analysis.decorations.iter().map(|d| d.line).collect();
+        assert_eq!(lines, vec![0, 3, 5]);
+        assert_eq!(analysis.decorations[0].status, CommandStatus::Failure);
+        assert_eq!(analysis.decorations[0].exit_code, Some(101));
+        assert_eq!(analysis.decorations[1].status, CommandStatus::Success);
+        assert_eq!(analysis.decorations[2].status, CommandStatus::Unknown);
+    }
+
+    #[test]
+    fn decorations_pair_with_live_shell_prompts_too() {
+        let output = "user@dev:~$ ls\nfile.txt\nPS C:\\work> dir\nPS C:\\work> ";
+        let analysis = analyze(output, &[]);
+        assert_eq!(analysis.decorations.len(), 2);
+        assert_eq!(analysis.decorations[0].line, 0);
+        assert_eq!(analysis.decorations[0].command, "ls");
+        assert_eq!(analysis.decorations[1].line, 2);
+        assert_eq!(analysis.decorations[1].command, "dir");
+        assert_eq!(analysis.cwd.as_deref(), Some("C:\\work"));
+    }
+
+    #[test]
+    fn output_of_last_command_sits_between_prompts() {
+        let output = "❯ echo one\none\n❯ echo two\ntwo\nthree\n";
+        let analysis = analyze(output, &[]);
+        assert_eq!(analysis.last_output, "two\nthree");
+
+        let with_shell_prompt = "❯ ls\nfile.txt\nuser@host:~$ ";
+        let analysis = analyze(with_shell_prompt, &[]);
+        assert_eq!(analysis.last_output, "file.txt");
+
+        let ps = "PS C:\\work> cargo test\nerror: boom\nPS C:\\work> ";
+        let analysis = analyze(ps, &[]);
+        assert_eq!(analysis.last_output, "error: boom");
+
+        let analysis = analyze("no prompts here", &[]);
+        assert_eq!(analysis.last_output, "");
+    }
+
+    #[test]
+    fn cd_commands_are_tracked_as_cwd_fallback() {
+        let output = "❯ cd projects\n❯ cd ..\n❯ cd D:\\work\\app\n❯ cd src\n";
+        let analysis = analyze(output, &[]);
+        assert_eq!(analysis.cwd.as_deref(), Some("D:\\work\\app\\src"));
+
+        let output = "~/repo$ cd src\n~/repo/src$ ls\n";
+        let analysis = analyze(output, &[]);
+        assert_eq!(analysis.cwd.as_deref(), Some("~/repo/src"));
+    }
+
+    #[test]
+    fn prompt_stepping_walks_previous_and_next() {
+        let prompts = vec![2usize, 8, 15];
+        assert_eq!(
+            step_prompt(&prompts, None, PromptStep::Previous),
+            Some((1, 8))
+        );
+        assert_eq!(
+            step_prompt(&prompts, Some(1), PromptStep::Previous),
+            Some((0, 2))
+        );
+        assert_eq!(
+            step_prompt(&prompts, Some(0), PromptStep::Previous),
+            Some((0, 2))
+        );
+        assert_eq!(
+            step_prompt(&prompts, Some(1), PromptStep::Next),
+            Some((2, 15))
+        );
+        assert_eq!(
+            step_prompt(&prompts, Some(2), PromptStep::Next),
+            Some((2, 15))
+        );
+        assert_eq!(step_prompt(&prompts, None, PromptStep::Next), Some((2, 15)));
+        assert_eq!(step_prompt(&[], None, PromptStep::Next), None);
+    }
+
+    #[test]
+    fn bash_hook_script_reports_exit_and_cwd() {
+        let state = PathBuf::from("C:\\Users\\dev\\AppData\\Local\\Temp\\hook.state");
+        let script = bash_hook_script(&state);
+        assert!(script.contains("PROMPT_COMMAND='__oxic_report'"));
+        assert!(script.contains("/c/Users/dev/AppData/Local/Temp/hook.state"));
+        assert!(script.contains("\"$?\""));
+        assert!(script.contains("\"$PWD\""));
+        assert_eq!(msys_path(Path::new("/tmp/x")), "/tmp/x");
+        assert_eq!(
+            parse_hook_report("0\t/home/dev"),
+            Some((0, "/home/dev".into()))
+        );
+        assert_eq!(
+            parse_hook_report("127\tC:\\work\r"),
+            Some((127, "C:\\work".into()))
+        );
+        assert_eq!(parse_hook_report("not a report"), None);
+    }
+
+    #[test]
+    fn terminal_records_execs_and_exit_codes() {
+        let cwd = std::env::temp_dir();
+        #[cfg(windows)]
+        let mut term = Terminal::spawn_program(&cwd, "stub", "cmd", &["/C", "exit"]).unwrap();
+        #[cfg(not(windows))]
+        let mut term = Terminal::spawn_program(&cwd, "stub", "/bin/sh", &["-c", "exit"]).unwrap();
+        term.run("echo hi");
+        term.run("false");
+        assert_eq!(term.execs.len(), 2);
+        term.record_exit(0);
+        term.record_exit(1);
+        assert_eq!(term.execs[0].exit_code, Some(0));
+        assert_eq!(term.execs[1].exit_code, Some(1));
+        assert_eq!(term.last_command().as_deref(), Some("false"));
+        let (_, text) = term.snapshot();
+        let analysis = term.analyze_output(&text);
+        assert_eq!(analysis.decorations.len(), 2);
+        assert_eq!(analysis.decorations[1].status, CommandStatus::Failure);
     }
 
     #[test]

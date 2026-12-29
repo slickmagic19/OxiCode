@@ -30,6 +30,11 @@ pub struct SettingsAction {
     pub install_shell: bool,
     pub uninstall_shell: bool,
     pub open_tasks_json: bool,
+    pub open_settings_json: bool,
+    pub open_workspace_settings_json: bool,
+    pub import_theme: bool,
+    /// Stored theme key to delete from the themes folder.
+    pub remove_theme: Option<String>,
     pub close: bool,
 }
 
@@ -151,6 +156,16 @@ struct State {
 
 fn state_id() -> egui::Id {
     egui::Id::unique("settings-state")
+}
+
+fn override_count_id() -> egui::Id {
+    egui::Id::unique("oxicode.settings.workspace_overrides")
+}
+
+/// How many setting keys the open workspace's `.oxicode/settings.json`
+/// overrides, for the note above the settings list.
+pub fn set_workspace_override_count(ctx: &egui::Context, count: usize) {
+    ctx.data_mut(|d| d.insert_temp(override_count_id(), count));
 }
 
 /// True while a shortcut row is waiting for its next key chord, so the app's
@@ -356,12 +371,26 @@ pub fn show(
     }
 
     // ── The list itself.
-    let content = egui::Rect::from_min_max(
+    let list_rect = egui::Rect::from_min_max(
         pos2(
             body.left() + rail_w + if rail_w > 0.0 { 1.0 } else { 0.0 },
             body.top(),
         ),
         body.max,
+    );
+    let bar_h = 30.0f32;
+    let bar_rect = egui::Rect::from_min_max(
+        list_rect.min,
+        pos2(
+            list_rect.right(),
+            (list_rect.top() + bar_h).min(list_rect.bottom()),
+        ),
+    );
+    let overrides = ctx.data(|d| d.get_temp::<usize>(override_count_id()).unwrap_or(0));
+    settings_bar(ui, bar_rect, theme, overrides, &mut action);
+    let content = egui::Rect::from_min_max(
+        pos2(list_rect.left(), bar_rect.bottom()),
+        list_rect.max,
     );
     let mut content_ui = ui.new_child(
         egui::UiBuilder::new()
@@ -590,6 +619,42 @@ fn settings_tab(ui: &mut Ui, rect: egui::Rect, theme: &Theme, action: &mut Setti
     if resp.clicked() {
         action.close = true;
     }
+}
+
+fn settings_bar(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    theme: &Theme,
+    overrides: usize,
+    action: &mut SettingsAction,
+) {
+    ui.painter().rect_filled(rect, 0.0, theme.bg);
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, theme.border_soft),
+    );
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(PAD * 0.6, 0.0)))
+            .layout(Layout::left_to_right(egui::Align::Center)),
+    );
+    bar.spacing_mut().item_spacing.x = 8.0;
+    if overrides > 0 {
+        let note = if overrides == 1 {
+            "1 setting is overridden by .oxicode/settings.json".to_string()
+        } else {
+            format!("{overrides} settings are overridden by .oxicode/settings.json")
+        };
+        bar.label(RichText::new(note).size(11.5).color(theme.text_dim));
+    }
+    bar.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+        if crate::ui::ghost_button(ui, "Open Workspace Settings (JSON)", theme).clicked() {
+            action.open_workspace_settings_json = true;
+        }
+        if crate::ui::ghost_button(ui, "Open Settings (JSON)", theme).clicked() {
+            action.open_settings_json = true;
+        }
+    });
 }
 
 fn search_row(
@@ -950,6 +1015,105 @@ fn editor_fonts(
         }
         action.edited |= out.changed;
     }
+    let imported = crate::theme_import::list();
+    let current_key = s.custom_theme().map(str::to_string);
+    if rows.hit(
+        "Editor: Theme",
+        "Dark, Light, or a VS Code colour theme imported into OxiCode.",
+    ) {
+        let mut labels: Vec<String> = vec!["Dark".into(), "Light".into()];
+        labels.extend(imported.iter().map(|t| t.name.clone()));
+        let index = current_key
+            .as_deref()
+            .and_then(|key| imported.iter().position(|t| t.key == key))
+            .map(|i| i + 2)
+            .unwrap_or_else(|| if s.mode() == theme::Mode::Light { 1 } else { 0 });
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Theme",
+            "Dark, Light, or a VS Code colour theme imported into OxiCode.",
+            s.custom_theme() != d.custom_theme() || s.mode() != d.mode(),
+            220.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "color-theme", &label_refs, index) {
+                Some(picked) if picked != index => {
+                    if picked == 0 {
+                        s.set_custom_theme(None);
+                        s.set_mode(theme::Mode::Dark);
+                    } else if picked == 1 {
+                        s.set_custom_theme(None);
+                        s.set_mode(theme::Mode::Light);
+                    } else if let Some(imported_theme) = imported.get(picked - 2) {
+                        s.set_custom_theme(Some(&imported_theme.key));
+                    }
+                    true
+                }
+                _ => false,
+            },
+        );
+        if out.reset {
+            s.set_custom_theme(d.custom_theme());
+            s.set_mode(d.mode());
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Import Theme…",
+        "Load a VS Code colour theme (*.json / *.jsonc) into OxiCode's themes folder and apply it.",
+    ) {
+        let _ = setting(
+            ui,
+            theme,
+            "Editor: Import Theme…",
+            "Load a VS Code colour theme (*.json / *.jsonc) into OxiCode's themes folder and apply it.",
+            false,
+            150.0,
+            26.0,
+            |ui| {
+                if crate::ui::secondary_button(ui, "Import Theme…", theme).clicked() {
+                    action.import_theme = true;
+                }
+                false
+            },
+        );
+    }
+    if let Some(key) = current_key.clone() {
+        if rows.hit(
+            "Editor: Remove Imported Theme",
+            "Delete the selected imported theme from OxiCode and return to the built-in palette.",
+        ) {
+            let name = imported
+                .iter()
+                .find(|t| t.key == key)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| key.clone());
+            let desc = format!(
+                "Delete “{name}” from the themes folder and return to the built-in palette."
+            );
+            let out = setting(
+                ui,
+                theme,
+                "Editor: Remove Imported Theme",
+                &desc,
+                false,
+                150.0,
+                26.0,
+                |ui| {
+                    if crate::ui::secondary_button(ui, "Remove Theme", theme).clicked() {
+                        action.remove_theme = Some(key.clone());
+                        s.set_custom_theme(None);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
+            action.edited |= out.changed;
+        }
+    }
     if rows.hit(
         "Editor: Accent Color",
         "Tints buttons, focus rings, links and the selection.",
@@ -1168,7 +1332,7 @@ fn text_editor(
             82.0,
             26.0,
             |ui| {
-                let changed = number_field(ui, theme, "sticky-lines", &mut lines, 0.0, 5.0, 1.0);
+                let changed = number_field(ui, theme, "sticky-lines", &mut lines, 0.0, 2.0, 1.0);
                 s.sticky_lines = lines.round() as usize;
                 changed
             },
@@ -1179,76 +1343,93 @@ fn text_editor(
         }
         action.edited |= out.changed;
     }
-}
-
-/// Wrapping set of on/off chips, one per language, for the ghost-text language
-/// allow list. Returns true when any language was toggled.
-fn ghost_language_picker(ui: &mut Ui, theme: &Theme, disabled: &mut Vec<String>) -> bool {
-    let langs = crate::completion::TOGGLE_LANGUAGES;
-    let width = ui.available_width().max(120.0);
-    let cols = (width / 96.0).floor().max(2.0) as usize;
-    let gap = 4.0;
-    let chip_w = ((width - gap * (cols as f32 - 1.0)) / cols as f32).max(48.0);
-    let chip_h = 18.0;
-    let rows = langs.len().div_ceil(cols);
-    let (rect, _) = ui.allocate_exact_size(
-        vec2(width, rows as f32 * (chip_h + gap) - gap),
-        Sense::hover(),
-    );
-    let mut changed = false;
-    for (i, label) in langs.iter().enumerate() {
-        let col = i % cols;
-        let row = i / cols;
-        let chip = egui::Rect::from_min_size(
-            pos2(
-                rect.left() + col as f32 * (chip_w + gap),
-                rect.top() + row as f32 * (chip_h + gap),
-            ),
-            vec2(chip_w, chip_h),
-        );
-        let resp = ui.interact(
-            chip,
-            ui.scope_id().with(("ghost-lang", *label)),
-            Sense::click(),
-        );
-        let enabled = !disabled.iter().any(|l| l.eq_ignore_ascii_case(label));
-        let fill = if enabled {
-            theme
-                .accent
-                .gamma_multiply(if resp.hovered() { 0.32 } else { 0.22 })
-        } else if resp.hovered() {
-            theme.surface_hi
-        } else {
-            theme.bg
-        };
-        let stroke = if enabled { theme.accent } else { theme.border };
-        ui.painter().rect(
-            chip,
-            CornerRadius::same(4),
-            fill,
-            Stroke::new(1.0, stroke),
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            chip.center(),
-            egui::Align2::CENTER_CENTER,
-            *label,
-            theme::ui_medium(10.0),
-            if enabled {
-                theme.text
-            } else {
-                theme.text_faint
+    if rows.hit(
+        "Editor: Render Whitespace",
+        "Show middle dots for spaces and arrows for tabs.",
+    ) {
+        let choices = ["Off", "Selection", "All"];
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Render Whitespace",
+            "Show middle dots for spaces and arrows for tabs.",
+            s.render_whitespace != d.render_whitespace,
+            186.0,
+            26.0,
+            |ui| {
+                let index = match s.render_whitespace {
+                    crate::config::WhitespaceMode::Off => 0,
+                    crate::config::WhitespaceMode::Selection => 1,
+                    crate::config::WhitespaceMode::All => 2,
+                };
+                match dropdown(ui, theme, "render-whitespace", &choices, index) {
+                    Some(0) => {
+                        s.render_whitespace = crate::config::WhitespaceMode::Off;
+                        true
+                    }
+                    Some(1) => {
+                        s.render_whitespace = crate::config::WhitespaceMode::Selection;
+                        true
+                    }
+                    Some(_) => {
+                        s.render_whitespace = crate::config::WhitespaceMode::All;
+                        true
+                    }
+                    None => false,
+                }
             },
         );
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if out.reset {
+            s.render_whitespace = d.render_whitespace;
+            action.edited = true;
         }
-        if resp.clicked() {
-            crate::completion::set_language_enabled(disabled, label, !enabled);
-            changed = true;
-        }
+        action.edited |= out.changed;
     }
-    changed
+    if rows.hit(
+        "Editor: Ruler Column",
+        "Draw a subtle vertical ruler at this column; 0 turns it off.",
+    ) {
+        let mut column = s.editor_ruler_column as f32;
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Ruler Column",
+            "Draw a subtle vertical ruler at this column; 0 turns it off.",
+            s.editor_ruler_column != d.editor_ruler_column,
+            82.0,
+            26.0,
+            |ui| {
+                let changed = number_field(ui, theme, "ruler-column", &mut column, 0.0, 200.0, 1.0);
+                s.editor_ruler_column = column.round() as usize;
+                changed
+            },
+        );
+        if out.reset {
+            s.editor_ruler_column = d.editor_ruler_column;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Editor: Minimap",
+        "Show a right-side minimap for files under 200 KB.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Minimap",
+            "Show a right-side minimap for files under 200 KB.",
+            s.minimap != d.minimap,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.minimap),
+        );
+        if out.reset {
+            s.minimap = d.minimap;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
 }
 
 fn workbench(
@@ -1464,46 +1645,6 @@ fn features(
         );
         if out.reset {
             s.autosave = d.autosave;
-            action.edited = true;
-        }
-        action.edited |= out.changed;
-    }
-    if rows.hit(
-        "Editor: Ghost-Text Completion",
-        "Show inline AI suggestions after the caret. Tab accepts, Esc dismisses. Requires the Kilo sign-in the agent panel uses.",
-    ) {
-        let out = setting(
-            ui,
-            theme,
-            "Editor: Ghost-Text Completion",
-            "Show inline AI suggestions after the caret. Tab accepts, Esc dismisses. Requires the Kilo sign-in the agent panel uses.",
-            s.ghost_text_enabled != d.ghost_text_enabled,
-            34.0,
-            18.0,
-            |ui| toggle(ui, theme, &mut s.ghost_text_enabled),
-        );
-        if out.reset {
-            s.ghost_text_enabled = d.ghost_text_enabled;
-            action.edited = true;
-        }
-        action.edited |= out.changed;
-    }
-    if rows.hit(
-        "Editor: Ghost-Text Languages",
-        "Choose which languages show inline AI suggestions. Plain text never does.",
-    ) {
-        let out = setting(
-            ui,
-            theme,
-            "Editor: Ghost-Text Languages",
-            "Choose which languages show inline AI suggestions. Plain text never does.",
-            s.ghost_text_disabled_languages != d.ghost_text_disabled_languages,
-            420.0,
-            66.0,
-            |ui| ghost_language_picker(ui, theme, &mut s.ghost_text_disabled_languages),
-        );
-        if out.reset {
-            s.ghost_text_disabled_languages = d.ghost_text_disabled_languages.clone();
             action.edited = true;
         }
         action.edited |= out.changed;
@@ -1755,6 +1896,58 @@ fn features(
         action.edited |= out.changed;
     }
     if rows.hit(
+        "Terminal: Panel Position",
+        "Dock the integrated terminal below the editor or to the right of it.",
+    ) {
+        let labels = ["Bottom", "Right"];
+        let current = usize::from(s.terminal_position.eq_ignore_ascii_case("right"));
+        let out = setting(
+            ui,
+            theme,
+            "Terminal: Panel Position",
+            "Dock the integrated terminal below the editor or to the right of it.",
+            s.terminal_position != d.terminal_position,
+            150.0,
+            26.0,
+            |ui| match dropdown(ui, theme, "terminal-position", &labels, current) {
+                Some(0) => {
+                    s.terminal_position = "bottom".to_string();
+                    true
+                }
+                Some(1) => {
+                    s.terminal_position = "right".to_string();
+                    true
+                }
+                _ => false,
+            },
+        );
+        if out.reset {
+            s.terminal_position = d.terminal_position.clone();
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
+        "Terminal: Shell Integration",
+        "Track commands, exit codes and the working directory with a prompt hook and prompt parsing.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Terminal: Shell Integration",
+            "Track commands, exit codes and the working directory with a prompt hook and prompt parsing.",
+            s.terminal_integration != d.terminal_integration,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.terminal_integration),
+        );
+        if out.reset {
+            s.terminal_integration = d.terminal_integration;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    if rows.hit(
         "Terminal: Default Shell",
         "Shell used for new terminal tabs. Auto picks the platform default.",
     ) {
@@ -1963,6 +2156,148 @@ fn application(
         );
         action.edited |= out.changed;
     }
+    let ollama_probe = crate::agent::ollama::cached_probe();
+    if ollama_probe.running {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    let ollama_base_desc = "Ollama server URL for the local model provider. Default: http://127.0.0.1:11434.";
+    if rows.hit("Ollama: Server", ollama_base_desc) {
+        let base = crate::agent::ollama::normalize_base(&s.ollama_base_url);
+        let status = if ollama_probe.running && ollama_probe.base == base {
+            "Checking…".to_string()
+        } else if ollama_probe.checked && ollama_probe.base == base {
+            if ollama_probe.reachable {
+                format!(
+                    "Reachable at {} · {} model{}",
+                    base,
+                    ollama_probe.models.len(),
+                    if ollama_probe.models.len() == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "Not reachable at {} — {}",
+                    base,
+                    ollama_probe.error.clone().unwrap_or_default()
+                )
+            }
+        } else {
+            "Click Detect to check whether Ollama is running and list its models.".to_string()
+        };
+        let desc = format!("{ollama_base_desc} {status}");
+        let out = setting(
+            ui,
+            theme,
+            "Ollama: Server",
+            &desc,
+            s.ollama_base_url != d.ollama_base_url,
+            248.0,
+            26.0,
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let changed = text_field(
+                    ui,
+                    theme,
+                    "ollama-base-url",
+                    &mut s.ollama_base_url,
+                    164.0,
+                    "http://127.0.0.1:11434",
+                );
+                if crate::ui::secondary_button(ui, "Detect", theme).clicked() {
+                    crate::agent::ollama::probe_async(&s.ollama_base_url);
+                }
+                changed
+            },
+        );
+        if out.reset {
+            s.ollama_base_url = d.ollama_base_url.clone();
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    let ollama_buf = crate::agent::ollama::OllamaClient::new(&s.ollama_base_url);
+    let ollama_models: Vec<String> = if ollama_probe.checked
+        && ollama_probe.base == ollama_buf.base()
+        && ollama_probe.reachable
+    {
+        ollama_probe.models.clone()
+    } else {
+        Vec::new()
+    };
+    let ollama_model_desc = "The local Ollama model the agent and completions use. Type a name or pick one the server reports.";
+    if rows.hit("Ollama: Model", ollama_model_desc) {
+        let height = if ollama_models.is_empty() {
+            26.0
+        } else {
+            26.0 + 22.0 * ollama_models.len().min(4) as f32
+        };
+        let models = ollama_models.clone();
+        let out = setting(
+            ui,
+            theme,
+            "Ollama: Model",
+            ollama_model_desc,
+            s.ollama_model != d.ollama_model,
+            300.0,
+            height,
+            |ui| {
+                let mut changed = false;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    changed |= text_field(
+                        ui,
+                        theme,
+                        "ollama-model",
+                        &mut s.ollama_model,
+                        220.0,
+                        "qwen2.5-coder:7b",
+                    );
+                    if !models.is_empty() {
+                        for chunk in models.chunks(2) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for name in chunk {
+                                    let selected = s.ollama_model.trim() == name;
+                                    let label =
+                                        RichText::new(name).size(10.5).color(if selected {
+                                            theme.accent_text
+                                        } else {
+                                            theme.text_dim
+                                        });
+                                    let button = egui::Button::new(label)
+                                        .fill(if selected {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.surface_hi
+                                        })
+                                        .stroke(Stroke::new(1.0, theme.border))
+                                        .corner_radius(CornerRadius::same(10));
+                                    if ui.add(button).clicked() {
+                                        s.ollama_model = name.clone();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                });
+                if changed {
+                    let trimmed = s.ollama_model.trim();
+                    if !trimmed.is_empty() {
+                        s.model = Some(crate::agent::ollama::choice_for(trimmed));
+                    } else if s.model.as_ref().is_some_and(|m| m.is_ollama()) {
+                        s.model = None;
+                    }
+                }
+                changed
+            },
+        );
+        if out.reset {
+            s.ollama_model = d.ollama_model.clone();
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+
     let usage_desc = format!(
         "{} in · {} out · {} total · {} — counted from every message in the active session.",
         format_tokens(usage.input),

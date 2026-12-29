@@ -1,7 +1,8 @@
+use crate::config::WhitespaceMode;
 use crate::editor::{Buffer, Move, Pos};
 use crate::highlight::{Highlighter, Span};
 use crate::icons::Icon;
-use crate::theme::{self, Theme};
+use crate::theme::{self, space, Theme};
 use egui::{
     pos2, vec2, Color32, CornerRadius, CursorIcon, Event, FontId, Key, Margin, PointerButton, Rect,
     RichText, Sense, Stroke, Ui,
@@ -18,6 +19,8 @@ pub struct OpenFile {
     /// Preview tabs are replaced by the next single-clicked file, until the
     /// person edits them or opens them deliberately.
     pub preview: bool,
+    /// Pinned tabs sort to the left and survive Close Others and Close All.
+    pub pinned: bool,
     spans: Vec<Vec<Span>>,
     spans_rev: u64,
     pub view: ViewState,
@@ -34,6 +37,200 @@ pub fn place_tab(open: &mut Vec<OpenFile>, active: &mut Option<usize>, tab: Open
     }
     open.push(tab);
     *active = Some(open.len() - 1);
+}
+
+/// Reorder the strip so pinned tabs sit left-most, keeping each group's
+/// relative order; `active` follows the tab it pointed at.
+pub fn sort_pins(open: &mut Vec<OpenFile>, active: &mut Option<usize>) {
+    let n = open.len();
+    let order: Vec<usize> = (0..n)
+        .filter(|&i| open[i].pinned)
+        .chain((0..n).filter(|&i| !open[i].pinned))
+        .collect();
+    if order.iter().enumerate().all(|(new, &old)| new == old) {
+        return;
+    }
+    let mut old: Vec<Option<OpenFile>> = open.drain(..).map(Some).collect();
+    for i in order.iter() {
+        if let Some(tab) = old[*i].take() {
+            open.push(tab);
+        }
+    }
+    if let Some(a) = active.as_mut() {
+        if let Some(pos) = order.iter().position(|&from| from == *a) {
+            *a = pos;
+        }
+    }
+}
+
+/// Pin or unpin tab `idx`; pinning also promotes a preview tab and the tab
+/// moves into the pinned group at the left edge of the strip.
+pub fn set_pinned(open: &mut Vec<OpenFile>, active: &mut Option<usize>, idx: usize, pinned: bool) {
+    if let Some(tab) = open.get_mut(idx) {
+        tab.pinned = pinned;
+        if pinned {
+            tab.preview = false;
+        }
+    }
+    sort_pins(open, active);
+}
+
+/// Close Others keeps the clicked tab plus every pinned tab.
+pub fn close_others_keeps(open: &[OpenFile], keep: usize, idx: usize) -> bool {
+    idx == keep || open.get(idx).is_some_and(|f| f.pinned)
+}
+
+/// Close All closes unpinned tabs; pinned ones stay until closed explicitly.
+pub fn close_all_closes(tab: &OpenFile) -> bool {
+    !tab.pinned
+}
+
+/// A preview tab becomes permanent once its buffer holds unsaved edits.
+pub fn promote_dirty(open: &mut [OpenFile]) {
+    for file in open {
+        if file.preview && file.buffer.dirty {
+            file.preview = false;
+        }
+    }
+}
+
+/// A closed tab kept for Ctrl+Shift+T: its file, caret and scroll offset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClosedTab {
+    pub path: std::path::PathBuf,
+    pub line: usize,
+    pub col: usize,
+    pub scroll: f32,
+}
+
+impl ClosedTab {
+    pub fn from_tab(tab: &OpenFile) -> Option<Self> {
+        let path = tab.buffer.path.clone()?;
+        Some(Self {
+            path,
+            line: tab.buffer.cursor.line,
+            col: tab.buffer.cursor.col,
+            scroll: tab.view.scroll_y,
+        })
+    }
+}
+
+/// Bounded stack of recently closed tabs; the newest close reopens first.
+#[derive(Default, Clone, Debug)]
+pub struct ClosedTabs {
+    stack: Vec<ClosedTab>,
+}
+
+/// How many closed tabs are kept for Reopen Closed Tab.
+pub const CLOSED_TAB_LIMIT: usize = 15;
+
+impl ClosedTabs {
+    pub fn push(&mut self, tab: ClosedTab) {
+        self.stack.push(tab);
+        if self.stack.len() > CLOSED_TAB_LIMIT {
+            self.stack.remove(0);
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<ClosedTab> {
+        self.stack.pop()
+    }
+
+    pub fn len(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    /// Point stacked entries at the new path after a rename or move.
+    pub fn remap(&mut self, from: &std::path::Path, to: &std::path::Path) {
+        for tab in &mut self.stack {
+            if let Some(updated) = crate::fs_ops::remap_path(&tab.path, from, to) {
+                tab.path = updated;
+            }
+        }
+    }
+}
+
+/// A small pushpin glyph for a pinned tab's title bar.
+pub fn paint_pin(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let head = Rect::from_center_size(center + vec2(-1.0, -2.5), vec2(7.0, 4.5));
+    painter.rect_filled(head, CornerRadius::same(1), color);
+    painter.line_segment(
+        [center + vec2(-3.5, 0.5), center + vec2(3.5, 0.5)],
+        Stroke::new(1.6, color),
+    );
+    painter.line_segment(
+        [center + vec2(0.0, 0.5), center + vec2(0.0, 4.5)],
+        Stroke::new(1.4, color),
+    );
+}
+
+/// Slot width of a tab title: the design width plus room for the pin glyph.
+pub fn tab_slot_width(file: &OpenFile, name: &str) -> f32 {
+    crate::design::tab_width(name) + if file.pinned { 13.0 } else { 0.0 }
+}
+
+/// Paint one tab's file icon, pin glyph and title inside `rect`. The close
+/// control stays with the caller; preview titles are drawn italic.
+pub fn paint_tab(ui: &mut Ui, rect: Rect, file: &OpenFile, active: bool, name: &str) {
+    let t = theme::active();
+    let icon = file
+        .buffer
+        .path
+        .as_ref()
+        .map(|p| crate::file_icons::for_path(p))
+        .unwrap_or_else(|| crate::file_icons::FileIcon {
+            icon: Icon::File,
+            color: t.text_faint,
+        });
+    let icon_color = crate::file_icons::tab_icon_color(icon, active);
+    crate::icons::paint(
+        ui.painter(),
+        Rect::from_min_size(rect.min + vec2(space::M, 12.0), vec2(14.0, 14.0)),
+        icon.icon,
+        icon_color,
+        1.1,
+    );
+    let pin_width = if file.pinned {
+        paint_pin(
+            ui.painter(),
+            pos2(rect.right() - 30.0, rect.center().y),
+            if active { t.accent } else { t.text_dim },
+        );
+        13.0
+    } else {
+        0.0
+    };
+    let label = crate::design::ellipsize(name, rect.width() - 56.0 - pin_width, 6.8);
+    let font = if active {
+        theme::ui_medium(12.5)
+    } else {
+        theme::ui_font(12.5)
+    };
+    let color = if active { t.text } else { t.text_dim };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &label,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color,
+            italics: file.preview,
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        pos2(
+            rect.left() + space::M + 19.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        color,
+    );
 }
 
 /// Collapsed regions, keyed by the line that opens them.
@@ -400,8 +597,8 @@ pub struct ViewState {
     pub snippet: Option<crate::snippets::Session>,
     /// Inline picker for a typed prefix that matches more than one snippet.
     pub snippet_picker: Option<crate::snippets::Picker>,
-    /// Inline AI suggestion painted after the caret, not yet in the buffer.
-    pub ghost: crate::completion::GhostText,
+    /// Downscaled density map for the right-side minimap, per buffer revision.
+    pub minimap: crate::ui::minimap::MinimapCache,
     /// Working-tree diff lines shown as green/amber inline change markers.
     pub inline_marks: Vec<crate::git::LineMark>,
     /// Insert matching brackets and quotes as the person types.
@@ -453,7 +650,7 @@ impl Default for ViewState {
             keyboard: false,
             snippet: None,
             snippet_picker: None,
-            ghost: crate::completion::GhostText::default(),
+            minimap: crate::ui::minimap::MinimapCache::default(),
             inline_marks: Vec::new(),
             auto_close: true,
         }
@@ -641,6 +838,7 @@ impl OpenFile {
             buffer,
             image: None,
             preview: false,
+            pinned: false,
             spans: Vec::new(),
             spans_rev: 0,
             view: ViewState::default(),
@@ -677,6 +875,12 @@ pub struct EditorStyle {
     pub rainbow: bool,
     /// Pinned header rows; zero turns sticky scroll off.
     pub sticky: usize,
+    /// When to mark spaces and tabs with dots and arrows.
+    pub whitespace: WhitespaceMode,
+    /// Column where the vertical ruler is drawn; zero turns it off.
+    pub ruler: usize,
+    /// Draw the right-side minimap for files under its size limit.
+    pub minimap: bool,
     /// Indent width the person picked; `None` detects it from the file.
     pub indent: Option<usize>,
     /// Compiler problems for this file: `(line, col, is_error)`, 1-based.
@@ -912,9 +1116,9 @@ pub struct EditorOutput {
     pub run_test: Option<usize>,
     /// 0-based line whose gutter breakpoint dot was clicked (or its number).
     pub toggle_breakpoint: Option<usize>,
-    /// The ghost suggestion was accepted, dismissed or invalidated this frame;
-    /// the app cancels any in-flight completion request.
-    pub ghost_done: bool,
+    /// Screen rect of the start of the current selection (or caret line start),
+    /// used to anchor the inline AI edit popup above it.
+    pub selection_anchor: Option<Rect>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -932,6 +1136,8 @@ pub enum EditorCommand {
     InsertSnippet,
     /// Revert the whole working-tree hunk touching this 0-based line.
     RevertChange(usize),
+    /// Open the inline "Edit with AI…" instruction box for the selection.
+    EditWithAi,
 }
 
 /// Which line the context-menu pointer is over, or `None` when the menu was
@@ -959,6 +1165,43 @@ fn hovered_gutter_line(
     })
 }
 
+/// Screen rect of the selection's first line, where the inline AI edit popup
+/// anchors. Falls back to the caret line when nothing is selected.
+fn selection_anchor_rect(
+    buffer: &Buffer,
+    text_rect: Rect,
+    view: &ViewState,
+    wrap: Option<&WrapLayout>,
+    char_w: f32,
+    row_h: f32,
+) -> Option<Rect> {
+    let lines = buffer.line_count();
+    if lines == 0 {
+        return None;
+    }
+    let (start, end) = match buffer.selection() {
+        Some(sel) => sel,
+        None => (buffer.cursor, buffer.cursor),
+    };
+    let line = start.line.min(lines - 1);
+    let (top, x) = match wrap {
+        Some(w) => (
+            text_rect.top() + w.tops.get(line).copied().unwrap_or(0.0) - view.scroll_y,
+            text_rect.left(),
+        ),
+        None => {
+            let chars = buffer.line_chars(line);
+            let map = char_map(&chars, 4);
+            let col = if start.line == end.line { start.col } else { 0 };
+            (
+                text_rect.top() + view.folds.row_of(line) as f32 * row_h - view.scroll_y,
+                text_rect.left() + map[col.min(chars.len())] as f32 * char_w - view.scroll_x,
+            )
+        }
+    };
+    Some(Rect::from_min_size(pos2(x, top), vec2(1.0, row_h)))
+}
+
 /// Faint row tint and gutter bar colour for an inline change marker.
 fn inline_colors(kind: crate::git::MarkKind, theme: &Theme) -> (Color32, Color32) {
     match kind {
@@ -976,6 +1219,9 @@ fn inline_colors(kind: crate::git::MarkKind, theme: &Theme) -> (Color32, Color32
 pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle) -> EditorOutput {
     file.ensure_spans();
     file.view.folds.ensure(&file.buffer);
+    if style.minimap {
+        file.view.minimap.ensure(&file.buffer, &file.spans);
+    }
     let mut out = EditorOutput {
         save: false,
         zoom: 0.0,
@@ -983,7 +1229,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         selection_action: None,
         run_test: None,
         toggle_breakpoint: None,
-        ghost_done: false,
+        selection_anchor: None,
     };
     let font = theme::mono_font(style.font_size);
     let (row_h, char_w) = ui
@@ -1018,9 +1264,20 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
     let resp = resp.on_hover_cursor(CursorIcon::Text);
     ui.painter().rect_filled(rect, 0.0, theme.bg);
 
+    let show_minimap =
+        style.minimap && file.view.minimap.within_limit() && rect.width() > 320.0;
+    let minimap_w = if show_minimap {
+        crate::ui::minimap::WIDTH + 4.0
+    } else {
+        0.0
+    };
     let text_rect = Rect::from_min_max(
         pos2(rect.left() + gutter_w, rect.top() + PAD_TOP),
-        pos2(rect.right() - 16.0, rect.bottom() - 6.0),
+        pos2(rect.right() - 16.0 - minimap_w, rect.bottom() - 6.0),
+    );
+    let minimap_rect = Rect::from_min_max(
+        pos2(rect.right() - 16.0 - minimap_w + 4.0, rect.top() + 2.0),
+        pos2(rect.right() - 16.0, rect.bottom() - 2.0),
     );
     let view_h = text_rect.height().max(1.0);
     let view_w = text_rect.width().max(1.0);
@@ -1149,6 +1406,46 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
 
         let pointer = resp.interact_pointer_pos();
         let on_scrollbar = pointer.is_some_and(|p| p.x > rect.right() - 16.0);
+        let sticky_now = match &wrap {
+            Some(w) if !w.tops.is_empty() => {
+                let line = w.line_at(view.scroll_y);
+                let top = w.tops[line.min(w.tops.len() - 1)];
+                sticky_scopes(
+                    &view.folds,
+                    line,
+                    view.scroll_y > top + 0.5,
+                    style.sticky,
+                )
+            }
+            Some(_) => Vec::new(),
+            None => {
+                let first = ((view.scroll_y - PAD_TOP) / line_h).floor().max(0.0) as usize;
+                let line = view.folds.line_at_row(first);
+                sticky_scopes(
+                    &view.folds,
+                    line,
+                    view.scroll_y > PAD_TOP + first as f32 * line_h + 0.5,
+                    style.sticky,
+                )
+            }
+        };
+        let on_minimap = show_minimap && pointer.is_some_and(|p| minimap_rect.contains(p));
+        let dragging_minimap = show_minimap
+            && resp.dragged_by(PointerButton::Primary)
+            && pointer.is_some_and(|p| p.x >= minimap_rect.left() - 8.0 && p.x <= rect.right());
+        if (on_minimap && resp.clicked()) || dragging_minimap {
+            if let Some(p) = pointer {
+                view.scroll_y = crate::ui::minimap::scroll_for_pointer(
+                    p.y,
+                    minimap_rect.top(),
+                    minimap_rect.height(),
+                    content_h,
+                    view_h,
+                );
+                user_scrolled = true;
+                view.last_input = now;
+            }
+        }
         let alt_held = ui.input(|i| i.modifiers.alt);
         if resp.drag_started_by(PointerButton::Primary) && alt_held {
             view.box_anchor = Some(buffer.cursor);
@@ -1156,7 +1453,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         if resp.drag_stopped() {
             view.box_anchor = None;
         }
-        if resp.double_clicked() && !on_scrollbar {
+        if resp.double_clicked() && !on_scrollbar && !on_minimap {
             if let Some(p) = pointer {
                 let pos = hit_test(
                     ui,
@@ -1176,8 +1473,32 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 buffer.select_word();
                 view.last_input = now;
             }
-        } else if resp.clicked() {
+        } else if resp.clicked() && !on_minimap {
             if let Some(p) = pointer {
+                // Pinned sticky headers are clickable: the click jumps to the
+                // header's line and scrolls it to the top of the pane.
+                let mut folded = false;
+                if p.y >= text_rect.top()
+                    && p.y < text_rect.top() + sticky_now.len() as f32 * line_h
+                    && p.x >= rect.left()
+                    && p.x <= text_rect.right()
+                {
+                    let index = ((p.y - text_rect.top()) / line_h).floor().max(0.0) as usize;
+                    if let Some(&line) = sticky_now.get(index) {
+                        if view.folds.hidden(line) {
+                            view.folds.unfold_here(line);
+                        }
+                        buffer.set_cursor(Pos::new(line, 0), false);
+                        view.drop_goal();
+                        view.wrap_affinity = false;
+                        view.scroll_y = match &wrap {
+                            Some(w) => w.tops[line.min(w.tops.len().saturating_sub(1))],
+                            None => view.folds.row_of(line) as f32 * line_h,
+                        };
+                        view.last_input = now;
+                        folded = true;
+                    }
+                }
                 // The gutter's chevron column folds and unfolds instead of
                 // moving the caret.
                 let on_fold = p.x >= rect.left()
@@ -1193,10 +1514,11 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                     && p.x < text_rect.left() - 10.0
                     && p.y >= text_rect.top()
                     && p.y < text_rect.bottom();
-                let mut folded = false;
                 let goto_def = ui.input(|i| i.modifiers.command);
                 let add_caret = ui.input(|i| i.modifiers.alt);
-                if goto_def && p.x > text_rect.left() {
+                if folded {
+                    // The sticky header click handled this click.
+                } else if goto_def && p.x > text_rect.left() {
                     let pos = hit_test(
                         ui,
                         p,
@@ -1333,7 +1655,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                     view.last_input = now;
                 }
             }
-        } else if resp.dragged_by(PointerButton::Primary) {
+        } else if resp.dragged_by(PointerButton::Primary) && !dragging_minimap {
             if let Some(p) = pointer {
                 if p.x > rect.right() - 16.0 && content_h > view_h {
                     let frac = ((p.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
@@ -1516,6 +1838,10 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 out.command = Some(EditorCommand::Revert);
                 ui.close();
             }
+            if crate::ui::menu_item(ui, theme, "Edit with AI…", "Ctrl+Alt+E", true) {
+                out.command = Some(EditorCommand::EditWithAi);
+                ui.close();
+            }
             if let Some(line) = hovered_gutter_line(ui, &rect, &text_rect, view, &wrap, line_h) {
                 if let Some(mark) = view.inline_marks.iter().find(|m| m.line == line) {
                     let label = match mark.kind {
@@ -1549,51 +1875,6 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         });
 
         view.folds.ensure(buffer);
-
-        // Ghost-text suggestion: Tab accepts it, Esc dismisses it, and any
-        // other typing or caret movement discards it before normal handling.
-        {
-            let caret = crate::completion::Caret::of(buffer);
-            if view.ghost.visible() && !view.ghost.matches(caret) {
-                view.ghost.clear();
-                out.ghost_done = true;
-            }
-            if focused && view.ghost.matches(caret) {
-                // Snippet Tab work (advancing a live snippet, expanding a typed
-                // prefix) comes ahead of accepting the ghost suggestion.
-                let snippet_tab = tab_has_snippet_work(buffer, view);
-                let accept = !snippet_tab
-                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
-                if accept {
-                    view.drop_goal();
-                    view.ghost.accept(buffer);
-                    view.last_input = now;
-                    view.wrap_affinity = false;
-                    out.ghost_done = true;
-                } else {
-                    let escape =
-                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-                    if escape {
-                        view.ghost.clear();
-                        out.ghost_done = true;
-                    } else {
-                        let other = ui.input(|i| {
-                            i.events.iter().any(|e| match e {
-                                egui::Event::Text(t) => !t.is_empty(),
-                                egui::Event::Key {
-                                    pressed: true, key, ..
-                                } => !matches!(key, Key::Tab | Key::Escape),
-                                _ => false,
-                            })
-                        });
-                        if other {
-                            view.ghost.clear();
-                            out.ghost_done = true;
-                        }
-                    }
-                }
-            }
-        }
 
         if focused {
             handle_keys(
@@ -1709,11 +1990,9 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
 
         find_matches(buffer, view);
         view.ensure_depths(buffer);
+        out.selection_anchor =
+            selection_anchor_rect(buffer, text_rect, view, wrap.as_ref(), char_w, row_h);
 
-        let ghost_paint = view
-            .ghost
-            .matches(crate::completion::Caret::of(buffer))
-            .then_some((view.ghost.text.as_str(), view.ghost.anchor));
         paint_editor(
             ui,
             rect,
@@ -1731,7 +2010,6 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             wrap.as_ref(),
             wrap_w,
             &test_fns,
-            ghost_paint.map(|(t, c)| (t, Pos::new(c.line, c.col))),
         );
         snippet_picker_popup(
             ui,
@@ -1743,6 +2021,17 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             row_h,
             wrap.as_ref(),
         );
+        if show_minimap {
+            crate::ui::minimap::paint(
+                ui,
+                minimap_rect,
+                &view.minimap,
+                theme,
+                view.scroll_y,
+                content_h,
+                view_h,
+            );
+        }
         view.wrap_layout = wrap;
 
         if view.find_open {
@@ -1845,12 +2134,11 @@ fn paint_editor(
     wrap: Option<&WrapLayout>,
     wrap_w: f32,
     test_fns: &[crate::test_runner::TestFn],
-    ghost: Option<(&str, Pos)>,
 ) {
     if let Some(wrap) = wrap {
         paint_wrapped(
             ui, rect, text_rect, buffer, spans, view, theme, style, font, wrap, wrap_w, char_w,
-            focused, now, &test_fns, ghost,
+            focused, now, &test_fns,
         );
         return;
     }
@@ -2117,6 +2405,7 @@ fn paint_editor(
     }
 
     // Text.
+    paint_ruler(painter, text_rect, style.ruler, char_w, view.scroll_x, theme);
     for row in first..last {
         let line = folds.line_at_row(row);
         let cy = row_y(row);
@@ -2131,6 +2420,39 @@ fn paint_editor(
             galley,
             theme.text,
         );
+    }
+
+    // Whitespace marks over the text: dots for spaces, arrows for tabs.
+    if style.whitespace != WhitespaceMode::Off {
+        let color = theme.text_faint.gamma_multiply(0.55);
+        for row in first..last {
+            let line = folds.line_at_row(row);
+            let cy = row_y(row);
+            if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
+                continue;
+            }
+            let chars = buffer.line_chars(line);
+            if chars.len() > 4000 {
+                continue;
+            }
+            let range = match style.whitespace {
+                WhitespaceMode::All => None,
+                WhitespaceMode::Selection => {
+                    match selection_range(selection, line, chars.len()) {
+                        Some(r) => Some(r),
+                        None => continue,
+                    }
+                }
+                WhitespaceMode::Off => continue,
+            };
+            for (col, mark) in whitespace_marks(&chars, 4, range) {
+                let x = text_rect.left() + col as f32 * char_w - view.scroll_x;
+                if x > text_rect.right() || x + char_w < text_rect.left() {
+                    continue;
+                }
+                paint_whitespace_mark(&text_painter, x, cy, char_w, line_h, mark, color);
+            }
+        }
     }
 
     // Rainbow brackets, drawn over the token colour of each bracket glyph.
@@ -2344,13 +2666,18 @@ fn paint_editor(
 
     // Sticky scopes: the enclosing block headers that scrolled off the top,
     // pinned so the eye keeps its place, the way VS Code's sticky scroll does.
-    let sticky = sticky_scopes(folds, folds.line_at_row(first), style.sticky);
+    let sticky = sticky_scopes(
+        folds,
+        folds.line_at_row(first),
+        view.scroll_y > PAD_TOP + first as f32 * line_h + 0.5,
+        style.sticky,
+    );
     if !sticky.is_empty() {
         let band = Rect::from_min_max(
             pos2(rect.left(), text_rect.top()),
             pos2(rect.right(), text_rect.top() + sticky.len() as f32 * line_h),
         );
-        painter.rect_filled(band, 0.0, theme.surface);
+        painter.rect_filled(band, 0.0, sticky_fill(theme));
         for (row, line) in sticky.iter().enumerate() {
             let y = text_rect.top() + row as f32 * line_h;
             let row_rect = Rect::from_min_max(
@@ -2372,29 +2699,6 @@ fn paint_editor(
             [band.left_bottom(), band.right_bottom()],
             Stroke::new(1.0, theme.border_soft),
         );
-    }
-
-    // Ghost-text suggestion in faint grey after the caret, on successive rows
-    // for a multi-line continuation.
-    if let Some((ghost_text, at)) = ghost {
-        let base_row = folds.row_of(at.line.min(buffer.line_count().saturating_sub(1)));
-        let chars = buffer.line_chars(at.line.min(buffer.line_count().saturating_sub(1)));
-        let map = char_map(&chars, 4);
-        let x0 = text_rect.left() + map[at.col.min(chars.len())] as f32 * char_w - view.scroll_x;
-        for (i, gl) in ghost_text.split('\n').enumerate() {
-            let cy = row_y(base_row + i);
-            if cy + line_h < text_rect.top() || cy > text_rect.bottom() {
-                continue;
-            }
-            let x = if i == 0 {
-                x0
-            } else {
-                text_rect.left() - view.scroll_x
-            };
-            let galley =
-                text_painter.layout_no_wrap(gl.to_string(), font.clone(), theme.text_faint);
-            text_painter.galley(pos2(x, cy), galley, theme.text_faint);
-        }
     }
 
     // Caret.
@@ -2490,17 +2794,174 @@ fn line_job(
     job
 }
 
-/// Block headers that scrolled off the top of the view, outermost first, at
-/// most three deep so the band never eats the editor.
-fn sticky_scopes(folds: &FoldState, top_line: usize, max: usize) -> Vec<usize> {
-    if max == 0 {
+/// Deepest the sticky band may stack, so it never eats the editor.
+pub const MAX_STICKY_LEVELS: usize = 2;
+
+/// Block headers pinned to the top of the view, outermost first.
+///
+/// `top_line` is the first line visible in the viewport and `top_clipped` says
+/// whether that line has already scrolled partly under the top edge. Ancestors
+/// of the first visible line are always pinned; the line itself joins the band
+/// only once it is clipped, so a header that is still fully visible is left to
+/// its own row. The band stacks at most [`MAX_STICKY_LEVELS`] deep.
+pub fn sticky_scopes(
+    folds: &FoldState,
+    top_line: usize,
+    top_clipped: bool,
+    max: usize,
+) -> Vec<usize> {
+    let cap = max.min(MAX_STICKY_LEVELS);
+    if cap == 0 {
         return Vec::new();
     }
     let mut scopes = folds.ancestors(top_line);
-    if scopes.len() > max {
-        scopes.drain(..scopes.len() - max);
+    if top_clipped
+        && folds.fold_at(top_line).is_some()
+        && !folds.hidden(top_line)
+        && !scopes.contains(&top_line)
+    {
+        scopes.push(top_line);
+    }
+    if scopes.len() > cap {
+        scopes.drain(..scopes.len() - cap);
     }
     scopes
+}
+
+/// Fill for the pinned sticky band: the editor background lifted slightly
+/// toward the theme's surface colour, so the band reads as an overlay row
+/// without hiding the rows beneath its edges.
+pub fn sticky_fill(theme: &Theme) -> Color32 {
+    let (bg, hi) = (theme.bg, theme.surface_hi);
+    let mix = |a: u8, b: u8| ((u16::from(a) * 3 + u16::from(b)) / 4) as u8;
+    Color32::from_rgb(
+        mix(bg.r(), hi.r()),
+        mix(bg.g(), hi.g()),
+        mix(bg.b(), hi.b()),
+    )
+}
+
+/// Kind of whitespace mark drawn on a cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhitespaceMark {
+    Space,
+    Tab,
+}
+
+/// Whitespace glyphs of one line in expanded cell columns: a dot for every
+/// space and an arrow at the first cell of every tab. `range` limits the
+/// marks to a char-column span (used when only the selection is rendered).
+pub fn whitespace_marks(
+    chars: &[char],
+    tab: usize,
+    range: Option<(usize, usize)>,
+) -> Vec<(usize, WhitespaceMark)> {
+    let mut out = Vec::new();
+    let mut col = 0usize;
+    for (index, ch) in chars.iter().enumerate() {
+        let inside = range.map_or(true, |(from, to)| index >= from && index < to);
+        match ch {
+            ' ' => {
+                if inside {
+                    out.push((col, WhitespaceMark::Space));
+                }
+                col += 1;
+            }
+            '\t' => {
+                if inside {
+                    out.push((col, WhitespaceMark::Tab));
+                }
+                col = (col / tab.max(1) + 1) * tab.max(1);
+            }
+            _ => col += 1,
+        }
+    }
+    out
+}
+
+/// Char-column span the selection covers on `line`, if any.
+pub fn selection_range(
+    selection: Option<(Pos, Pos)>,
+    line: usize,
+    len: usize,
+) -> Option<(usize, usize)> {
+    let (start, end) = selection?;
+    let (start, end) = if (start.line, start.col) <= (end.line, end.col) {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    if line < start.line || line > end.line {
+        return None;
+    }
+    let from = if line == start.line { start.col } else { 0 };
+    let to = if line == end.line { end.col } else { len };
+    (to > from).then_some((from, to))
+}
+
+/// X position of the vertical ruler for `column`, or `None` when it is off or
+/// scrolled past the text area.
+pub fn ruler_x(
+    text_left: f32,
+    text_right: f32,
+    column: usize,
+    char_w: f32,
+    scroll_x: f32,
+) -> Option<f32> {
+    if column == 0 {
+        return None;
+    }
+    let x = text_left + column as f32 * char_w - scroll_x;
+    (x > text_left && x < text_right).then_some(x)
+}
+
+// Painted whitespace and the ruler, shared by the wrapped and unwrapped paths.
+fn paint_whitespace_mark(
+    painter: &egui::Painter,
+    x: f32,
+    y_top: f32,
+    char_w: f32,
+    row_h: f32,
+    mark: WhitespaceMark,
+    color: Color32,
+) {
+    let cy = y_top + row_h * 0.5;
+    match mark {
+        WhitespaceMark::Space => {
+            painter.circle_filled(pos2(x + char_w * 0.5, cy), 1.0, color);
+        }
+        WhitespaceMark::Tab => {
+            let x0 = x + 1.5;
+            let x1 = x + (char_w - 1.5).max(4.0);
+            painter.line_segment([pos2(x0, cy), pos2(x1, cy)], Stroke::new(1.0, color));
+            painter.line_segment(
+                [pos2(x1 - 3.0, cy - 2.5), pos2(x1, cy)],
+                Stroke::new(1.0, color),
+            );
+            painter.line_segment(
+                [pos2(x1 - 3.0, cy + 2.5), pos2(x1, cy)],
+                Stroke::new(1.0, color),
+            );
+        }
+    }
+}
+
+fn paint_ruler(
+    painter: &egui::Painter,
+    text_rect: Rect,
+    ruler: usize,
+    char_w: f32,
+    scroll_x: f32,
+    theme: &Theme,
+) {
+    let Some(x) = ruler_x(text_rect.left(), text_rect.right(), ruler, char_w, scroll_x) else {
+        return;
+    };
+    painter.with_clip_rect(text_rect).rect_filled(
+        Rect::from_min_size(pos2(x, text_rect.top()), vec2(1.0, text_rect.height())),
+        0.0,
+        theme.text_faint.gamma_multiply(0.28),
+    );
 }
 
 /// Painting for soft-wrapped buffers: every line is placed at its cached top,
@@ -2522,7 +2983,6 @@ fn paint_wrapped(
     focused: bool,
     now: f64,
     test_fns: &[crate::test_runner::TestFn],
-    ghost: Option<(&str, Pos)>,
 ) {
     if wrap.tops.is_empty() {
         return;
@@ -2530,6 +2990,7 @@ fn paint_wrapped(
     let painter = ui.painter();
     let text_painter = painter.with_clip_rect(text_rect);
     let row_h = ui.ctx().fonts_mut(|f| f.row_height(font)).max(10.0);
+    paint_ruler(painter, text_rect, style.ruler, char_w, 0.0, theme);
     let first = wrap.line_at(view.scroll_y);
     let last = (wrap.line_at(view.scroll_y + text_rect.height()) + 1).min(buffer.line_count());
     let selection = buffer.selection();
@@ -2862,6 +3323,31 @@ fn paint_wrapped(
 
         text_painter.galley(pos2(text_rect.left(), top), galley.clone(), theme.text);
 
+        if style.whitespace != WhitespaceMode::Off && chars.len() <= 4000 {
+            let range = match style.whitespace {
+                WhitespaceMode::All => Some(None),
+                WhitespaceMode::Selection => {
+                    selection_range(selection, line, chars.len()).map(Some)
+                }
+                WhitespaceMode::Off => None,
+            };
+            if let Some(range) = range {
+                let color = theme.text_faint.gamma_multiply(0.55);
+                for (col, mark) in whitespace_marks(&chars, 4, range) {
+                    let r = galley.pos_from_cursor(egui::text::CCursor::new(col));
+                    paint_whitespace_mark(
+                        &text_painter,
+                        text_rect.left() + r.min.x,
+                        top + r.min.y,
+                        char_w,
+                        r.height().max(row_h),
+                        mark,
+                        color,
+                    );
+                }
+            }
+        }
+
         if focused && caret.line == line {
             let blink = caret_visible(now, view.last_input);
             if blink {
@@ -2901,39 +3387,6 @@ fn paint_wrapped(
                     pos2(text_rect.left(), rect.bottom()),
                 ))
                 .galley(pos, galley, color);
-        }
-    }
-
-    // Ghost-text suggestion on the wrapped geometry, after the caret.
-    if let Some((ghost_text, at)) = ghost {
-        let line = at.line.min(buffer.line_count().saturating_sub(1));
-        if !view.folds.hidden(line) {
-            let galley = line_galley(
-                ui.ctx(),
-                buffer,
-                spans,
-                line,
-                theme,
-                font,
-                row_h,
-                wrap_w,
-                char_w,
-            );
-            let chars = buffer.line_chars(line);
-            let map = char_map(&chars, 4);
-            let idx = map[at.col.min(chars.len())];
-            let r = galley.pos_from_cursor(egui::text::CCursor {
-                index: idx.into(),
-                prefer_next_row: view.wrap_affinity,
-            });
-            let base_y = top_of(line) + r.min.y;
-            let base_x = text_rect.left() + r.min.x;
-            for (i, gl) in ghost_text.split('\n').enumerate() {
-                let y = base_y + i as f32 * row_h;
-                let x = if i == 0 { base_x } else { text_rect.left() };
-                let g = text_painter.layout_no_wrap(gl.to_string(), font.clone(), theme.text_faint);
-                text_painter.galley(pos2(x, y), g, theme.text_faint);
-            }
         }
     }
 
@@ -3017,13 +3470,26 @@ fn paint_wrapped(
     }
 
     // Sticky scopes pinned to the top of the pane.
-    let sticky = sticky_scopes(&view.folds, wrap.line_at(view.scroll_y), style.sticky);
+    let sticky_line = wrap.line_at(view.scroll_y);
+    let sticky_clipped = view.scroll_y
+        > wrap
+            .tops
+            .get(sticky_line)
+            .copied()
+            .unwrap_or(0.0)
+            + 0.5;
+    let sticky = sticky_scopes(
+        &view.folds,
+        sticky_line,
+        sticky_clipped,
+        style.sticky,
+    );
     if !sticky.is_empty() {
         let band = Rect::from_min_max(
             pos2(rect.left(), text_rect.top()),
             pos2(rect.right(), text_rect.top() + sticky.len() as f32 * row_h),
         );
-        painter.rect_filled(band, 0.0, theme.surface);
+        painter.rect_filled(band, 0.0, sticky_fill(theme));
         for (row, line) in sticky.iter().enumerate() {
             let y = text_rect.top() + row as f32 * row_h;
             let row_rect = Rect::from_min_max(
@@ -3995,24 +4461,6 @@ fn word_before_caret(buffer: &Buffer) -> (Pos, String) {
     }
     let word: String = chars[start..end].iter().collect();
     (Pos::new(cursor.line, start), word)
-}
-
-/// Whether Tab has snippet work to do: a live snippet, an open picker, or a
-/// typed prefix that matches one. Keeps snippet Tab ahead of ghost accept.
-fn tab_has_snippet_work(buffer: &Buffer, view: &ViewState) -> bool {
-    if view.snippet.is_some() || view.snippet_picker.is_some() {
-        return true;
-    }
-    if buffer.has_selection() || buffer.multi() || buffer.has_box_sel() {
-        return false;
-    }
-    let (_, word) = word_before_caret(buffer);
-    if word.is_empty() {
-        return false;
-    }
-    let all = crate::snippets::active_for(buffer.lang);
-    all.iter()
-        .any(|s| s.prefix == word || (word.chars().count() >= 2 && s.prefix.starts_with(&word)))
 }
 
 /// Tab with no plain indentation to do: expand the snippet whose prefix was
@@ -5141,7 +5589,7 @@ target column",
             selection_action: None,
             run_test: None,
             toggle_breakpoint: None,
-            ghost_done: false,
+                selection_anchor: None,
         };
         let mut frame = ctx.run_ui(raw(events), |ui| {
             handle_keys(
@@ -5167,6 +5615,9 @@ target column",
             wrap: false,
             rainbow: false,
             sticky: 0,
+            whitespace: crate::config::WhitespaceMode::Off,
+            ruler: 0,
+            minimap: false,
             indent: None,
             problems: Vec::new(),
             breakpoints: Vec::new(),
@@ -5955,6 +6406,85 @@ target column",
         folds.ensure(&buffer);
         assert_eq!(folds.ancestors(2), [0, 1]);
         assert!(folds.ancestors(0).is_empty());
+    }
+
+    #[test]
+    fn sticky_headers_pin_ancestors_and_skip_visible_headers() {
+        let buffer = Buffer::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn outer() {\n    if a {\n        b();\n    }\n}\n",
+        );
+        let mut folds = FoldState::default();
+        folds.ensure(&buffer);
+        // Both enclosing headers pin while line 2 scrolls past them.
+        assert_eq!(sticky_scopes(&folds, 2, false, 2), [0, 1]);
+        // A header whose own row is still at the top of the view stays there.
+        assert_eq!(sticky_scopes(&folds, 1, false, 2), [0]);
+        // Once clipped under the top edge, that header joins the band.
+        assert_eq!(sticky_scopes(&folds, 1, true, 2), [0, 1]);
+        // Body lines never pin themselves, clipped or not.
+        assert_eq!(sticky_scopes(&folds, 2, true, 2), [0, 1]);
+        // Zero turns sticky off; asking for more than two levels still caps.
+        assert!(sticky_scopes(&folds, 2, true, 0).is_empty());
+        assert_eq!(sticky_scopes(&folds, 2, true, 5), [0, 1]);
+    }
+
+    #[test]
+    fn sticky_headers_cap_at_two_levels_in_deep_nesting() {
+        let buffer = Buffer::from_text(
+            Some(std::path::PathBuf::from("a.rs")),
+            "fn outer() {\n    if a {\n        while b {\n            c();\n        }\n    }\n}\n",
+        );
+        let mut folds = FoldState::default();
+        folds.ensure(&buffer);
+        assert_eq!(folds.ancestors(3), [0, 1, 2]);
+        let pinned = sticky_scopes(&folds, 3, false, 9);
+        assert_eq!(pinned, [1, 2], "only the two innermost levels pin");
+    }
+
+    #[test]
+    fn whitespace_marks_place_dots_and_arrows_in_expanded_columns() {
+        let chars: Vec<char> = "\tlet x = 1; // hi".chars().collect();
+        let marks = whitespace_marks(&chars, 4, None);
+        assert_eq!(
+            marks,
+            vec![
+                (0, WhitespaceMark::Tab),
+                (7, WhitespaceMark::Space),
+                (9, WhitespaceMark::Space),
+                (11, WhitespaceMark::Space),
+                (14, WhitespaceMark::Space),
+                (17, WhitespaceMark::Space),
+            ]
+        );
+        // Selection restricts the marks to the selected char columns.
+        let selected = whitespace_marks(&chars, 4, Some((5, 9)));
+        assert_eq!(
+            selected,
+            vec![(9, WhitespaceMark::Space), (11, WhitespaceMark::Space)]
+        );
+        assert!(whitespace_marks(&chars, 4, Some((0, 0))).is_empty());
+    }
+
+    #[test]
+    fn ruler_x_follows_the_column_and_horizontal_scroll() {
+        assert_eq!(ruler_x(100.0, 600.0, 0, 8.0, 0.0), None, "0 = off");
+        assert_eq!(ruler_x(100.0, 600.0, 50, 8.0, 0.0), Some(500.0));
+        assert_eq!(ruler_x(100.0, 600.0, 50, 8.0, 120.0), Some(380.0));
+        assert_eq!(
+            ruler_x(100.0, 600.0, 100, 8.0, 0.0),
+            None,
+            "past the right edge the ruler is clipped away"
+        );
+    }
+
+    #[test]
+    fn sticky_fill_is_a_slight_tint_over_the_background() {
+        let dark = crate::theme::DARK;
+        let fill = sticky_fill(&dark);
+        assert_ne!(fill, dark.bg);
+        assert_ne!(fill, dark.surface_hi);
+        assert!(fill.r() > dark.bg.r() && fill.r() < dark.surface_hi.r());
     }
 
     #[test]

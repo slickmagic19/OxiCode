@@ -1,5 +1,6 @@
 pub mod add_model;
 pub mod agent_panel;
+pub mod ai_edit_view;
 pub mod api_view;
 pub mod debug_view;
 pub mod diagnostics_view;
@@ -11,6 +12,7 @@ pub mod git_view;
 pub mod history_view;
 pub mod image_view;
 pub mod markdown;
+pub mod minimap;
 pub mod palette;
 pub mod preview_view;
 pub mod problems_view;

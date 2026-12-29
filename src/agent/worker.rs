@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use crate::agent::client::KiloClient;
 use crate::agent::events::SseParser;
 use crate::agent::kilo::{find_kilo, start_server, KiloServer};
+use crate::agent::ollama::{normalize_base, route_for, ChatMessage, OllamaClient, Route};
 use crate::agent::types::*;
 use crate::config::ModelChoice;
 
@@ -45,7 +46,12 @@ pub enum Cmd {
     SignIn,
     CancelSignIn,
     SignOut,
+    ForceSignOut,
     InstallKilo,
+    /// Update the Ollama server base URL used by the local provider.
+    ConfigureOllama {
+        base_url: String,
+    },
     Shutdown,
 }
 
@@ -92,6 +98,9 @@ pub enum Ev {
     },
     SignedIn,
     SignInFailed(String),
+    SignInTimedOut(String),
+    SignedOut,
+    SignOutFailed(String),
     Profile(Option<crate::agent::types::Profile>),
     Installing(bool),
 }
@@ -348,6 +357,47 @@ fn empty_run_message(errors: &[String]) -> String {
     message
 }
 
+/// A chat conversation kept locally for the Ollama provider. Kilo sessions
+/// live on the kernel; Ollama has no server-side session store.
+#[derive(Clone, Debug)]
+struct LocalSession {
+    id: String,
+    title: String,
+    messages: Vec<Message>,
+    created: u64,
+    updated: u64,
+}
+
+struct OllamaReply {
+    session: String,
+    generation: u64,
+    result: Result<String, String>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn local_message(id: String, role: &str, text: &str) -> Message {
+    Message {
+        info: MessageInfo {
+            id,
+            role: role.to_string(),
+            ..Default::default()
+        },
+        parts: vec![Part {
+            kind: "text".into(),
+            text: Some(text.to_string()),
+            ..Default::default()
+        }],
+    }
+}
+
+const OLLAMA_SYSTEM_PROMPT: &str = "You are OxiCode's coding assistant running on a local Ollama model. Answer concisely and show code when it helps. You cannot run tools or edit files; describe the change instead.";
+
 struct Worker {
     ev: Sender<Ev>,
     notices: Sender<crate::notify::Notice>,
@@ -379,13 +429,26 @@ struct Worker {
     signin_bin: Option<PathBuf>,
     signin_until: Option<Instant>,
     last_signin_check: Instant,
+    /// Handle on the running `kilo account login --device` child so cancel or
+    /// a fresh attempt stops the old process instead of letting it linger.
+    signin_child: Option<Arc<std::sync::Mutex<Option<Child>>>>,
     install_until: Option<Instant>,
     last_install_check: Instant,
+    /// Ollama provider state: base URL, local chats and the result channel.
+    ollama_base: String,
+    ollama_sessions: Vec<LocalSession>,
+    ollama_active: bool,
+    ollama_busy: bool,
+    ollama_generation: u64,
+    ollama_next: u64,
+    ollama_tx: Sender<OllamaReply>,
+    ollama_rx: Receiver<OllamaReply>,
 }
 
 impl Worker {
     fn new(ev: Sender<Ev>, notices: Sender<crate::notify::Notice>) -> Self {
         let (raw_tx, raw_rx) = channel();
+        let (ollama_tx, ollama_rx) = channel();
         Self {
             ev,
             notices,
@@ -414,8 +477,17 @@ impl Worker {
             signin_bin: None,
             signin_until: None,
             last_signin_check: Instant::now(),
+            signin_child: None,
             install_until: None,
             last_install_check: Instant::now(),
+            ollama_base: crate::agent::ollama::DEFAULT_BASE_URL.to_string(),
+            ollama_sessions: Vec::new(),
+            ollama_active: false,
+            ollama_busy: false,
+            ollama_generation: 0,
+            ollama_next: 0,
+            ollama_tx,
+            ollama_rx,
         }
     }
 
@@ -518,13 +590,20 @@ impl Worker {
             }
             Cmd::SignIn => self.sign_in(),
             Cmd::SignOut => self.sign_out(),
-            Cmd::CancelSignIn => {
-                self.signin_bin = None;
-                self.signin_until = None;
-            }
+            Cmd::ForceSignOut => self.force_sign_out(),
+            Cmd::CancelSignIn => self.cancel_sign_in(),
             Cmd::InstallKilo => self.install_kilo(),
+            Cmd::ConfigureOllama { base_url } => {
+                self.ollama_base = normalize_base(&base_url);
+            }
             Cmd::NewSession => self.new_session(),
             Cmd::SelectSession(id) => {
+                if self.is_local_session(&id) {
+                    self.track = None;
+                    self.active = Some(id.clone());
+                    self.emit_local_messages(&id);
+                    return;
+                }
                 // Only the transcript changes; re-listing sessions here would
                 // loop with the UI that selects them.
                 if self.track.as_ref().is_some_and(|track| track.session != id) {
@@ -568,7 +647,19 @@ impl Worker {
         }
     }
 
+    fn cancel_sign_in(&mut self) {
+        self.signin_bin = None;
+        self.signin_until = None;
+        if let Some(slot) = self.signin_child.take() {
+            let child = slot.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(mut child) = child {
+                crate::agent::kilo::stop_child(&mut child);
+            }
+        }
+    }
+
     fn sign_in(&mut self) {
+        self.cancel_sign_in();
         let Some(bin) = find_kilo(self.kilo_bin.as_deref()) else {
             self.emit(Ev::SignInFailed(
                 "Kilo Code CLI is not installed yet. Install it first, then sign in.".into(),
@@ -582,13 +673,15 @@ impl Worker {
             url: None,
             code: None,
         });
+        let slot: Arc<std::sync::Mutex<Option<Child>>> = Arc::new(std::sync::Mutex::new(None));
+        self.signin_child = Some(slot.clone());
         let ev = self.ev.clone();
         let path = bin.path.clone();
         let _ = std::thread::Builder::new()
             .name("kilo-signin".into())
             .spawn(move || {
                 let mut cmd = Command::new(&path);
-                cmd.args(["account", "login", "--device"])
+                cmd.args(crate::agent::kilo::LOGIN_ARGS)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
@@ -613,11 +706,47 @@ impl Worker {
                         .spawn(move || read_signin(out, ev));
                 }
                 if let Some(err) = child.stderr.take() {
+                    let ev = ev.clone();
                     let _ = std::thread::Builder::new()
                         .name("kilo-signin-err".into())
                         .spawn(move || read_signin(err, ev));
                 }
-                let _ = child.wait();
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(child);
+                }
+                let mut status = None;
+                loop {
+                    let mut guard = match slot.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => break,
+                    };
+                    let Some(child) = guard.as_mut() else {
+                        // Cancelled or replaced from the worker thread.
+                        break;
+                    };
+                    match child.try_wait() {
+                        Ok(Some(done)) => {
+                            status = Some(done);
+                            *guard = None;
+                            break;
+                        }
+                        Ok(None) => {
+                            drop(guard);
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
+                        Err(_) => {
+                            *guard = None;
+                            break;
+                        }
+                    }
+                }
+                if let Some(done) = status {
+                    if !done.success() {
+                        let _ = ev.send(Ev::SignInFailed(format!(
+                            "Kilo sign-in stopped ({done}). Run `kilo account login --device` in a terminal to see the details."
+                        )));
+                    }
+                }
             });
     }
 
@@ -686,7 +815,6 @@ impl Worker {
     }
 
     fn boot(&mut self) {
-        crate::completion::set_kilo_base(None);
         self.track = None;
         self.project_fresh = true;
         self.emit(Ev::Status(AgentStatus::Starting));
@@ -697,6 +825,7 @@ impl Worker {
         self.pump_stop.store(true, Ordering::Relaxed);
         self.server = None;
         self.client = None;
+        crate::agent::endpoint::set_kilo_base(None);
 
         let directory = Some(root.display().to_string());
         if let Ok(url) = std::env::var("OXICODE_KILO_URL") {
@@ -706,7 +835,7 @@ impl Worker {
                 match client.health() {
                     Ok(version) => {
                         self.log(format!("attached to {url}"));
-                        crate::completion::set_kilo_base(Some(url.clone()));
+                        crate::agent::endpoint::set_kilo_base(Some(url.clone()));
                         self.client = Some(client);
                         self.emit(Ev::Status(AgentStatus::Ready {
                             version,
@@ -747,7 +876,7 @@ impl Worker {
                     version: server.version.clone(),
                     cli: bin.path.display().to_string(),
                 }));
-                crate::completion::set_kilo_base(Some(server.base.clone()));
+                crate::agent::endpoint::set_kilo_base(Some(server.base.clone()));
                 self.server = Some(server);
                 self.client = Some(client);
                 self.after_connect();
@@ -839,17 +968,48 @@ impl Worker {
     }
 
     fn sign_out(&mut self) {
-        self.signin_bin = None;
-        self.signin_until = None;
+        self.cancel_sign_in();
         let Some(client) = self.client.clone() else {
+            self.emit(Ev::SignOutFailed(
+                "Kilo is not connected yet, so the account could not be signed out. Restart Kilo and try again."
+                    .into(),
+            ));
             return;
         };
         match client.sign_out() {
-            Ok(()) => {
-                self.emit(Ev::Profile(None));
-                self.emit(Ev::Notice("Signed out of Kilo Code".into()));
+            Ok(()) => self.finish_sign_out(),
+            Err(e) => self.emit(Ev::SignOutFailed(e)),
+        }
+    }
+
+    /// Fallback sign-out with `kilo account logout`, for servers whose HTTP
+    /// sign-out endpoint refuses or is missing.
+    fn force_sign_out(&mut self) {
+        self.cancel_sign_in();
+        let Some(bin) = find_kilo(self.kilo_bin.as_deref()) else {
+            self.emit(Ev::SignOutFailed(
+                "Kilo Code CLI was not found, so `kilo account logout` could not run. Locate the Kilo binary in Settings and try again."
+                    .into(),
+            ));
+            return;
+        };
+        match crate::agent::kilo::account_logout(&bin.path) {
+            Ok(text) => {
+                if !text.is_empty() {
+                    self.log(format!("kilo account logout: {text}"));
+                }
+                self.finish_sign_out();
             }
-            Err(e) => self.emit(Ev::Error(format!("Could not sign out: {e}"))),
+            Err(e) => self.emit(Ev::SignOutFailed(format!("Force sign-out failed: {e}"))),
+        }
+    }
+
+    fn finish_sign_out(&mut self) {
+        self.emit(Ev::Profile(None));
+        self.emit(Ev::SignedOut);
+        if self.root.is_some() {
+            self.stop_server();
+            self.boot();
         }
     }
 
@@ -863,6 +1023,10 @@ impl Worker {
     }
 
     fn refresh_sessions(&mut self) {
+        if self.ollama_active {
+            self.emit_local_sessions();
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -892,10 +1056,14 @@ impl Worker {
     }
 
     fn refresh_active(&mut self) {
-        let Some(client) = self.client.clone() else {
+        let Some(sid) = self.active.clone() else {
             return;
         };
-        let Some(sid) = self.active.clone() else {
+        if self.is_local_session(&sid) {
+            self.emit_local_messages(&sid);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
             return;
         };
         let statuses = client.statuses().unwrap_or_default();
@@ -942,6 +1110,14 @@ impl Worker {
     }
 
     fn new_session(&mut self) {
+        if self.ollama_active {
+            self.track = None;
+            let id = self.new_local_session("New chat");
+            self.active = Some(id.clone());
+            self.emit(Ev::SessionCreated(id));
+            self.emit_local_sessions();
+            return;
+        }
         let Some(client) = self.client.clone() else {
             self.emit(Ev::Error("Kilo is not connected yet".into()));
             return;
@@ -955,6 +1131,193 @@ impl Worker {
                 self.dirty = true;
             }
             Err(e) => self.emit(Ev::Error(format!("Could not create a session: {e}"))),
+        }
+    }
+
+    fn is_local_session(&self, id: &str) -> bool {
+        self.ollama_sessions.iter().any(|s| s.id == id)
+    }
+
+    fn new_local_session(&mut self, title: &str) -> String {
+        self.ollama_next += 1;
+        let id = format!("ollama-{}", self.ollama_next);
+        let now = now_ms();
+        self.ollama_sessions.push(LocalSession {
+            id: id.clone(),
+            title: title.chars().take(48).collect(),
+            messages: Vec::new(),
+            created: now,
+            updated: now,
+        });
+        id
+    }
+
+    fn local_infos(&self) -> Vec<SessionInfo> {
+        let mut sessions: Vec<SessionInfo> = self
+            .ollama_sessions
+            .iter()
+            .map(|s| SessionInfo {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                time: SessionTime {
+                    created: s.created,
+                    updated: s.updated,
+                },
+                tokens: None,
+                parent_id: None,
+            })
+            .collect();
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.time.updated));
+        sessions
+    }
+
+    fn emit_local_sessions(&mut self) {
+        self.emit(Ev::Sessions(self.local_infos()));
+        self.sessions_dirty = false;
+        self.last_sessions = Instant::now();
+    }
+
+    fn emit_local_messages(&mut self, sid: &str) {
+        let Some(session) = self.ollama_sessions.iter().find(|s| s.id == sid) else {
+            return;
+        };
+        let messages = session.messages.clone();
+        let status = if self.ollama_busy {
+            RunStatus::Busy
+        } else {
+            RunStatus::Idle
+        };
+        self.emit(Ev::Messages {
+            session: sid.to_string(),
+            messages,
+            todos: Vec::new(),
+            status,
+        });
+    }
+
+    fn local_chat_messages(&self, sid: &str) -> Vec<ChatMessage> {
+        let mut out = vec![ChatMessage {
+            role: "system".into(),
+            content: OLLAMA_SYSTEM_PROMPT.into(),
+        }];
+        if let Some(session) = self.ollama_sessions.iter().find(|s| s.id == sid) {
+            for msg in &session.messages {
+                let role = if msg.is_user() {
+                    "user"
+                } else if msg.is_assistant() {
+                    "assistant"
+                } else {
+                    continue;
+                };
+                out.push(ChatMessage {
+                    role: role.into(),
+                    content: msg.plain_text(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Send a prompt to the local Ollama server, outside the Kilo session
+    /// machinery. The conversation is stored locally so the UI sees the exact
+    /// same `Messages` / `Busy` / `RunFailed` events Kilo produces.
+    fn send_ollama(&mut self, text: String, model: ModelChoice) {
+        let model_id = model.model_id.trim().to_string();
+        if model_id.is_empty() {
+            self.emit(Ev::Error(
+                "Pick an Ollama model in Settings → Models before sending.".into(),
+            ));
+            return;
+        }
+        self.ollama_active = true;
+        let sid = match self
+            .active
+            .clone()
+            .filter(|id| self.is_local_session(id))
+        {
+            Some(id) => id,
+            None => {
+                let title: String = text.lines().next().unwrap_or("").chars().take(48).collect();
+                let title = if title.trim().is_empty() {
+                    "Ollama chat"
+                } else {
+                    title.trim()
+                };
+                let id = self.new_local_session(title);
+                self.active = Some(id.clone());
+                self.emit(Ev::SessionCreated(id.clone()));
+                self.emit_local_sessions();
+                id
+            }
+        };
+        let now = now_ms();
+        if let Some(session) = self.ollama_sessions.iter_mut().find(|s| s.id == sid) {
+            session
+                .messages
+                .push(local_message(format!("msg_{now}_u"), "user", &text));
+            session.updated = now;
+        }
+        let chat = self.local_chat_messages(&sid);
+        self.ollama_busy = true;
+        self.ollama_generation += 1;
+        let generation = self.ollama_generation;
+        self.run_busy.set(true);
+        self.emit(Ev::Busy {
+            session: sid.clone(),
+            status: RunStatus::Busy,
+        });
+        self.emit_local_messages(&sid);
+        let base = self.ollama_base.clone();
+        let tx = self.ollama_tx.clone();
+        let thread_sid = sid.clone();
+        let _ = std::thread::Builder::new()
+            .name("oxicode-ollama".into())
+            .spawn(move || {
+                let result = OllamaClient::new(base).chat(&model_id, &chat);
+                let _ = tx.send(OllamaReply {
+                    session: thread_sid,
+                    generation,
+                    result,
+                });
+            });
+    }
+
+    fn poll_ollama(&mut self) {
+        while let Ok(reply) = self.ollama_rx.try_recv() {
+            if reply.generation != self.ollama_generation {
+                continue;
+            }
+            self.ollama_busy = false;
+            match reply.result {
+                Ok(text) => {
+                    let now = now_ms();
+                    if let Some(session) =
+                        self.ollama_sessions.iter_mut().find(|s| s.id == reply.session)
+                    {
+                        session
+                            .messages
+                            .push(local_message(format!("msg_{now}_a"), "assistant", &text));
+                        session.updated = now;
+                    }
+                    self.emit_local_messages(&reply.session);
+                    self.emit(Ev::Busy {
+                        session: reply.session.clone(),
+                        status: RunStatus::Idle,
+                    });
+                    self.emit_local_sessions();
+                }
+                Err(message) => {
+                    self.run_busy.set(false);
+                    self.emit(Ev::RunFailed {
+                        session: reply.session.clone(),
+                        message,
+                    });
+                    self.emit(Ev::Busy {
+                        session: reply.session,
+                        status: RunStatus::Idle,
+                    });
+                }
+            }
         }
     }
 
@@ -991,6 +1354,22 @@ impl Worker {
         variant: Option<String>,
         images: Vec<(String, Vec<u8>)>,
     ) {
+        if route_for(model.as_ref()) == Route::Ollama {
+            if let Some(model) = model {
+                self.send_ollama(text, model);
+                return;
+            }
+        }
+        // Switching back to Kilo: drop the local Ollama session as the active
+        // one so a Kilo session is created for this prompt.
+        if self
+            .active
+            .as_deref()
+            .is_some_and(|id| self.is_local_session(id))
+        {
+            self.active = None;
+        }
+        self.ollama_active = false;
         if self.client.is_none() {
             self.emit(Ev::Error("Kilo is not connected yet".into()));
             return;
@@ -1102,6 +1481,22 @@ impl Worker {
     }
 
     fn abort(&mut self) {
+        if self
+            .active
+            .as_deref()
+            .is_some_and(|id| self.is_local_session(id))
+            || (self.ollama_busy && self.client.is_none())
+        {
+            self.ollama_generation += 1;
+            self.ollama_busy = false;
+            if let Some(sid) = self.active.clone().filter(|id| self.is_local_session(id)) {
+                self.emit(Ev::Busy {
+                    session: sid,
+                    status: RunStatus::Idle,
+                });
+            }
+            return;
+        }
         let (Some(client), Some(sid)) = (self.client.clone(), self.active.clone()) else {
             return;
         };
@@ -1118,6 +1513,17 @@ impl Worker {
     }
 
     fn delete_session(&mut self, id: String) {
+        if self.is_local_session(&id) {
+            self.ollama_sessions.retain(|s| s.id != id);
+            if self.active.as_deref() == Some(id.as_str()) {
+                self.active = None;
+                self.ollama_generation += 1;
+                self.ollama_busy = false;
+                self.emit(Ev::SessionGone(id));
+            }
+            self.emit_local_sessions();
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1220,26 +1626,27 @@ impl Worker {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        self.poll_ollama();
         if let Some(bin) = self.signin_bin.clone() {
             if now.duration_since(self.last_signin_check) > Duration::from_secs(2) {
                 self.last_signin_check = now;
+                let mut done = false;
                 if let Some((signed_in, text)) = crate::agent::kilo::account_status(&bin) {
                     if signed_in {
                         self.log(format!("Kilo account ready: {text}"));
-                        self.signin_bin = None;
-                        self.signin_until = None;
+                        self.cancel_sign_in();
                         self.emit(Ev::SignedIn);
+                        done = true;
                         if self.root.is_some() {
                             self.stop_server();
                             self.boot();
                         }
                     }
                 }
-                if self.signin_until.map(|until| now > until).unwrap_or(false) {
-                    self.signin_bin = None;
-                    self.signin_until = None;
-                    self.emit(Ev::SignInFailed(
-                        "Sign-in timed out. Try again, or run `kilo account login` in a terminal."
+                if !done && self.signin_until.map(|until| now > until).unwrap_or(false) {
+                    self.cancel_sign_in();
+                    self.emit(Ev::SignInTimedOut(
+                        "Sign-in timed out after 5 minutes. Try again, or run `kilo account login --device` in a terminal."
                             .into(),
                     ));
                 }
@@ -1495,24 +1902,205 @@ impl Worker {
     }
 }
 
+/// Remove ANSI colour/control sequences so parsing works on coloured CLI
+/// output too.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(&n) = chars.peek() {
+                        chars.next();
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn valid_url(text: &str) -> bool {
+    let t = text.trim();
+    (t.starts_with("https://") || t.starts_with("http://")) && t.len() > 8
+}
+
+fn valid_code(text: &str) -> bool {
+    let len = text.chars().count();
+    (4..=32).contains(&len)
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn json_find_string(
+    value: &Value,
+    keys: &[&str],
+    check: impl Fn(&str) -> bool + Copy,
+) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for key in keys {
+                if let Some(found) = map.get(*key).and_then(Value::as_str) {
+                    let found = found.trim();
+                    if !found.is_empty() && check(found) {
+                        return Some(found.to_string());
+                    }
+                }
+            }
+            map.values()
+                .find_map(|child| json_find_string(child, keys, check))
+        }
+        Value::Array(items) => items
+            .iter()
+            .find_map(|child| json_find_string(child, keys, check)),
+        _ => None,
+    }
+}
+
+fn extract_url(line: &str) -> Option<String> {
+    for token in line.split_whitespace() {
+        let Some(start) = token.find("https://").or_else(|| token.find("http://")) else {
+            continue;
+        };
+        let url = token[start..].trim_end_matches(['.', ',', ';', ')', ']', '}', '"', '\'', '>']);
+        if valid_url(url) {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
+fn extract_code(line: &str, lower: &str) -> Option<String> {
+    // Ignore phrases that mention code but carry no user code, e.g.
+    // "check your email for a code".
+    let idx = lower.find("code")?;
+    let mut rest = line.get(idx + 4..)?.trim();
+    let rest_lower = rest.to_lowercase();
+    if let Some(after) = rest_lower.strip_prefix("is") {
+        if after.starts_with(char::is_whitespace) || after.starts_with(':') {
+            rest = rest[2..].trim();
+        }
+    }
+    let rest = rest.trim_start_matches([':', '=', ' ', '\t', '-', '>']);
+    let token = rest.split_whitespace().next()?;
+    let token = token.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    if valid_code(token) && !token.contains("://") {
+        Some(token.to_string())
+    } else {
+        None
+    }
+}
+
+/// Pull the verification URL and user code out of `kilo account login --device`
+/// output. Handles plain text, ANSI coloured lines, and JSON payloads with
+/// either snake_case or camelCase field names.
+pub fn parse_device_login(text: &str) -> (Option<String>, Option<String>) {
+    let clean = strip_ansi(text);
+    let mut url: Option<String> = None;
+    let mut code: Option<String> = None;
+    let url_keys = [
+        "verification_uri_complete",
+        "verification_uri",
+        "verification_url",
+        "complete",
+        "url",
+        "auth_url",
+        "login_url",
+    ];
+    let code_keys = ["user_code", "userCode", "verification_code", "code"];
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                if url.is_none() {
+                    url = json_find_string(&value, &url_keys, valid_url);
+                }
+                if code.is_none() {
+                    code = json_find_string(&value, &code_keys, valid_code);
+                }
+                continue;
+            }
+        }
+        if url.is_none() {
+            if let Some(found) = extract_url(trimmed) {
+                url = Some(found);
+            }
+        }
+        if code.is_none() {
+            // A `code` query parameter inside a URL is not the user code.
+            let without_urls = trimmed
+                .split_whitespace()
+                .filter(|token| !token.contains("://"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !without_urls.is_empty() {
+                if let Some(found) = extract_code(&without_urls, &without_urls.to_lowercase()) {
+                    code = Some(found);
+                }
+            }
+        }
+    }
+    (url, code)
+}
+
 fn read_signin(reader: impl Read, ev: Sender<Ev>) {
     let mut url: Option<String> = None;
     let mut code: Option<String> = None;
     for line in BufReader::new(reader).lines().map_while(Result::ok) {
-        let line = line.trim().to_string();
-        if let Some(rest) = line.strip_prefix("Open ") {
-            url = Some(rest.trim().to_string());
+        let clean = strip_ansi(&line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        if let Some(rest) = line.strip_prefix("Enter code:") {
-            code = Some(rest.trim().to_string());
+        let (found_url, found_code) = parse_device_login(trimmed);
+        let mut changed = false;
+        if url.is_none() && found_url.is_some() {
+            url = found_url;
+            changed = true;
         }
-        if url.is_some() || code.is_some() {
+        if code.is_none() && found_code.is_some() {
+            code = found_code;
+            changed = true;
+        }
+        if changed {
             let _ = ev.send(Ev::SignIn {
                 url: url.clone(),
                 code: code.clone(),
             });
         }
-        if line.to_lowercase().contains("signed in") {
+        let lower = trimmed.to_lowercase();
+        if lower.contains("signed in") || lower.contains("login successful") {
+            break;
+        }
+        let looks_like_error = (lower.contains("error")
+            || lower.contains("failed")
+            || lower.contains("expired")
+            || lower.contains("denied")
+            || lower.contains("invalid"))
+            && !lower.starts_with("open ");
+        if looks_like_error && !lower.contains("http://") && !lower.contains("https://") {
+            let _ = ev.send(Ev::SignInFailed(format!("Kilo sign-in failed: {trimmed}")));
             break;
         }
     }
@@ -1610,8 +2198,8 @@ fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_path, read_signin, Ev, RunPhase, RunVerdict, SendRequest, TrackedRun, Worker,
-        AUTO_RETRY_DELAY,
+        normalize_path, parse_device_login, read_signin, strip_ansi, Ev, RunPhase, RunVerdict,
+        SendRequest, TrackedRun, Worker, AUTO_RETRY_DELAY,
     };
     use crate::agent::types::{Message, MessageInfo, Part, ToolState};
     use crate::config::ModelChoice;
@@ -1669,7 +2257,7 @@ mod tests {
 
     #[test]
     fn sign_out_cancels_a_pending_device_sign_in() {
-        let (ev, _) = channel::<Ev>();
+        let (ev, rx) = channel::<Ev>();
         let (notices, _) = channel::<crate::notify::Notice>();
         let mut worker = Worker::new(ev, notices);
         worker.signin_bin = Some(std::path::PathBuf::from("kilo"));
@@ -1677,6 +2265,116 @@ mod tests {
         worker.sign_out();
         assert!(worker.signin_bin.is_none());
         assert!(worker.signin_until.is_none());
+        let events: Vec<Ev> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Ev::SignOutFailed(msg) if msg.contains("Restart Kilo"))),
+            "a disconnected sign-out reports a concrete failure instead of staying silent"
+        );
+        assert!(!events.iter().any(|e| matches!(e, Ev::SignedOut)));
+    }
+
+    #[test]
+    fn sign_out_success_emits_signed_out_only_after_the_server_agrees() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntrue",
+                );
+            }
+        });
+        let (ev, rx) = channel::<Ev>();
+        let (notices, _) = channel::<crate::notify::Notice>();
+        let mut worker = Worker::new(ev, notices);
+        worker.client = Some(crate::agent::client::KiloClient::new(
+            format!("http://{addr}"),
+            None,
+        ));
+        worker.sign_out();
+        let events: Vec<Ev> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(e, Ev::SignedOut)));
+        assert!(events.iter().any(|e| matches!(e, Ev::Profile(None))));
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, Ev::SignOutFailed(_) | Ev::Error(_))));
+    }
+
+    #[test]
+    fn device_login_parser_reads_plain_output() {
+        let output = "Open https://uts.kiloapps.io/device\nEnter code: DVTT-RMMK\n";
+        let (url, code) = parse_device_login(output);
+        assert_eq!(url.as_deref(), Some("https://uts.kiloapps.io/device"));
+        assert_eq!(code.as_deref(), Some("DVTT-RMMK"));
+    }
+
+    #[test]
+    fn device_login_parser_handles_ansi_colours() {
+        let output =
+            "\u{1b}[36mOpen\u{1b}[0m \u{1b}[1;4mhttps://uts.kiloapps.io/device?ref=cli&x=1\u{1b}[0m\r\n\
+             \u{1b}[33mEnter code:\u{1b}[0m \u{1b}[1mZGPQ-KCXS\u{1b}[0m\r\n";
+        let clean = strip_ansi(output);
+        assert!(!clean.contains('\u{1b}'));
+        let (url, code) = parse_device_login(output);
+        assert_eq!(
+            url.as_deref(),
+            Some("https://uts.kiloapps.io/device?ref=cli&x=1")
+        );
+        assert_eq!(code.as_deref(), Some("ZGPQ-KCXS"));
+    }
+
+    #[test]
+    fn device_login_parser_accepts_json_field_variants() {
+        let snake =
+            r#"{"verification_uri":"https://uts.kiloapps.io/device","user_code":"ABCD-EFGH"}"#;
+        let (url, code) = parse_device_login(snake);
+        assert_eq!(url.as_deref(), Some("https://uts.kiloapps.io/device"));
+        assert_eq!(code.as_deref(), Some("ABCD-EFGH"));
+
+        let camel = r#"{"data":{"verification_url":"https://example.com/login?a=1&b=2","userCode":"WXYZ-1234"}}"#;
+        let (url, code) = parse_device_login(camel);
+        assert_eq!(url.as_deref(), Some("https://example.com/login?a=1&b=2"));
+        assert_eq!(code.as_deref(), Some("WXYZ-1234"));
+
+        let complete =
+            r#"{"complete":"https://uts.kiloapps.io/device?code=PRESET","code":"FORM-CODE"}"#;
+        let (url, code) = parse_device_login(complete);
+        assert_eq!(
+            url.as_deref(),
+            Some("https://uts.kiloapps.io/device?code=PRESET")
+        );
+        assert_eq!(code.as_deref(), Some("FORM-CODE"));
+    }
+
+    #[test]
+    fn device_login_parser_tolerates_a_missing_code() {
+        let (url, code) = parse_device_login("Open https://uts.kiloapps.io/device\n");
+        assert_eq!(url.as_deref(), Some("https://uts.kiloapps.io/device"));
+        assert!(code.is_none(), "no code is invented from the URL");
+        let (url, code) = parse_device_login("Enter code:\n");
+        assert!(url.is_none());
+        assert!(code.is_none());
+        let (url, code) = parse_device_login("");
+        assert!(url.is_none() && code.is_none());
+    }
+
+    #[test]
+    fn device_login_parser_ignores_code_query_parameters() {
+        let (url, code) =
+            parse_device_login("Open https://uts.kiloapps.io/device?code=WEB123&ref=cli");
+        assert_eq!(
+            url.as_deref(),
+            Some("https://uts.kiloapps.io/device?code=WEB123&ref=cli")
+        );
+        assert!(
+            code.is_none(),
+            "a URL's code parameter is not the user code"
+        );
     }
 
     #[test]

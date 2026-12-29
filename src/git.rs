@@ -1452,6 +1452,661 @@ pub fn resolve_conflict(
     true
 }
 
+// ---------------------------------------------------------------------------
+// AI commit messages and GitHub pull requests through the `gh` CLI.
+// ---------------------------------------------------------------------------
+
+/// Longest diff handed to the model when drafting a commit message or PR.
+pub const PROMPT_DIFF_BUDGET: usize = 12_000;
+
+/// Shown when the GitHub CLI is not installed or not on `PATH`.
+pub const GH_MISSING_HELP: &str = "GitHub CLI (gh) is not installed. Install it from https://cli.github.com, run `gh auth login`, then try again.";
+
+/// Cut a diff down to roughly `budget` characters on a line boundary and say
+/// how much was left out, so a huge change still gets a useful prompt.
+pub fn truncate_for_prompt(diff: &str, budget: usize) -> String {
+    let lines: Vec<&str> = diff.lines().collect();
+    let total_chars: usize = diff.chars().count();
+    if total_chars <= budget {
+        return diff.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut shown = 0usize;
+    for line in &lines {
+        let len = line.chars().count() + 1;
+        if used + len > budget {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        used += len;
+        shown += 1;
+    }
+    if shown == 0 && !lines.is_empty() {
+        let head: String = lines[0].chars().take(budget).collect();
+        out.push_str(&head);
+        out.push('\n');
+        shown = 1;
+    }
+    out.push_str(&format!(
+        "… ({shown} of {} diff lines shown, truncated to fit the prompt)\n",
+        lines.len()
+    ));
+    out
+}
+
+/// Prompt asking the model for a conventional-commit message from a diff.
+pub fn build_commit_prompt(branch: &str, files: &[String], diff: &str) -> String {
+    let list = if files.is_empty() {
+        "(no files listed)".to_string()
+    } else {
+        files
+            .iter()
+            .take(40)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let diff = truncate_for_prompt(diff, PROMPT_DIFF_BUDGET);
+    format!(
+        "Write a Git commit message for the changes below.\n\n\
+         Rules:\n\
+         - First line: a conventional commit subject like `type(scope): summary` (type is one of feat, fix, docs, refactor, perf, test, build, chore, style, ci).\n\
+         - Keep the subject under 72 characters, imperative mood, no trailing period.\n\
+         - If the change needs explanation add one blank line and a short body wrapped at 72 columns; skip the body for small changes.\n\
+         - Reply with the commit message only: no markdown fences, no preamble, no commentary.\n\n\
+         Branch: {branch}\n\
+         Changed files:\n{list}\n\n\
+         Diff:\n{diff}"
+    )
+}
+
+fn is_fence(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("```") || t.starts_with("~~~")
+}
+
+fn strip_label(line: &str) -> &str {
+    let mut t = line.trim();
+    loop {
+        let before = t;
+        t = t
+            .trim_start_matches(['*', '#', '>', ' '])
+            .trim_end_matches(['*', ' ']);
+        if t == before {
+            break;
+        }
+    }
+    t
+}
+
+fn unquote(text: &str) -> String {
+    let t = text.trim();
+    for quote in ['"', '\'', '`'] {
+        if t.len() >= 2 && t.starts_with(quote) && t.ends_with(quote) {
+            return t[1..t.len() - 1].trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
+/// Tidy a model reply into a commit message: drop fences and labels, collapse
+/// blank runs, keep the subject on one line and bound the total length.
+pub fn clean_commit_message(raw: &str) -> String {
+    let mut lines: Vec<String> = raw
+        .replace("\r\n", "\n")
+        .lines()
+        .filter(|l| !is_fence(l))
+        .map(|l| l.trim_end().to_string())
+        .collect();
+    while let Some(first) = lines.first() {
+        let t = strip_label(first);
+        if t.is_empty() {
+            lines.remove(0);
+            continue;
+        }
+        let lower = t.to_lowercase();
+        if (lower.starts_with("commit message")
+            || lower.starts_with("here is")
+            || lower.starts_with("suggested commit"))
+            && t.ends_with(':')
+        {
+            lines.remove(0);
+            continue;
+        }
+        break;
+    }
+    let mut cleaned: Vec<String> = Vec::new();
+    for line in lines {
+        let t = line.trim();
+        if t.is_empty() {
+            if cleaned.last().is_some_and(|l| !l.is_empty()) {
+                cleaned.push(String::new());
+            }
+            continue;
+        }
+        cleaned.push(t.to_string());
+    }
+    while cleaned.last().is_some_and(|l| l.is_empty()) {
+        cleaned.pop();
+    }
+    if let Some(subject) = cleaned.first_mut() {
+        let plain = unquote(strip_label(subject));
+        let plain = plain.trim_start_matches("- ").to_string();
+        *subject = plain;
+    }
+    if cleaned.first().is_some_and(|l| l.is_empty()) {
+        cleaned.remove(0);
+    }
+    let mut text = cleaned.join("\n");
+    if text.chars().count() > 2000 {
+        text = text
+            .chars()
+            .take(2000)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+    }
+    text
+}
+
+/// Title and description drafted for a pull request.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PrDraft {
+    pub title: String,
+    pub body: String,
+}
+
+fn collapse_blank_runs(lines: &[String]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in lines {
+        let t = line.trim_end();
+        if t.trim().is_empty() {
+            if out.last().is_some_and(|l| !l.is_empty()) {
+                out.push(String::new());
+            }
+            continue;
+        }
+        out.push(t.to_string());
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+/// Parse a model reply that should hold `TITLE: …` and `BODY:` (or a first
+/// line title followed by the description). Tolerates fences and markdown
+/// emphasis around the labels.
+pub fn parse_pr_draft(raw: &str) -> PrDraft {
+    let lines: Vec<String> = raw
+        .replace("\r\n", "\n")
+        .lines()
+        .filter(|l| !is_fence(l))
+        .map(|l| l.to_string())
+        .collect();
+    let mut title = String::new();
+    let mut body_lines: Vec<String> = Vec::new();
+    let mut saw_body_label = false;
+    for line in &lines {
+        let t = strip_label(line);
+        let lower = t.to_lowercase();
+        let is_body_label = lower.starts_with("body:")
+            || lower.starts_with("description:")
+            || lower.starts_with("summary:");
+        let body_label_rest = |t: &str| {
+            t.split_once(':')
+                .map(|(_, r)| r.trim().to_string())
+                .unwrap_or_default()
+        };
+        if title.is_empty() && !saw_body_label {
+            if lower.starts_with("title:") {
+                let rest = t.split_once(':').map(|(_, r)| r).unwrap_or("");
+                title = unquote(strip_label(rest));
+                continue;
+            }
+            if is_body_label {
+                saw_body_label = true;
+                let rest = body_label_rest(t);
+                if !rest.is_empty() {
+                    body_lines.push(rest);
+                }
+                continue;
+            }
+            if t.trim().is_empty() {
+                continue;
+            }
+            title = unquote(t.trim_start_matches('#').trim());
+            continue;
+        }
+        if t.trim().is_empty() {
+            if body_lines.last().is_some_and(|l| !l.is_empty()) {
+                body_lines.push(String::new());
+            }
+            continue;
+        }
+        if !saw_body_label && body_lines.is_empty() && is_body_label {
+            saw_body_label = true;
+            let rest = body_label_rest(t);
+            if !rest.is_empty() {
+                body_lines.push(rest);
+            }
+            continue;
+        }
+        body_lines.push(line.clone());
+    }
+    let body = collapse_blank_runs(&body_lines);
+    let body = if body.chars().count() > 4000 {
+        body.chars()
+            .take(4000)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    } else {
+        body
+    };
+    PrDraft {
+        title: title.trim().to_string(),
+        body,
+    }
+}
+
+/// Turn `feature/add-ai-commit` into `Add ai commit`.
+pub fn humanize_branch(branch: &str) -> String {
+    let tail = branch.rsplit('/').next().unwrap_or(branch);
+    let words: Vec<String> = tail
+        .split(['-', '_'])
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect();
+    if words.is_empty() {
+        return "Update branch".to_string();
+    }
+    let mut out = words.join(" ");
+    let mut chars = out.chars();
+    if let Some(first) = chars.next() {
+        out = format!("{}{}", first.to_uppercase(), chars.as_str());
+    }
+    out
+}
+
+/// A sensible PR draft when the model is not available: title from the branch
+/// name and a bullet list of the branch's commits.
+pub fn fallback_pr_draft(branch: &str, commits: &[String]) -> PrDraft {
+    let title = humanize_branch(branch);
+    let mut body = String::from("## Summary\n\n");
+    if commits.is_empty() {
+        body.push_str(&format!("Updates from `{branch}`.\n"));
+    } else {
+        for subject in commits.iter().take(12) {
+            body.push_str(&format!("- {subject}\n"));
+        }
+        if commits.len() > 12 {
+            body.push_str(&format!("- … and {} more commits\n", commits.len() - 12));
+        }
+    }
+    PrDraft { title, body }
+}
+
+/// Prompt asking the model for a PR title and description for the branch.
+pub fn build_pr_prompt(branch: &str, base: &str, commits: &[String], diff: &str) -> String {
+    let list = if commits.is_empty() {
+        "(no commits)".to_string()
+    } else {
+        commits
+            .iter()
+            .take(30)
+            .map(|c| format!("- {c}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let diff = truncate_for_prompt(diff, PROMPT_DIFF_BUDGET);
+    format!(
+        "Write a pull request title and description for branch `{branch}` targeting `{base}`.\n\n\
+         Rules:\n\
+         - Title: a concise summary of the whole change, under 72 characters, no trailing period.\n\
+         - Description: GitHub-flavored markdown with a short `## Summary` section and a `## Changes` bullet list. Mention behaviour changes, not every file. Do not invent testing that did not happen.\n\
+         - Reply in exactly this format:\n\
+         TITLE: <title>\n\
+         BODY:\n\
+         <markdown description>\n\n\
+         Commits:\n{list}\n\n\
+         Diff:\n{diff}"
+    )
+}
+
+/// Base branch to preselect for a PR: `main`, else `master`, else `main`.
+pub fn pr_base_default(branches: &[String]) -> String {
+    if branches.iter().any(|b| b == "main") {
+        "main".to_string()
+    } else if branches.iter().any(|b| b == "master") {
+        "master".to_string()
+    } else {
+        "main".to_string()
+    }
+}
+
+/// The diff for the pending commit: staged changes when there are any,
+/// otherwise the whole working-tree diff against HEAD, otherwise a preview of
+/// untracked files.
+pub fn commit_diff_text(root: &Path) -> Result<String, String> {
+    let staged = run(root, &["diff", "--cached"]).unwrap_or_default();
+    if !staged.trim().is_empty() {
+        return Ok(staged);
+    }
+    let working = run(root, &["diff", "HEAD"]).unwrap_or_default();
+    if !working.trim().is_empty() {
+        return Ok(working);
+    }
+    let mut text = String::new();
+    for entry in status(root).entries {
+        if entry.index != '?' || entry.work != '?' {
+            continue;
+        }
+        let abs = root.join(&entry.path);
+        let Ok(bytes) = std::fs::read(&abs) else {
+            continue;
+        };
+        let Ok(content) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let lines: Vec<&str> = content.lines().take(80).collect();
+        text.push_str(&format!(
+            "diff --git a/{0} b/{0}\nnew file mode 100644\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1,{1} @@\n",
+            entry.path,
+            lines.len()
+        ));
+        for line in lines {
+            text.push('+');
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    if text.trim().is_empty() {
+        Err("No changes to describe. Stage or edit something first.".into())
+    } else {
+        Ok(text)
+    }
+}
+
+/// Commit subjects on HEAD that are not on `base`.
+pub fn branch_commits(root: &Path, base: &str) -> Result<Vec<String>, String> {
+    let range = format!("{base}..HEAD");
+    let text = run(root, &["log", "--format=%s", &range])?;
+    Ok(text
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect())
+}
+
+/// Diff of HEAD against the merge base with `base`.
+pub fn branch_diff_text(root: &Path, base: &str) -> Result<String, String> {
+    let three = format!("{base}...HEAD");
+    run(root, &["diff", &three]).or_else(|_| {
+        let two = format!("{base}..HEAD");
+        run(root, &["diff", &two])
+    })
+}
+
+// --- GitHub CLI (`gh`) -----------------------------------------------------
+
+fn gh_command() -> Command {
+    let mut cmd = Command::new("gh");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+/// Whether the `gh` CLI is installed and runnable.
+pub fn gh_available() -> bool {
+    gh_command()
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Runs a program and returns its stdout; on failure returns stderr.
+pub type ProgramRunner<'a> = dyn Fn(&str, &[String], &Path) -> Result<String, String> + 'a;
+
+fn default_program_runner(program: &str, args: &[String], cwd: &Path) -> Result<String, String> {
+    let mut cmd = if program == "gh" {
+        gh_command()
+    } else {
+        Command::new(program)
+    };
+    cmd.current_dir(cwd).args(args);
+    let output = cmd
+        .output()
+        .map_err(|e| format!("{program} is not available: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        let err = stderr.trim();
+        Err(if err.is_empty() {
+            format!("{program} command failed")
+        } else {
+            err.to_string()
+        })
+    }
+}
+
+/// Translate the common `gh` failures into one clear sentence.
+pub fn friendly_gh_error(err: &str) -> String {
+    let lower = err.to_lowercase();
+    if lower.contains("is not available") || lower.contains("program not found") {
+        return GH_MISSING_HELP.to_string();
+    }
+    if lower.contains("gh auth login")
+        || lower.contains("not logged")
+        || lower.contains("authentication")
+        || lower.contains("http 401")
+        || lower.contains("bad credentials")
+        || lower.contains("requires authentication")
+    {
+        return "GitHub CLI is not signed in. Run `gh auth login` in a terminal, then try again."
+            .to_string();
+    }
+    if lower.contains("not a git repository") {
+        return "Open a folder inside a GitHub repository first.".to_string();
+    }
+    if lower.contains("already exists") {
+        return "A pull request for this branch already exists.".to_string();
+    }
+    if lower.contains("no commits between") {
+        return "The base branch already contains every commit on this branch.".to_string();
+    }
+    if lower.contains("no pull requests found")
+        || lower.contains("no open pull requests")
+        || lower.contains("could not resolve to a pullrequest")
+    {
+        return "No pull request exists for this branch yet.".to_string();
+    }
+    if lower.contains("not a github") || lower.contains("none of the git remotes") {
+        return "This repository has no GitHub remote. Add one with `git remote add origin <url>`."
+            .to_string();
+    }
+    let text = err.trim();
+    if text.is_empty() {
+        "gh command failed".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Arguments for `gh pr create`, in order.
+pub fn gh_pr_create_args(base: &str, title: &str, body: &str, head: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "pr".to_string(),
+        "create".to_string(),
+        "--base".to_string(),
+        base.trim().to_string(),
+    ];
+    if let Some(head) = head.map(str::trim).filter(|h| !h.is_empty()) {
+        args.push("--head".to_string());
+        args.push(head.to_string());
+    }
+    args.push("--title".to_string());
+    args.push(title.trim().lines().collect::<Vec<_>>().join(" "));
+    args.push("--body".to_string());
+    args.push(body.to_string());
+    args
+}
+
+/// Arguments for reading the pull request of the current branch as JSON.
+pub fn gh_pr_view_args(branch: Option<&str>) -> Vec<String> {
+    let mut args = vec!["pr".to_string(), "view".to_string()];
+    if let Some(branch) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        args.push(branch.to_string());
+    }
+    args.push("--json".to_string());
+    args.push("number,url,state,baseRefName,headRefName,title".to_string());
+    args
+}
+
+/// Arguments for opening the current branch's pull request in the browser.
+pub fn gh_pr_web_args(branch: Option<&str>) -> Vec<String> {
+    let mut args = vec!["pr".to_string(), "view".to_string()];
+    if let Some(branch) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        args.push(branch.to_string());
+    }
+    args.push("--web".to_string());
+    args
+}
+
+/// Pull request metadata reported by `gh pr view --json`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GhPrInfo {
+    pub number: u64,
+    pub url: String,
+    pub state: String,
+    pub base: String,
+    pub head: String,
+    pub title: String,
+}
+
+/// Parse the JSON printed by `gh pr view --json number,url,state,baseRefName,headRefName,title`.
+pub fn parse_gh_pr_json(text: &str) -> Option<GhPrInfo> {
+    let value: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    let url = value
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if url.is_empty() {
+        return None;
+    }
+    let field = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    Some(GhPrInfo {
+        number: value.get("number").and_then(|v| v.as_u64()).unwrap_or(0),
+        url,
+        state: field("state"),
+        base: field("baseRefName"),
+        head: field("headRefName"),
+        title: field("title"),
+    })
+}
+
+/// Find the pull request URL in `gh pr create` output.
+pub fn parse_pr_url(output: &str) -> Option<String> {
+    for token in output.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '<' | '>' | ',' | '.' | ';' | '"' | '\''
+            )
+        });
+        if trimmed.starts_with("https://")
+            && trimmed.contains("/pull/")
+            && trimmed
+                .rsplit('/')
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Create a pull request through an injected runner and return its URL.
+pub fn gh_pr_create_with(
+    runner: &ProgramRunner<'_>,
+    root: &Path,
+    base: &str,
+    title: &str,
+    body: &str,
+    head: Option<&str>,
+) -> Result<String, String> {
+    if base.trim().is_empty() {
+        return Err("Pick a base branch first.".into());
+    }
+    if title.trim().is_empty() {
+        return Err("Write a pull request title first.".into());
+    }
+    let args = gh_pr_create_args(base, title, body, head);
+    let out = runner("gh", &args, root).map_err(|err| friendly_gh_error(&err))?;
+    parse_pr_url(&out).ok_or_else(|| format!("gh did not print a pull request URL: {}", out.trim()))
+}
+
+/// Read the open pull request for a branch (the current branch when `branch`
+/// is `None`); `Ok(None)` means the branch has none yet.
+pub fn gh_pr_for_branch_with(
+    runner: &ProgramRunner<'_>,
+    root: &Path,
+    branch: Option<&str>,
+) -> Result<Option<GhPrInfo>, String> {
+    let args = gh_pr_view_args(branch);
+    match runner("gh", &args, root) {
+        Ok(out) => Ok(parse_gh_pr_json(&out)),
+        Err(err) => {
+            let lower = err.to_lowercase();
+            if lower.contains("no pull requests found") || lower.contains("no open pull requests") {
+                Ok(None)
+            } else {
+                Err(friendly_gh_error(&err))
+            }
+        }
+    }
+}
+
+/// Create a pull request for the current branch with the installed `gh`.
+pub fn gh_pr_create(
+    root: &Path,
+    base: &str,
+    title: &str,
+    body: &str,
+    head: Option<&str>,
+) -> Result<String, String> {
+    if !gh_available() {
+        return Err(GH_MISSING_HELP.into());
+    }
+    gh_pr_create_with(&default_program_runner, root, base, title, body, head)
+}
+
+/// Look up the pull request of a branch (`None` for the current branch).
+pub fn gh_pr_for_branch(root: &Path, branch: Option<&str>) -> Result<Option<GhPrInfo>, String> {
+    if !gh_available() {
+        return Err(GH_MISSING_HELP.into());
+    }
+    gh_pr_for_branch_with(&default_program_runner, root, branch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

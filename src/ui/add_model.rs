@@ -13,6 +13,8 @@ pub struct AddModelState {
     pub name: String,
     pub error: Option<String>,
     pub providers: Vec<String>,
+    /// The form is adding a local Ollama model rather than a Kilo provider.
+    pub ollama: bool,
     pub submit: bool,
     pub close: bool,
 }
@@ -28,6 +30,7 @@ impl AddModelState {
             name: String::new(),
             error: None,
             providers,
+            ollama: false,
             submit: false,
             close: false,
         }
@@ -69,7 +72,11 @@ pub fn show(ctx: &egui::Context, state: &mut AddModelState) {
                 .inner_margin(Margin::same(space::L as i8))
                 .show(ui, |ui| {
                     ui.set_width(width - space::L * 2.0);
-                    let title = if state.provider_mode {
+                    let ollama =
+                        state.ollama || state.provider.trim().eq_ignore_ascii_case("ollama");
+                    let title = if ollama {
+                        "Use Ollama (Local)"
+                    } else if state.provider_mode {
                         "Add Provider"
                     } else {
                         "Add Model"
@@ -81,7 +88,9 @@ pub fn show(ctx: &egui::Context, state: &mut AddModelState) {
                     );
                     ui.add_space(space::XS);
                     ui.label(
-                        RichText::new(if state.provider_mode {
+                        RichText::new(if ollama {
+                            "Sends prompts to your local Ollama server. No Kilo config is changed."
+                        } else if state.provider_mode {
                             "Registers a provider and one model in Kilo's config, then restarts."
                         } else {
                             "Registers the model with Kilo's config, then restarts the kernel."
@@ -89,77 +98,87 @@ pub fn show(ctx: &egui::Context, state: &mut AddModelState) {
                         .size(11.0)
                         .color(theme.text_dim),
                     );
+                    if !ollama {
+                        ui.add_space(space::M);
+                        if secondary_button(ui, "Use Ollama (Local)", theme).clicked() {
+                            state.ollama = true;
+                            state.provider = "ollama".into();
+                        }
+                    }
                     ui.add_space(space::L);
 
-                    field(ui, theme, "Provider", &mut state.provider, "sandbase");
-                    if !state.providers.is_empty() {
-                        ui.add_space(space::XS);
-                        let providers = state.providers.clone();
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = space::S;
-                            for p in providers {
-                                let selected = state.provider.trim() == p;
-                                let label = RichText::new(&p).size(10.5).color(if selected {
-                                    theme.accent_text
-                                } else {
-                                    theme.text_dim
-                                });
-                                let button = egui::Button::new(label)
-                                    .fill(if selected {
-                                        theme.accent_soft
+                    if !ollama {
+                        field(ui, theme, "Provider", &mut state.provider, "sandbase");
+                        if !state.providers.is_empty() {
+                            ui.add_space(space::XS);
+                            let providers = state.providers.clone();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = space::S;
+                                for p in providers {
+                                    let selected = state.provider.trim() == p;
+                                    let label = RichText::new(&p).size(10.5).color(if selected {
+                                        theme.accent_text
                                     } else {
-                                        theme.surface_hi
-                                    })
-                                    .stroke(Stroke::new(1.0, theme.border))
-                                    .corner_radius(CornerRadius::same(10));
-                                if ui.add(button).clicked() {
-                                    state.provider = p;
+                                        theme.text_dim
+                                    });
+                                    let button = egui::Button::new(label)
+                                        .fill(if selected {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.surface_hi
+                                        })
+                                        .stroke(Stroke::new(1.0, theme.border))
+                                        .corner_radius(CornerRadius::same(10));
+                                    if ui.add(button).clicked() {
+                                        state.provider = p;
+                                        state.ollama = false;
+                                    }
                                 }
-                            }
-                        });
-                    }
+                            });
+                        }
 
-                    let is_new = !state.provider.trim().is_empty()
-                        && !state.providers.iter().any(|p| p == state.provider.trim());
-                    if is_new || state.provider_mode {
-                        if is_new {
+                        let is_new = !state.provider.trim().is_empty()
+                            && !state.providers.iter().any(|p| p == state.provider.trim());
+                        if is_new || state.provider_mode {
+                            if is_new {
+                                ui.add_space(space::XS);
+                                ui.label(
+                                    RichText::new("New provider — add its connection details.")
+                                        .size(10.0)
+                                        .color(theme.accent_text),
+                                );
+                            }
+                            ui.add_space(space::M);
+                            field(
+                                ui,
+                                theme,
+                                "Base URL",
+                                &mut state.base_url,
+                                "https://openrouter.ai/api/v1",
+                            );
+                            ui.add_space(space::M);
+                            ui.label(
+                                RichText::new("API Key")
+                                    .font(crate::theme::ui_medium(11.0))
+                                    .color(theme.text_dim),
+                            );
+                            ui.add_space(space::XS);
+                            crate::ui::field(
+                                ui,
+                                ui.available_width(),
+                                &mut state.api_key,
+                                crate::ui::Field::new("add-model-api-key", 13.0, theme)
+                                    .hint("Optional if the provider needs no key")
+                                    .password(),
+                                theme,
+                            );
                             ui.add_space(space::XS);
                             ui.label(
-                                RichText::new("New provider — add its connection details.")
+                                RichText::new("Stored only in Kilo's local config file.")
                                     .size(10.0)
-                                    .color(theme.accent_text),
+                                    .color(theme.text_faint),
                             );
                         }
-                        ui.add_space(space::M);
-                        field(
-                            ui,
-                            theme,
-                            "Base URL",
-                            &mut state.base_url,
-                            "https://openrouter.ai/api/v1",
-                        );
-                        ui.add_space(space::M);
-                        ui.label(
-                            RichText::new("API Key")
-                                .font(crate::theme::ui_medium(11.0))
-                                .color(theme.text_dim),
-                        );
-                        ui.add_space(space::XS);
-                        crate::ui::field(
-                            ui,
-                            ui.available_width(),
-                            &mut state.api_key,
-                            crate::ui::Field::new("add-model-api-key", 13.0, theme)
-                                .hint("Optional if the provider needs no key")
-                                .password(),
-                            theme,
-                        );
-                        ui.add_space(space::XS);
-                        ui.label(
-                            RichText::new("Stored only in Kilo's local config file.")
-                                .size(10.0)
-                                .color(theme.text_faint),
-                        );
                     }
 
                     ui.add_space(space::M);
@@ -168,16 +187,22 @@ pub fn show(ctx: &egui::Context, state: &mut AddModelState) {
                         theme,
                         "Model ID",
                         &mut state.model_id,
-                        "deepseek/deepseek-v4.1",
+                        if ollama {
+                            "qwen2.5-coder:7b"
+                        } else {
+                            "deepseek/deepseek-v4.1"
+                        },
                     );
-                    ui.add_space(space::M);
-                    field(
-                        ui,
-                        theme,
-                        "Display Name",
-                        &mut state.name,
-                        "Optional, defaults to the model id",
-                    );
+                    if !ollama {
+                        ui.add_space(space::M);
+                        field(
+                            ui,
+                            theme,
+                            "Display Name",
+                            &mut state.name,
+                            "Optional, defaults to the model id",
+                        );
+                    }
 
                     if let Some(err) = &state.error {
                         ui.add_space(space::M);
@@ -191,7 +216,9 @@ pub fn show(ctx: &egui::Context, state: &mut AddModelState) {
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = space::M;
-                            let submit_label = if state.provider_mode {
+                            let submit_label = if ollama {
+                                "Use Ollama"
+                            } else if state.provider_mode {
                                 "Add Provider"
                             } else {
                                 "Add Model"

@@ -1,4 +1,4 @@
-//! Headless PNG renders for the agent session sidebar and the split chat at
+//! Headless PNG renders for the full-width chatbox, its header popups and the split chat at
 //! 1280x720 and 1000x620, with a bounds check that nothing paints outside the
 //! window.
 
@@ -12,6 +12,7 @@ use egui::{pos2, vec2, Context, RawInput, Rect, TextureId};
 
 use oxicode::agent::sessions::SessionStore;
 use oxicode::agent::types::{AgentStatus, Message, SessionInfo};
+use oxicode::config::PromptTemplate;
 use oxicode::theme::{self, DARK};
 use oxicode::ui::agent_panel::{self, AgentData, AgentPrefs, AgentUi};
 
@@ -112,7 +113,7 @@ fn sample_data() -> AgentData {
 
 fn render_dir() -> PathBuf {
     let dir = std::env::var("AGENT_RENDER_DIR").unwrap_or_else(|_| {
-        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\OXIC-43".into()
+        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\OXIC-66".into()
     });
     fs::create_dir_all(&dir).expect("create render dir");
     PathBuf::from(dir)
@@ -181,16 +182,15 @@ fn sizes() -> [(&'static str, egui::Vec2); 2] {
 }
 
 #[test]
-fn render_sidebar_and_active_chat_at_both_sizes() {
+fn render_full_width_chatbox_at_both_sizes() {
     for (label, size) in sizes() {
         let data = sample_data();
         let mut state = AgentUi::new();
-        state.sidebar_open = true;
-        state.sidebar_search = String::new();
+        state.chats_search = String::new();
         state.stick_bottom = true;
-        let name = format!("agent-sidebar-{label}.png");
+        let name = format!("agent-fullwidth-{label}.png");
         capture(size, &name, |ui| {
-            egui::Panel::right("agent-sidebar-render")
+            egui::Panel::right("agent-fullwidth-render")
                 .resizable(false)
                 .default_size(560.0)
                 .min_size(560.0)
@@ -209,7 +209,6 @@ fn render_split_chat_at_both_sizes() {
     for (label, size) in sizes() {
         let data = sample_data();
         let mut state = AgentUi::new();
-        state.sidebar_open = true;
         state.split = true;
         state.focused_pane = 0;
         state.pane_sessions = [Some("ses_a".into()), Some("ses_b".into())];
@@ -235,14 +234,14 @@ fn render_split_chat_at_both_sizes() {
 }
 
 #[test]
-fn render_sidebar_filtered_search() {
+fn render_chats_popup_filtered_search() {
     let size = vec2(1280.0, 720.0);
     let data = sample_data();
     let mut state = AgentUi::new();
-    state.sidebar_open = true;
-    state.sidebar_search = "tokenizer release".into();
-    capture(size, "agent-sidebar-search-empty-1280x720.png", |ui| {
-        egui::Panel::right("agent-sidebar-search-render")
+    state.chats_popup_open = true;
+    state.chats_search = "tokenizer release".into();
+    capture(size, "agent-chats-popup-search-1280x720.png", |ui| {
+        egui::Panel::right("agent-chats-popup-render")
             .resizable(false)
             .default_size(560.0)
             .min_size(560.0)
@@ -252,6 +251,102 @@ fn render_sidebar_filtered_search() {
                 let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
             });
     });
+}
+
+#[test]
+fn render_chatbox_default_look_at_both_sizes() {
+    for (label, size) in sizes() {
+        let data = sample_data();
+        let mut state = AgentUi::new();
+        state.stick_bottom = true;
+        let name = format!("chatbox-default-{label}.png");
+        capture(size, &name, |ui| {
+            egui::Panel::right("chatbox-default-render")
+                .resizable(false)
+                .default_size(560.0)
+                .min_size(560.0)
+                .max_size(560.0)
+                .frame(egui::Frame::NONE.fill(DARK.panel))
+                .show(ui, |ui| {
+                    let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
+                });
+        });
+    }
+}
+
+#[test]
+fn render_chats_popup_filtered_at_both_sizes() {
+    for (label, size) in sizes() {
+        let data = sample_data();
+        let mut state = AgentUi::new();
+        state.stick_bottom = true;
+        state.chats_popup_open = true;
+        state.chats_search = "tokenizer".into();
+        let name = format!("chatbox-chats-popup-{label}.png");
+        capture(size, &name, |ui| {
+            egui::Panel::right("chatbox-chats-popup-render")
+                .resizable(false)
+                .default_size(560.0)
+                .min_size(560.0)
+                .max_size(560.0)
+                .frame(egui::Frame::NONE.fill(DARK.panel))
+                .show(ui, |ui| {
+                    let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
+                });
+        });
+    }
+}
+
+#[test]
+fn render_templates_popup_at_both_sizes() {
+    for (label, size) in sizes() {
+        let data = sample_data();
+        let mut state = AgentUi::new();
+        state.stick_bottom = true;
+        state.templates = vec![
+            PromptTemplate {
+                name: "Explain selection".into(),
+                prompt: "Explain this code and call out edge cases.".into(),
+            },
+            PromptTemplate {
+                name: "Review diff".into(),
+                prompt: "Review the diff for bugs and missing tests.".into(),
+            },
+            PromptTemplate {
+                name: "Write tests".into(),
+                prompt: "Add unit tests covering the new behavior.".into(),
+            },
+            PromptTemplate {
+                name: "Refactor helper".into(),
+                prompt: "Extract a helper and simplify this function.".into(),
+            },
+            PromptTemplate {
+                name: "Document module".into(),
+                prompt: "Add doc comments to the public items.".into(),
+            },
+            PromptTemplate {
+                name: "Find bug".into(),
+                prompt: "Find the bug in this snippet and explain it.".into(),
+            },
+            PromptTemplate {
+                name: "Upgrade notes".into(),
+                prompt: "Draft upgrade notes for the release.".into(),
+            },
+        ];
+        state.templates_popup_open = true;
+        let name = format!("chatbox-templates-popup-{label}.png");
+        capture(size, &name, |ui| {
+            egui::Panel::right("chatbox-templates-popup-render")
+                .resizable(false)
+                .default_size(560.0)
+                .min_size(560.0)
+                .max_size(560.0)
+                .frame(egui::Frame::NONE.fill(DARK.panel))
+                .show(ui, |ui| {
+                    let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
+                });
+        });
+    }
 }
 
 // ---- rasterizer ------------------------------------------------------------

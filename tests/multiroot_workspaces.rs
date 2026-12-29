@@ -58,6 +58,7 @@ fn multi_root_session_round_trip() {
         cursor: Some(SessionCursor { line: 4, col: 2 }),
         split_open: true,
         split_file: Some("src/main.rs".into()),
+        ..Default::default()
     };
     let path = base.join("session.json");
     session.save_to(&path).expect("save session");

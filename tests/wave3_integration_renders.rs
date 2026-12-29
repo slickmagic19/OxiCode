@@ -1,7 +1,6 @@
 //! Integration QA renders for features wave 3: the combined Settings pages
-//! (Features with ghost-text rows, Workspace & Files, System Integration), the
-//! combined command palette, and the Tab precedence between snippets and
-//! ghost-text completion — captured at 1280x720 and 1000x620.
+//! (Features, Workspace & Files, System Integration), the combined command
+//! palette, and snippet Tab expansion — captured at 1280x720 and 1000x620.
 
 use std::collections::HashMap;
 use std::fs;
@@ -12,7 +11,6 @@ use egui::epaint::{Mesh, Primitive};
 use egui::{pos2, vec2, Context, Key, Modifiers, RawInput, Rect, TextureId};
 
 use oxicode::agent::types::AgentStatus;
-use oxicode::completion::Caret;
 use oxicode::config::Settings;
 use oxicode::editor::{Buffer, Pos};
 use oxicode::theme::{self, DARK};
@@ -108,7 +106,6 @@ fn configured_settings() -> Settings {
         .insert(".log".into(), "Plain Text".into());
     settings.exclude_patterns.push("dist/**".into());
     settings.exclude_patterns.push("*.min.js".into());
-    settings.ghost_text_disabled_languages.push("Python".into());
     settings.restore_session = true;
     settings
 }
@@ -238,8 +235,6 @@ fn palette_lists_every_wave3_command() {
         "Rename Symbol…",
         "Quick Fix…",
         "Signature Help",
-        "Toggle Ghost-Text Completion",
-        "Suggest Completion",
         "Open Trash…",
         "File History…",
         "Open Recent Workspace…",
@@ -251,7 +246,7 @@ fn palette_lists_every_wave3_command() {
 #[test]
 fn render_combined_palette_commands() {
     for (label, size) in sizes() {
-        for (stem, query) in [("palette-commands", ""), ("palette-ghost", "ghost")] {
+        for (stem, query) in [("palette-commands", ""), ("palette-open", "open")] {
             let name = format!("{stem}-{label}.png");
             capture(size, &name, |ui| {
                 egui::CentralPanel::default()
@@ -281,6 +276,9 @@ fn editor_style() -> EditorStyle {
         wrap: false,
         rainbow: false,
         sticky: 0,
+        whitespace: oxicode::config::WhitespaceMode::Off,
+        ruler: 0,
+        minimap: false,
         indent: None,
         problems: Vec::new(),
         breakpoints: Vec::new(),
@@ -311,38 +309,24 @@ fn tab_event() -> egui::Event {
     }
 }
 
-fn rust_file_with_ghost(text: &str, caret: Pos, ghost: &str) -> OpenFile {
-    let mut buf = Buffer::from_text(Some(PathBuf::from("src/main.rs")), text);
-    buf.set_cursor(caret, false);
-    let caret = Caret::of(&buf);
-    let mut file = OpenFile::new(buf);
-    file.view.ghost.show(ghost, caret);
-    file.view.want_focus = true;
-    file
-}
-
 #[test]
-fn snippet_prefix_tab_beats_ghost_text_accept() {
+fn snippet_prefix_tab_expands_snippet() {
     let ctx = context();
     let size = vec2(900.0, 400.0);
-    // Typed "fn" matches the Rust `fn` snippet; a ghost suggestion is showing.
-    let mut file = rust_file_with_ghost("fn", Pos::new(0, 2), " XYZ");
+    // Typed "fn" matches the Rust `fn` snippet.
+    let mut buf = Buffer::from_text(Some(PathBuf::from("src/main.rs")), "fn");
+    buf.set_cursor(Pos::new(0, 2), false);
+    let mut file = OpenFile::new(buf);
+    file.view.want_focus = true;
     press(&ctx, size, &mut file, Vec::new());
     press(&ctx, size, &mut file, vec![tab_event()]);
     let text = file.buffer.text();
-    assert!(
-        text.starts_with("fn "),
-        "Tab expands the snippet, not the ghost: {text:?}"
-    );
-    assert!(
-        !text.contains("XYZ"),
-        "ghost text was not accepted: {text:?}"
-    );
+    assert!(text.starts_with("fn "), "Tab expands the snippet: {text:?}");
     assert!(file.view.snippet.is_some(), "snippet session is live");
 }
 
 #[test]
-fn live_snippet_tab_advances_stop_before_ghost_accept() {
+fn live_snippet_tab_advances_stop() {
     let ctx = context();
     let size = vec2(900.0, 400.0);
     let snippet = oxicode::snippets::builtin(oxicode::lang::Lang::Rust)
@@ -354,28 +338,12 @@ fn live_snippet_tab_advances_stop_before_ghost_accept() {
     let mut file = OpenFile::new(buf);
     file.view.want_focus = true;
     file.view.insert_snippet(&mut file.buffer, &snippet);
-    // Put a ghost suggestion on the first stop.
-    let caret = Caret::of(&file.buffer);
-    file.view.ghost.show(" // ghost", caret);
+    let before = file.buffer.cursor;
     press(&ctx, size, &mut file, Vec::new());
     press(&ctx, size, &mut file, vec![tab_event()]);
     let text = file.buffer.text();
     assert!(text.contains("if "), "snippet inserted: {text:?}");
-    assert!(
-        !text.contains("// ghost"),
-        "ghost was accepted instead of advancing the stop: {text:?}"
-    );
-}
-
-#[test]
-fn ghost_tab_accept_still_works_without_a_snippet_match() {
-    let ctx = context();
-    let size = vec2(900.0, 400.0);
-    let mut file = rust_file_with_ghost("let total = ", Pos::new(0, 12), " 1 + 2;");
-    press(&ctx, size, &mut file, Vec::new());
-    press(&ctx, size, &mut file, vec![tab_event()]);
-    assert_eq!(file.buffer.text(), "let total =  1 + 2;");
-    assert!(!file.view.ghost.visible());
+    assert!(file.buffer.cursor != before, "Tab advanced to the next stop");
 }
 
 // ---- rasterizer ------------------------------------------------------------

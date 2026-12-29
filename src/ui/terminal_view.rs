@@ -1,14 +1,50 @@
 use egui::{pos2, vec2, Align, Key, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::icons::{self, Icon};
-use crate::terminal::Terminal;
+use crate::terminal::{Analysis, CommandDecoration, CommandStatus, PromptStep, Terminal};
 use crate::theme::{self, space, Theme};
+
+/// A task running in (or finished in) a terminal tab: its Problems from
+/// output scanning, counts and exit code.
+#[derive(Clone, Debug)]
+pub struct TaskState {
+    pub label: String,
+    pub source: String,
+    pub workspace: std::path::PathBuf,
+    pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    pub errors: usize,
+    pub warnings: usize,
+    pub exit_code: Option<i32>,
+    pub finished: bool,
+    scanned_rev: u64,
+}
+
+impl TaskState {
+    pub fn new(label: &str, source: &str, workspace: &std::path::Path) -> Self {
+        Self {
+            label: label.to_string(),
+            source: source.to_string(),
+            workspace: workspace.to_path_buf(),
+            diagnostics: Vec::new(),
+            errors: 0,
+            warnings: 0,
+            exit_code: None,
+            finished: false,
+            scanned_rev: u64::MAX,
+        }
+    }
+}
 
 /// One terminal session: its process, its scrollback cache and its tab title.
 pub struct TermTab {
     pub term: Terminal,
     cached_rev: u64,
     cached: String,
+    pub task: Option<TaskState>,
+    /// Prompt line the view is parked on after a previous/next prompt jump.
+    prompt_jump: Option<usize>,
+    /// Index of the prompt the jump cursor rests on.
+    prompt_cursor: Option<usize>,
 }
 
 impl TermTab {
@@ -17,6 +53,9 @@ impl TermTab {
             term,
             cached_rev: u64::MAX,
             cached: String::new(),
+            task: None,
+            prompt_jump: None,
+            prompt_cursor: None,
         }
     }
 
@@ -25,12 +64,45 @@ impl TermTab {
     }
 
     pub fn output(&mut self) -> &str {
+        self.term.sync_hook();
         let (rev, text) = self.term.snapshot();
         if rev != self.cached_rev {
             self.cached = text;
             self.cached_rev = rev;
         }
         &self.cached
+    }
+
+    /// Rescan a task tab's output and pick up its exit code. Returns true when
+    /// its Problems or finish state changed.
+    pub fn poll_task(&mut self) -> bool {
+        if self.task.is_none() {
+            return false;
+        }
+        let (rev, text) = self.term.snapshot();
+        let mut changed = false;
+        let exit = self.term.exit_code();
+        let task = self.task.as_mut().expect("task present");
+        if rev != task.scanned_rev {
+            let scan = crate::problem_matcher::scan_output(&text, &task.source, &task.workspace);
+            task.diagnostics = scan.diagnostics;
+            task.errors = scan.errors;
+            task.warnings = scan.warnings;
+            task.scanned_rev = rev;
+            changed = true;
+        }
+        if !task.finished {
+            if let Some(code) = exit {
+                task.exit_code = Some(code);
+                task.finished = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn prompt_jump(&self) -> Option<usize> {
+        self.prompt_jump
     }
 }
 
@@ -128,13 +200,29 @@ pub struct TerminalUi {
     pub shell: Option<String>,
     /// True while a terminal prompt field held keyboard focus last frame.
     pub input_focused: bool,
+    /// Width of the panel while docked to the right of the editor.
+    pub width: f32,
+    /// True when the panel docks to the right of the editor rather than below.
+    pub dock_right: bool,
+    /// Draw command decorations and track cwd/prompts from shell output.
+    pub integration: bool,
 }
 
 impl TerminalUi {
     pub fn new(height: f32) -> Self {
         Self {
             height: height.clamp(150.0, 240.0),
+            width: 420.0,
+            integration: true,
             ..Default::default()
+        }
+    }
+
+    pub fn side_width(&self) -> f32 {
+        if self.width <= 0.0 {
+            420.0
+        } else {
+            self.width
         }
     }
 
@@ -202,10 +290,60 @@ impl TerminalUi {
 
     /// Open a terminal tab that runs `command` in `cwd` straight away.
     pub fn open_task(&mut self, cwd: &std::path::Path, title: &str, command: &str) -> bool {
-        match Terminal::spawn_with_shell(cwd, Some(title), self.shell.as_deref()) {
-            Ok(mut term) => {
-                term.run(command);
-                self.push_tab(TermTab::new(term));
+        self.open_task_reuse(cwd, title, command, false)
+    }
+
+    /// Run `command` in a task tab. With `reuse`, an existing tab for the same
+    /// task label is restarted in place; otherwise a new tab opens.
+    pub fn open_task_reuse(
+        &mut self,
+        cwd: &std::path::Path,
+        title: &str,
+        command: &str,
+        reuse: bool,
+    ) -> bool {
+        let source = crate::problem_matcher::tool_tag(title, command);
+        let state = TaskState::new(title, &source, cwd);
+        if reuse {
+            let existing = self
+                .tabs
+                .iter()
+                .position(|tab| tab.task.as_ref().is_some_and(|t| t.label == title));
+            if let Some(idx) = existing {
+                let shell = self.shell.clone();
+                match spawn_task_terminal(cwd, title, command, shell.as_deref()) {
+                    Ok(term) => {
+                        self.tabs[idx].term.stop();
+                        self.tabs[idx].term = term;
+                        self.tabs[idx].task = Some(state);
+                        self.tabs[idx].cached_rev = u64::MAX;
+                        self.tabs[idx].cached.clear();
+                        self.active = idx;
+                        self.focus = 0;
+                        self.spawn_failed = false;
+                        self.visible = true;
+                        return true;
+                    }
+                    Err(_) => {
+                        self.spawn_failed = true;
+                        return false;
+                    }
+                }
+            }
+        }
+        let taken: Vec<&str> = self.tabs.iter().map(|t| t.term.title.as_str()).collect();
+        let caption = if reuse {
+            title.to_string()
+        } else {
+            unique_title(title, &taken)
+        };
+        let shell = self.shell.clone();
+        match spawn_task_terminal(cwd, &caption, command, shell.as_deref()) {
+            Ok(term) => {
+                let mut tab = TermTab::new(term);
+                tab.task = Some(state);
+                self.push_tab_in(0, tab);
+                self.focus = 0;
                 self.spawn_failed = false;
                 true
             }
@@ -214,6 +352,41 @@ impl TerminalUi {
                 false
             }
         }
+    }
+
+    /// Rescan task output and exit codes for every task tab.
+    pub fn poll_tasks(&mut self) {
+        for tab in self.tabs.iter_mut() {
+            tab.poll_task();
+        }
+        if let Some(split) = self.split.as_mut() {
+            for tab in split.tabs.iter_mut() {
+                tab.poll_task();
+            }
+        }
+    }
+
+    /// True while any task tab's process is still running.
+    pub fn has_running_task(&self) -> bool {
+        self.tabs
+            .iter()
+            .chain(self.split.iter().flat_map(|s| s.tabs.iter()))
+            .any(|tab| tab.task.as_ref().is_some_and(|task| !task.finished))
+    }
+
+    /// Every Problem found in task output so far, deduplicated.
+    pub fn task_problems(&self) -> Vec<crate::diagnostics::Diagnostic> {
+        let mut groups: Vec<Vec<crate::diagnostics::Diagnostic>> = Vec::new();
+        for tab in self
+            .tabs
+            .iter()
+            .chain(self.split.iter().flat_map(|s| s.tabs.iter()))
+        {
+            if let Some(task) = &tab.task {
+                groups.push(task.diagnostics.clone());
+            }
+        }
+        crate::diagnostics::merge_problems(groups)
     }
 
     fn pane_tabs(&self, pane: usize) -> Option<&Vec<TermTab>> {
@@ -396,10 +569,10 @@ impl TerminalUi {
         let term = if pane == 1 {
             self.split
                 .as_mut()
-                .and_then(|s| s.tabs.get(s.active))
-                .map(|t| &t.term)
+                .and_then(|s| s.tabs.get_mut(s.active))
+                .map(|t| &mut t.term)
         } else {
-            self.tabs.get(self.active).map(|t| &t.term)
+            self.tabs.get_mut(self.active).map(|t| &mut t.term)
         };
         if let Some(term) = term {
             term.clear();
@@ -457,6 +630,65 @@ impl TerminalUi {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Re-send the last command line the focused pane ran.
+    pub fn run_last(&mut self) -> bool {
+        let pane = self.focused_pane();
+        let last = self
+            .pane_tab_mut(pane)
+            .and_then(|tab| tab.term.last_command());
+        match last {
+            Some(cmd) if !cmd.trim().is_empty() => self.run_in(pane, &cmd),
+            _ => false,
+        }
+    }
+
+    /// The output of the last command in the focused pane, when there is any.
+    pub fn last_output(&mut self) -> Option<String> {
+        let pane = self.focused_pane();
+        let tab = self.pane_tab_mut(pane)?;
+        let output = tab.output().to_string();
+        let analysis = tab.term.analyze_output(&output);
+        (!analysis.last_output.is_empty()).then_some(analysis.last_output)
+    }
+
+    /// Scroll the focused pane to the previous or next detected prompt.
+    pub fn jump_prompt(&mut self, step: PromptStep) -> bool {
+        let pane = self.focused_pane();
+        let Some(tab) = self.pane_tab_mut(pane) else {
+            return false;
+        };
+        let output = tab.output().to_string();
+        let prompts: Vec<usize> = crate::terminal::detect_prompts(&output)
+            .into_iter()
+            .map(|p| p.line)
+            .collect();
+        match crate::terminal::step_prompt(&prompts, tab.prompt_cursor, step) {
+            Some((index, line)) => {
+                tab.prompt_cursor = Some(index);
+                tab.prompt_jump = Some(line);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drop any prompt-jump parking after a fresh command is typed.
+    pub fn reset_prompt_jump(&mut self) {
+        let pane = self.focused_pane();
+        if let Some(tab) = self.pane_tab_mut(pane) {
+            tab.prompt_jump = None;
+            tab.prompt_cursor = None;
+        }
+    }
+
+    fn pane_tab_mut(&mut self, pane: usize) -> Option<&mut TermTab> {
+        if pane == 1 {
+            self.split.as_mut().and_then(|s| s.tabs.get_mut(s.active))
+        } else {
+            self.tabs.get_mut(self.active)
         }
     }
 
@@ -529,6 +761,21 @@ impl TerminalUi {
     }
 }
 
+fn spawn_task_terminal(
+    cwd: &std::path::Path,
+    title: &str,
+    command: &str,
+    shell: Option<&str>,
+) -> Result<Terminal, String> {
+    let profile = crate::terminal::resolve_shell(shell);
+    let (program, args) = crate::tasks::task_invocation(&profile, command);
+    let args: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+    let mut term = Terminal::spawn_program(cwd, title, &program, &args)?;
+    term.shell = profile.id;
+    term.shell_name = profile.name;
+    Ok(term)
+}
+
 fn restart_tabs(tabs: &mut Vec<TermTab>, cwd: &std::path::Path, shell: Option<&str>, refill: bool) {
     for tab in tabs.iter_mut() {
         tab.term.stop();
@@ -570,6 +817,19 @@ pub fn unique_title(base: &str, taken: &[&str]) -> String {
     }
 }
 
+/// Width of the right-docked terminal panel: the stored width, clamped so
+/// the editor keeps at least 320px beside it.
+pub fn right_dock_width(available_width: f32, desired: f32) -> f32 {
+    let desired = if desired <= 0.0 { 420.0 } else { desired };
+    desired.clamp(260.0, (available_width - 320.0).max(260.0))
+}
+
+/// Height of the bottom-docked terminal panel: the stored height, clamped so
+/// the editor keeps at least 180px above it.
+pub fn bottom_dock_height(available_height: f32, desired: f32) -> f32 {
+    desired.clamp(150.0, (available_height - 180.0).max(150.0))
+}
+
 pub struct TerminalOutcome {
     pub close: bool,
     pub restart: bool,
@@ -582,15 +842,20 @@ pub struct TerminalOutcome {
     pub run_task: bool,
     /// Split the terminal panel into two panes, or close the split.
     pub split_toggle: bool,
+    /// Header button: re-send the last executed command.
+    pub run_last: bool,
     /// A tab was picked or its close button clicked.
     pub select_tab: Option<usize>,
     pub close_tab: Option<usize>,
     /// A link in the output was clicked.
     pub open_link: Option<crate::links::LinkTarget>,
+    /// The "Show in Problems" footer link of a finished task was clicked.
+    pub show_problems: bool,
 }
 
 struct PaneOutcome {
     open_link: Option<crate::links::LinkTarget>,
+    show_problems: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -604,16 +869,25 @@ pub fn show(ui: &mut Ui, state: &mut TerminalUi, theme: &Theme) -> TerminalOutco
         new_tab: false,
         run_task: false,
         split_toggle: false,
+        run_last: false,
         select_tab: None,
         close_tab: None,
         open_link: None,
+        show_problems: false,
     };
     let area = ui.max_rect();
     ui.painter().rect_filled(area, 0.0, theme.panel);
-    ui.painter().line_segment(
-        [area.left_top(), area.right_top()],
-        Stroke::new(1.0, theme.border),
-    );
+    if state.dock_right {
+        ui.painter().line_segment(
+            [area.left_top(), area.left_bottom()],
+            Stroke::new(1.0, theme.border),
+        );
+    } else {
+        ui.painter().line_segment(
+            [area.left_top(), area.right_top()],
+            Stroke::new(1.0, theme.border),
+        );
+    }
 
     let pointer_in = ui.rect_contains_pointer(area);
     let ctrl_f = ui.input(|i| {
@@ -637,7 +911,7 @@ pub fn show(ui: &mut Ui, state: &mut TerminalUi, theme: &Theme) -> TerminalOutco
     let split_open = state.split.is_some();
     // Terminal tabs, exactly like VS Code's panel tab strip. While split, each
     // pane draws its own strip and the header keeps only the actions.
-    let actions_w = 8.0 * 24.0 + 22.0;
+    let actions_w = 9.0 * 24.0 + 22.0;
     let strip_rect = Rect::from_min_max(
         pos2(tab_rect.left() + 8.0, tab_rect.top()),
         pos2(
@@ -657,7 +931,9 @@ pub fn show(ui: &mut Ui, state: &mut TerminalUi, theme: &Theme) -> TerminalOutco
         for i in 0..tab_count {
             let active = i == state.active;
             let title = state.tabs[i].term.title.clone();
-            let (clicked, closed) = tab_item(&mut strip, 0, i, &title, active, tab_h - 6.0, theme);
+            let tip = tab_tooltip(&mut state.tabs[i], state.integration);
+            let (clicked, closed) =
+                tab_item(&mut strip, 0, i, &title, &tip, active, tab_h - 6.0, theme);
             if closed {
                 out.close_tab = Some(i);
             } else if clicked {
@@ -710,6 +986,11 @@ pub fn show(ui: &mut Ui, state: &mut TerminalUi, theme: &Theme) -> TerminalOutco
     }
     if crate::ui::icon_button(&mut actions, Icon::Play, 24.0, "Run task", theme).clicked() {
         out.run_task = true;
+    }
+    if crate::ui::icon_button(&mut actions, Icon::History, 24.0, "Run last command", theme)
+        .clicked()
+    {
+        out.run_last = true;
     }
     let split_tip = if split_open {
         "Close split terminal"
@@ -775,6 +1056,7 @@ pub fn show(ui: &mut Ui, state: &mut TerminalUi, theme: &Theme) -> TerminalOutco
         spawn_failed,
         input_focused,
         shell,
+        integration,
         ..
     } = state;
 
@@ -793,10 +1075,12 @@ pub fn show(ui: &mut Ui, state: &mut TerminalUi, theme: &Theme) -> TerminalOutco
                 shell: shell.as_deref(),
                 focus,
                 input_focused,
+                integration: *integration,
             },
             theme,
         );
         out.open_link = outcome.open_link;
+        out.show_problems = outcome.show_problems;
         return out;
     }
 
@@ -849,10 +1133,14 @@ pub fn show(ui: &mut Ui, state: &mut TerminalUi, theme: &Theme) -> TerminalOutco
             shell: shell.as_deref(),
             focus,
             input_focused,
+            integration: *integration,
         },
         theme,
     );
-    let mut outcome1 = PaneOutcome { open_link: None };
+    let mut outcome1 = PaneOutcome {
+        open_link: None,
+        show_problems: false,
+    };
     if let Some(part) = split.as_mut() {
         outcome1 = show_pane(
             ui,
@@ -868,11 +1156,13 @@ pub fn show(ui: &mut Ui, state: &mut TerminalUi, theme: &Theme) -> TerminalOutco
                 shell: shell.as_deref(),
                 focus,
                 input_focused,
+                integration: *integration,
             },
             theme,
         );
     }
     out.open_link = outcome0.open_link.or(outcome1.open_link);
+    out.show_problems = outcome0.show_problems || outcome1.show_problems;
 
     if state.split.as_ref().is_some_and(|s| s.tabs.is_empty()) {
         state.close_split();
@@ -888,6 +1178,7 @@ struct PaneArgs<'a> {
     shell: Option<&'a str>,
     focus: &'a mut usize,
     input_focused: &'a mut bool,
+    integration: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -908,6 +1199,7 @@ fn show_pane(
         shell,
         focus,
         input_focused,
+        integration,
     } = args;
     let mut open_link = None;
     let mut top = rect.top();
@@ -941,8 +1233,9 @@ fn show_pane(
         let count = tabs.len();
         for i in 0..count {
             let title = tabs[i].term.title.clone();
+            let tip = tab_tooltip(&mut tabs[i], integration);
             let (clicked, closed) =
-                tab_item(&mut strip, pane, i, &title, i == *active, 22.0, theme);
+                tab_item(&mut strip, pane, i, &title, &tip, i == *active, 22.0, theme);
             if closed {
                 close = Some(i);
             } else if clicked {
@@ -1025,15 +1318,21 @@ fn show_pane(
                 *spawn_failed = true;
             }
         }
-        return PaneOutcome { open_link };
+        return PaneOutcome {
+            open_link,
+            show_problems: false,
+        };
     }
     if *active >= tabs.len() {
         *active = tabs.len() - 1;
     }
 
-    let (output, cwd, shell_name) = {
+    let (output, cwd, shell_name, analysis, footer_text, is_task) = {
         let Some(tab) = tabs.get_mut(*active) else {
-            return PaneOutcome { open_link };
+            return PaneOutcome {
+                open_link,
+                show_problems: false,
+            };
         };
         let output = tab.output().to_string();
         let cwd = tab.term.cwd.to_string_lossy().to_string();
@@ -1042,8 +1341,18 @@ fn show_pane(
         } else {
             tab.term.shell_name.clone()
         };
-        (output, cwd, shell_name)
+        let footer_text = tab.task.as_ref().filter(|task| task.finished).map(|task| {
+            crate::problem_matcher::summary_line(task.exit_code, task.errors, task.warnings)
+        });
+        let is_task = tab.task.is_some();
+        let analysis = if integration {
+            tab.term.analyze_output(&output)
+        } else {
+            Analysis::default()
+        };
+        (output, cwd, shell_name, analysis, footer_text, is_task)
     };
+    let jump_line = tabs.get(*active).and_then(|t| t.prompt_jump());
     let matches = search.matches(&output);
     search.clamp(matches.len());
 
@@ -1133,16 +1442,24 @@ fn show_pane(
         ),
         content.max,
     );
+    let footer_h = if footer_text.is_some() { 26.0 } else { 0.0 };
+    let main_rect = Rect::from_min_max(
+        content.min,
+        pos2(
+            content.right(),
+            (content.max.y - footer_h).max(content.min.y),
+        ),
+    );
     let mut body = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(content)
+            .max_rect(main_rect)
             .layout(Layout::top_down(Align::Min)),
     );
-    body.set_min_width(content.width());
-    body.set_width(content.width());
+    body.set_min_width(main_rect.width());
+    body.set_width(main_rect.width());
 
     let click = ui.interact(
-        content,
+        main_rect,
         ui.scope_id().with(("terminal-pane-focus", pane)),
         Sense::click(),
     );
@@ -1167,16 +1484,23 @@ fn show_pane(
                 .next()
                 .map(|l| l.chars().count())
                 .unwrap_or(0);
-            let cols = ((content.width() / 7.2).max(20.0)) as usize;
+            let cols = ((main_rect.width() / 7.2).max(20.0)) as usize;
             let rows = lines + line_chars / cols;
-            (rows as f32 * row_h - content.height() * 0.4).max(0.0)
+            (rows as f32 * row_h - main_rect.height() * 0.4).max(0.0)
         }
-        None => (output.lines().count() as f32 * row_h - content.height() + row_h * 4.0).max(0.0),
+        None => match jump_line {
+            Some(line) => (line as f32 * row_h - main_rect.height() * 0.35).max(0.0),
+            None => {
+                (output.lines().count() as f32 * row_h - main_rect.height() + row_h * 4.0)
+                    .max(0.0)
+            }
+        },
     };
+    let stick_to_bottom = current_match.is_none() && jump_line.is_none();
     let scroll = crate::ui::vscroll(&mut body, &scroll_id)
         .auto_shrink([false, false])
-        .max_height(content.height())
-        .stick_to_bottom(current_match.is_none())
+        .max_height(main_rect.height())
+        .stick_to_bottom(stick_to_bottom)
         .vertical_scroll_offset(scroll_offset);
     let mut edit_focus = false;
     let term = &mut tabs[*active].term;
@@ -1208,6 +1532,8 @@ fn show_pane(
                         &matches,
                         current_match.map(|_| search.current),
                         theme,
+                        &analysis.decorations,
+                        integration,
                     );
                     let galley = ui.painter().layout_job(job);
                     let resp = ui.add(egui::Label::new(galley.clone()).selectable(true));
@@ -1222,39 +1548,46 @@ fn show_pane(
                         open_link = Some(target);
                     }
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
-                    let font = theme::mono_font(12.5);
-                    ui.label(
-                        RichText::new(prompt_badge(&shell_name))
-                            .font(font.clone())
-                            .color(theme.accent),
-                    );
-                    ui.label(RichText::new(" ").font(font.clone()).color(theme.text_dim));
-                    ui.label(
-                        RichText::new(crate::design::ellipsize(&cwd, 420.0, 6.0))
-                            .font(font.clone())
-                            .color(theme.text_dim),
-                    );
-                    ui.label(RichText::new("> ").font(font.clone()).color(theme.text_dim));
-                    let (line, _) = ui.allocate_exact_size(
-                        vec2((ui.available_width() - 12.0).max(40.0), 18.0),
-                        Sense::hover(),
-                    );
-                    let input_id = format!("terminal-input-{pane}");
-                    let edit = crate::ui::input(
-                        ui,
-                        line,
-                        &mut term.input,
-                        crate::ui::Field::new(&input_id, 12.5, theme).mono(),
-                    );
-                    if term.focus {
-                        edit.request_focus();
-                        term.focus = false;
-                    }
-                    edit_focus = edit.has_focus() || edit.lost_focus();
-                });
+                if !is_task {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                        let font = theme::mono_font(12.5);
+                        ui.label(
+                            RichText::new(prompt_badge(&shell_name))
+                                .font(font.clone())
+                                .color(theme.accent),
+                        );
+                        ui.label(RichText::new(" ").font(font.clone()).color(theme.text_dim));
+                        let shown_cwd = analysis
+                            .cwd
+                            .clone()
+                            .filter(|c| !c.is_empty())
+                            .unwrap_or_else(|| cwd.clone());
+                        ui.label(
+                            RichText::new(crate::design::ellipsize(&shown_cwd, 420.0, 6.0))
+                                .font(font.clone())
+                                .color(theme.text_dim),
+                        );
+                        ui.label(RichText::new("> ").font(font.clone()).color(theme.text_dim));
+                        let (line, _) = ui.allocate_exact_size(
+                            vec2((ui.available_width() - 12.0).max(40.0), 18.0),
+                            Sense::hover(),
+                        );
+                        let input_id = format!("terminal-input-{pane}");
+                        let edit = crate::ui::input(
+                            ui,
+                            line,
+                            &mut term.input,
+                            crate::ui::Field::new(&input_id, 12.5, theme).mono(),
+                        );
+                        if term.focus {
+                            edit.request_focus();
+                            term.focus = false;
+                        }
+                        edit_focus = edit.has_focus() || edit.lost_focus();
+                    });
+                }
                 ui.add_space(space::S);
             });
         });
@@ -1283,10 +1616,82 @@ fn show_pane(
             let line = term.input.clone();
             term.input.clear();
             term.run(&line);
+            tabs[*active].prompt_jump = None;
+            tabs[*active].prompt_cursor = None;
         }
     }
 
-    PaneOutcome { open_link }
+    let mut show_problems = false;
+    if let Some(text) = footer_text {
+        let footer_rect =
+            Rect::from_min_max(pos2(content.left(), content.max.y - footer_h), content.max);
+        ui.painter().rect_filled(footer_rect, 0.0, theme.panel);
+        ui.painter().line_segment(
+            [footer_rect.left_top(), footer_rect.right_top()],
+            Stroke::new(1.0, theme.border_soft),
+        );
+        ui.painter().text(
+            pos2(footer_rect.left() + space::M, footer_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            crate::design::ellipsize(&text, (footer_rect.width() - 156.0).max(60.0), 6.2),
+            theme::mono_font(11.0),
+            theme.text_dim,
+        );
+        let button = footer_button_rect(footer_rect);
+        let resp = ui.interact(
+            button,
+            ui.scope_id().with(("task-show-problems", pane)),
+            Sense::click(),
+        );
+        let color = if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            theme.accent
+        } else {
+            theme.text_dim
+        };
+        ui.painter().text(
+            button.center(),
+            egui::Align2::CENTER_CENTER,
+            "Show in Problems",
+            theme::ui_medium(11.0),
+            color,
+        );
+        if resp.clicked() {
+            show_problems = true;
+        }
+    }
+
+    PaneOutcome {
+        open_link,
+        show_problems,
+    }
+}
+
+/// The clickable "Show in Problems" link laid out at the right of a task
+/// footer.
+pub fn footer_button_rect(footer: Rect) -> Rect {
+    let width = 132.0f32.min(footer.width() * 0.5);
+    Rect::from_min_max(
+        pos2(
+            (footer.right() - width - 8.0).max(footer.left()),
+            footer.top() + 3.0,
+        ),
+        pos2(footer.right() - 8.0, footer.bottom() - 3.0),
+    )
+}
+
+/// Hover text for a terminal tab: its title, plus the tracked working
+/// directory when shell integration or prompts have reported one.
+fn tab_tooltip(tab: &mut TermTab, integration: bool) -> String {
+    let title = tab.title().to_string();
+    if !integration {
+        return title;
+    }
+    let output = tab.output().to_string();
+    match tab.term.analyze_output(&output).cwd {
+        Some(cwd) if !cwd.is_empty() => format!("{title}\n{cwd}"),
+        _ => title,
+    }
 }
 
 /// The two-letter prompt badge, e.g. `PS` for PowerShell or `$` elsewhere.
@@ -1301,7 +1706,19 @@ fn prompt_badge(shell: &str) -> &'static str {
     }
 }
 
+/// Colour of a command decoration dot in the terminal gutter.
+fn status_color(status: CommandStatus, theme: &Theme) -> egui::Color32 {
+    match status {
+        CommandStatus::Success => theme.green,
+        CommandStatus::Failure => theme.red,
+        CommandStatus::Unknown => theme.text_faint,
+    }
+}
+
 /// Lay out scrollback text with links coloured and search matches highlighted.
+/// With `gutter` on, each line opens with a two-character cell holding a
+/// coloured dot for the command that ran on it. Returns the galley job and the
+/// link character ranges (gutter cells count toward character offsets).
 #[allow(clippy::too_many_arguments)]
 fn highlighted_job(
     text: &str,
@@ -1311,72 +1728,106 @@ fn highlighted_job(
     matches: &[(usize, usize)],
     current: Option<usize>,
     theme: &Theme,
+    decorations: &[CommandDecoration],
+    gutter: bool,
 ) -> (egui::text::LayoutJob, Vec<crate::links::CharLink>) {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_width.max(40.0);
     let spans = crate::links::detect(text);
-    let mut cuts: Vec<usize> = Vec::with_capacity(2 + spans.len() * 2 + matches.len() * 2);
-    cuts.push(0);
-    cuts.push(text.len());
-    for span in &spans {
-        cuts.push(span.start.min(text.len()));
-        cuts.push(span.end.min(text.len()));
-    }
-    for (start, end) in matches {
-        cuts.push((*start).min(text.len()));
-        cuts.push((*end).min(text.len()));
-    }
-    cuts.sort_unstable();
-    cuts.dedup();
     let mut char_links: Vec<crate::links::CharLink> = Vec::new();
     let mut chars_so_far = 0usize;
-    for pair in cuts.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if b <= a || !text.is_char_boundary(a) || !text.is_char_boundary(b) {
-            continue;
-        }
-        let piece = &text[a..b];
-        let count = piece.chars().count();
-        let mut format = base.clone();
-        let mut link_at = None;
-        for (li, span) in spans.iter().enumerate() {
-            if span.start <= a && b <= span.end {
-                link_at = Some(li);
-                break;
-            }
-        }
-        if link_at.is_some() {
-            format.color = link_color;
-        }
-        let mut match_at = None;
-        for (mi, (start, end)) in matches.iter().enumerate() {
-            if *start <= a && b <= *end {
-                match_at = Some(mi);
-                break;
-            }
-        }
-        if let Some(mi) = match_at {
-            if current == Some(mi) {
-                format.background = theme.accent;
-                format.color = theme.bg;
-            } else {
-                format.background = theme.accent.gamma_multiply(0.32);
-            }
-        }
-        job.append(piece, 0.0, format);
-        if let Some(li) = link_at {
-            let target = spans[li].target.clone();
-            match char_links.last_mut() {
-                Some(last) if last.target == target && last.chars.end == chars_so_far => {
-                    last.chars.end += count;
+    let mut line_start = 0usize;
+    let mut line_index = 0usize;
+    loop {
+        if gutter {
+            let (mut format, dot) = match decorations.iter().find(|d| d.line == line_index) {
+                Some(deco) => {
+                    let mut format = base.clone();
+                    format.color = status_color(deco.status, theme);
+                    (format, "\u{25cf} ")
                 }
-                _ => char_links.push(crate::links::CharLink {
-                    chars: chars_so_far..chars_so_far + count,
-                    target,
-                }),
+                None => (base.clone(), "  "),
+            };
+            format.background = theme.bg;
+            job.append(dot, 0.0, format);
+            chars_so_far += dot.chars().count();
+        }
+        let line_end = match text[line_start..].find('\n') {
+            Some(rel) => line_start + rel + 1,
+            None => text.len(),
+        };
+        let mut cuts: Vec<usize> = Vec::with_capacity(2 + spans.len() * 2 + matches.len() * 2);
+        cuts.push(line_start);
+        cuts.push(line_end);
+        for span in &spans {
+            for cut in [span.start, span.end] {
+                if cut > line_start && cut < line_end {
+                    cuts.push(cut);
+                }
             }
         }
-        chars_so_far += count;
+        for (start, end) in matches {
+            for cut in [*start, *end] {
+                if cut > line_start && cut < line_end {
+                    cuts.push(cut);
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if b <= a || !text.is_char_boundary(a) || !text.is_char_boundary(b) {
+                continue;
+            }
+            let piece = &text[a..b];
+            let count = piece.chars().count();
+            let mut format = base.clone();
+            let mut link_at = None;
+            for (li, span) in spans.iter().enumerate() {
+                if span.start <= a && b <= span.end {
+                    link_at = Some(li);
+                    break;
+                }
+            }
+            if link_at.is_some() {
+                format.color = link_color;
+            }
+            let mut match_at = None;
+            for (mi, (start, end)) in matches.iter().enumerate() {
+                if *start <= a && b <= *end {
+                    match_at = Some(mi);
+                    break;
+                }
+            }
+            if let Some(mi) = match_at {
+                if current == Some(mi) {
+                    format.background = theme.accent;
+                    format.color = theme.bg;
+                } else {
+                    format.background = theme.accent.gamma_multiply(0.32);
+                }
+            }
+            job.append(piece, 0.0, format);
+            if let Some(li) = link_at {
+                let target = spans[li].target.clone();
+                match char_links.last_mut() {
+                    Some(last) if last.target == target && last.chars.end == chars_so_far => {
+                        last.chars.end += count;
+                    }
+                    _ => char_links.push(crate::links::CharLink {
+                        chars: chars_so_far..chars_so_far + count,
+                        target,
+                    }),
+                }
+            }
+            chars_so_far += count;
+        }
+        if line_end >= text.len() {
+            break;
+        }
+        line_start = line_end;
+        line_index += 1;
     }
     (job, char_links)
 }
@@ -1388,6 +1839,7 @@ fn tab_item(
     salt: usize,
     index: usize,
     title: &str,
+    tip: &str,
     active: bool,
     height: f32,
     theme: &Theme,
@@ -1457,6 +1909,7 @@ fn tab_item(
     if resp.hovered() && !close.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    let resp = resp.on_hover_text(tip);
     (resp.clicked(), close.clicked())
 }
 
@@ -1653,6 +2106,62 @@ mod tests {
         }
         search.query = "zzz".to_string();
         assert!(search.matches(output).is_empty());
+    }
+
+    #[test]
+    fn same_task_reuses_its_tab_and_different_tasks_get_their_own() {
+        let cwd = std::env::temp_dir();
+        let mut ui = TerminalUi::new(190.0);
+        assert!(ui.open_task_reuse(&cwd, "Build", "echo one", true));
+        assert_eq!(ui.tabs.len(), 1);
+        assert_eq!(ui.tabs[0].task.as_ref().unwrap().label, "Build");
+        assert!(ui.open_task_reuse(&cwd, "Serve", "echo two", true));
+        assert_eq!(ui.tabs.len(), 2);
+        assert_eq!(ui.active, 1);
+        assert!(ui.open_task_reuse(&cwd, "Build", "echo three", true));
+        assert_eq!(ui.tabs.len(), 2, "the same task reuses its tab");
+        assert_eq!(ui.active, 0);
+        assert_eq!(ui.tabs[0].term.title, "Build");
+        assert_eq!(ui.tabs[0].task.as_ref().unwrap().label, "Build");
+        assert!(
+            !ui.tabs[0].task.as_ref().unwrap().finished,
+            "restarted task is fresh"
+        );
+        assert!(ui.open_task_reuse(&cwd, "Build", "echo four", false));
+        assert_eq!(ui.tabs.len(), 3, "reuse off opens a new tab");
+    }
+
+    #[test]
+    fn task_output_scanning_replaces_diagnostics_and_merges_into_problems() {
+        let cwd = std::env::temp_dir();
+        let mut ui = TerminalUi::new(190.0);
+        ui.push_tab(stub(&cwd, "gcc"));
+        let state = TaskState::new("gcc", "gcc", &cwd);
+        ui.tabs[0].task = Some(state);
+        ui.tabs[0].term.inject_output("main.c:2:5: error: bad\n");
+        let changed = ui.tabs[0].poll_task();
+        assert!(changed);
+        assert_eq!(ui.tabs[0].task.as_ref().unwrap().errors, 1);
+        assert_eq!(ui.task_problems().len(), 1);
+        assert_eq!(ui.task_problems()[0].source.as_deref(), Some("gcc"));
+
+        ui.tabs[0]
+            .term
+            .inject_output("main.c:3:1: warning: meh\nmain.c:9:2: error: worse\n");
+        ui.tabs[0].poll_task();
+        let task = ui.tabs[0].task.as_ref().unwrap();
+        assert_eq!(task.errors, 2);
+        assert_eq!(task.warnings, 1);
+        assert_eq!(ui.task_problems().len(), 3);
+    }
+
+    #[test]
+    fn footer_button_sits_at_the_right_of_the_footer() {
+        let footer = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 26.0));
+        let button = footer_button_rect(footer);
+        assert!(button.right() <= footer.right());
+        assert!(button.left() > footer.center().x);
+        assert!(footer.contains_rect(button));
     }
 
     #[test]
