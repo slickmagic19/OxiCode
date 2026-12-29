@@ -1587,6 +1587,7 @@ fn show_pane(
                         }
                         edit_focus = edit.has_focus() || edit.lost_focus();
                     });
+                }
                 ui.add_space(space::S);
             });
         });

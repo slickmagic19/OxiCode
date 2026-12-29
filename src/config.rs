@@ -114,8 +114,6 @@ pub struct Settings {
     pub rainbow_brackets: bool,
     /// Insert matching brackets and quotes as you type.
     pub auto_close_brackets: bool,
-    /// Paint spaces and tabs as visible markers in the editor.
-    pub render_whitespace: bool,
     /// Pin the enclosing block headers while scrolling.
     pub sticky_scroll: bool,
     /// How many pinned headers sticky scroll may show at once.
@@ -149,13 +147,41 @@ pub struct Settings {
 
 /// When the editor marks spaces and tabs: never, inside the selection, or on
 /// every visible line.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WhitespaceMode {
     #[default]
     Off,
     Selection,
     All,
+}
+
+impl<'de> Deserialize<'de> for WhitespaceMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ModeVisitor;
+        impl serde::de::Visitor<'_> for ModeVisitor {
+            type Value = WhitespaceMode;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("\"off\", \"selection\", \"all\" or a boolean")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<WhitespaceMode, E> {
+                Ok(if v {
+                    WhitespaceMode::All
+                } else {
+                    WhitespaceMode::Off
+                })
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<WhitespaceMode, E> {
+                match v.to_ascii_lowercase().as_str() {
+                    "off" | "none" | "false" => Ok(WhitespaceMode::Off),
+                    "selection" | "selected" => Ok(WhitespaceMode::Selection),
+                    "all" | "true" => Ok(WhitespaceMode::All),
+                    other => Err(E::unknown_variant(other, &["off", "selection", "all"])),
+                }
+            }
+        }
+        deserializer.deserialize_any(ModeVisitor)
+    }
 }
 
 impl WhitespaceMode {
@@ -570,7 +596,6 @@ impl Default for Settings {
             format_on_save: false,
             rainbow_brackets: true,
             auto_close_brackets: true,
-            render_whitespace: false,
             sticky_scroll: true,
             sticky_lines: 2,
             render_whitespace: WhitespaceMode::Off,

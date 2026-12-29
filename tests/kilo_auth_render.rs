@@ -116,7 +116,6 @@ fn sizes() -> [(&'static str, egui::Vec2); 2] {
 
 fn render_agent_card(size: egui::Vec2, name: &str, data: &AgentData) {
     let mut state = AgentUi::new();
-    state.sidebar_open = false;
     let panel_w = if size.x >= 1200.0 { 560.0 } else { 480.0 };
     capture(size, name, |ui| {
         egui::Panel::right("kilo-auth-card-render")

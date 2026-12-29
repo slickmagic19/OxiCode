@@ -210,7 +210,7 @@ pub const ACTIONS: &[Action] = &[
         title: "Toggle Minimap",
         desc: "Show or hide the right-side minimap.",
         category: "Editing",
-        default: "Ctrl+Alt+M",
+        default: "Ctrl+Alt+Shift+M",
     },
     Action {
         id: "format_document",

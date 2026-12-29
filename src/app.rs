@@ -753,6 +753,7 @@ impl OxiApp {
         let (ev_tx, agent_rx) = channel();
         let notifier = crate::notify::Notifier::spawn();
         let agent_cmd = agent::spawn(ev_tx, notifier.sender());
+        let app_dir = settings.initial_folder().map(|p| p.display().to_string());
         let agent_store = {
             let mut store = crate::agent::sessions::SessionStore::load();
             store.merge_titles(&settings.session_titles, &settings.pinned_sessions);
@@ -1618,6 +1619,9 @@ impl OxiApp {
             self.tree.invalidate();
             self.ensure_index();
             self.ensure_workspace_symbols();
+        }
+    }
+
     /// Pick a VS Code theme JSON, copy it into the config themes folder and
     /// switch to it at once.
     fn import_theme_dialog(&mut self, ctx: &egui::Context) {
@@ -3423,7 +3427,7 @@ _Exported from OxiCode_
     fn pr_open_result(&mut self, result: Result<Option<crate::git::GhPrInfo>, String>) {
         match result {
             Ok(Some(info)) => {
-                crate::update::open_url(&info.url);
+                let _ = crate::update::open_url(&info.url);
                 self.toast_link(
                     format!("Opened pull request #{}: {}", info.number, info.url),
                     info.url.clone(),
@@ -11328,7 +11332,7 @@ _Exported from OxiCode_
             });
         ctx.move_to_top(area.response.layer_id);
         if let Some(url) = open_url {
-            crate::update::open_url(&url);
+            let _ = crate::update::open_url(&url);
         }
         if let Some(i) = hovered.filter(|_| dismiss.is_none()) {
             if let Some(toast) = self.toasts.get_mut(i) {

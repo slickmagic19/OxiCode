@@ -216,7 +216,7 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ),
         ("Jump to Next Prompt", Command::NextPrompt, "Ctrl+Down"),
         ("Word Wrap", Command::ToggleWrap, "Alt+Z"),
-        ("Toggle Minimap", Command::ToggleMinimap, ""),
+        ("Toggle Minimap", Command::ToggleMinimap, "Ctrl+Alt+Shift+M"),
         ("Markdown Preview", Command::MarkdownPreview, "Ctrl+K V"),
         ("Toggle Sidebar", Command::ToggleSidebar, "Ctrl+B"),
         ("Toggle Agent Panel", Command::ToggleAgent, "Ctrl+J"),

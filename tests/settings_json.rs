@@ -199,7 +199,11 @@ fn workspace_overrides_layer_over_user_settings() {
     assert_eq!(merged.indent_width, Some(2));
     assert!(merged.format_on_save);
     assert!(!merged.auto_close_brackets);
-    assert!(merged.render_whitespace);
+    assert_eq!(
+        merged.render_whitespace,
+        oxicode::config::WhitespaceMode::All,
+        "boolean render_whitespace maps to the mode enum"
+    );
     assert_eq!(merged.mode(), Mode::Light);
     assert_eq!(
         merged.accent(),
