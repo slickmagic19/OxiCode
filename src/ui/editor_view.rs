@@ -233,6 +233,54 @@ pub fn paint_tab(ui: &mut Ui, rect: Rect, file: &OpenFile, active: bool, name: &
     );
 }
 
+/// Slot width of the virtual Settings tab in the editor tab strip.
+pub fn settings_tab_width() -> f32 {
+    crate::design::tab_width("Settings")
+}
+
+/// Paint the virtual Settings tab's gear glyph and title inside `rect`.
+pub fn paint_settings_tab(ui: &mut Ui, rect: Rect, active: bool) {
+    let t = theme::active();
+    let icon = crate::file_icons::FileIcon {
+        icon: Icon::FileGear,
+        color: if active { t.accent } else { t.text_dim },
+    };
+    let icon_color = crate::file_icons::tab_icon_color(icon, active);
+    crate::icons::paint(
+        ui.painter(),
+        Rect::from_min_size(rect.min + vec2(space::M, 12.0), vec2(14.0, 14.0)),
+        icon.icon,
+        icon_color,
+        1.1,
+    );
+    let label = crate::design::ellipsize("Settings", rect.width() - 56.0, 6.8);
+    let font = if active {
+        theme::ui_medium(12.5)
+    } else {
+        theme::ui_font(12.5)
+    };
+    let color = if active { t.text } else { t.text_dim };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &label,
+        0.0,
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        pos2(
+            rect.left() + space::M + 19.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        color,
+    );
+}
+
 /// Collapsed regions, keyed by the line that opens them.
 ///
 /// Ranges come from indentation, which every language understands, and are
@@ -601,6 +649,8 @@ pub struct ViewState {
     pub minimap: crate::ui::minimap::MinimapCache,
     /// Pointer offset inside the minimap slider while it is being dragged.
     minimap_grab: Option<f32>,
+    /// Where the pointer last settled on the minimap and when (hover delay).
+    minimap_hover: Option<(egui::Pos2, f64)>,
     /// Working-tree diff lines shown as green/amber inline change markers.
     pub inline_marks: Vec<crate::git::LineMark>,
     /// Insert matching brackets and quotes as the person types.
@@ -654,6 +704,7 @@ impl Default for ViewState {
             snippet_picker: None,
             minimap: crate::ui::minimap::MinimapCache::default(),
             minimap_grab: None,
+            minimap_hover: None,
             inline_marks: Vec::new(),
             auto_close: true,
         }
@@ -2069,6 +2120,32 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             } else {
                 resp.hover_pos().filter(|p| minimap_rect.contains(*p))
             };
+            let preview = match hover {
+                Some(p) => {
+                    let settled = match view.minimap_hover {
+                        Some((last, since))
+                            if last.distance(p) <= crate::ui::minimap::HOVER_SLOP =>
+                        {
+                            (last, since)
+                        }
+                        _ => (p, now),
+                    };
+                    view.minimap_hover = Some(settled);
+                    let waited = now - settled.1;
+                    if waited >= crate::ui::minimap::HOVER_DELAY {
+                        true
+                    } else {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+                            crate::ui::minimap::HOVER_DELAY - waited,
+                        ));
+                        false
+                    }
+                }
+                None => {
+                    view.minimap_hover = None;
+                    false
+                }
+            };
             crate::ui::minimap::paint(
                 ui,
                 minimap_rect,
@@ -2079,6 +2156,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 content_h,
                 view_h,
                 hover,
+                preview,
             );
         }
         view.wrap_layout = wrap;
@@ -2117,7 +2195,7 @@ fn editor_scrollbar(
     let thumb_h = (view_h / content_h * track.height()).clamp(24.0, track.height());
     let travel = (track.height() - thumb_h).max(0.0);
     let t = (view.scroll_y / max_scroll).clamp(0.0, 1.0);
-    let width = if hovered { 7.0 } else { 4.0 };
+    let width = crate::theme::SLIM_SCROLL_WIDTH;
     let x = track.right() - width;
     let thumb = Rect::from_min_size(pos2(x, track.top() + t * travel), vec2(width, thumb_h));
     ui.painter().rect_filled(
@@ -2151,7 +2229,7 @@ fn editor_hscrollbar(
     let thumb_w = (view_w / content_w * track.width()).clamp(24.0, track.width());
     let travel = (track.width() - thumb_w).max(0.0);
     let t = (view.scroll_x / max_scroll).clamp(0.0, 1.0);
-    let height = if hovered { 7.0 } else { 4.0 };
+    let height = crate::theme::SLIM_SCROLL_WIDTH;
     let y = track.bottom() - height;
     let thumb = Rect::from_min_size(pos2(track.left() + t * travel, y), vec2(thumb_w, height));
     ui.painter().rect_filled(

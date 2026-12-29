@@ -357,13 +357,13 @@ fn find_overlays(output: &egui::FullOutput, size: Vec2) -> Overlays {
     let minimap_canvas = rects
         .iter()
         .find(|(r, f)| {
-            *f == DARK.panel_soft
+            *f == oxicode::ui::minimap::canvas_color(&DARK)
                 && (r.width() - oxicode::ui::minimap::WIDTH).abs() < 1.0
                 && r.left() > size.x - 150.0
         })
         .map(|(r, _)| *r);
     let canvas = minimap_canvas.unwrap_or(Rect::NOTHING);
-    let bar_alpha = (255.0 * oxicode::ui::minimap::BAR_ALPHA).round() as u8;
+    let bar_alpha = (255.0 * oxicode::ui::minimap::BAR_ALPHA + 0.5) as u8;
     let minimap_marks = rects
         .iter()
         .filter(|(r, f)| {
@@ -459,6 +459,15 @@ fn editor_overlays_render_at_both_window_sizes() {
             (canvas.width() - oxicode::ui::minimap::WIDTH).abs() < 1.0,
             "minimap canvas is {}pt wide",
             oxicode::ui::minimap::WIDTH
+        );
+        assert!(
+            oxicode::ui::minimap::WIDTH <= 60.0 && canvas.width() <= 61.0,
+            "minimap stays a 60pt sliver, got {}",
+            canvas.width()
+        );
+        assert!(
+            oxicode::ui::minimap::BAR_HEIGHT <= 1.0 && oxicode::ui::minimap::MAX_PITCH <= 2.0,
+            "minimap bars stay thin with a 2pt pitch cap"
         );
         assert!(
             found.minimap_marks > 20,

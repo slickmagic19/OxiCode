@@ -11,27 +11,35 @@ use crate::theme::{self, Theme};
 use egui::{pos2, vec2, Align2, Color32, Pos2, Rect, Stroke, Ui};
 
 /// Width of the minimap canvas in points (egui scales points with the DPI).
-pub const WIDTH: f32 = 90.0;
+pub const WIDTH: f32 = 60.0;
+/// Alpha applied to the canvas panel so it blends into the editor as a sliver.
+pub const CANVAS_ALPHA: f32 = 0.65;
 /// Files past this size skip the minimap so a huge log stays cheap to scroll.
 pub const MAX_BYTES: usize = 200_000;
 /// Tallest a line bar grows, in points.
-pub const BAR_HEIGHT: f32 = 2.0;
+pub const BAR_HEIGHT: f32 = 1.0;
 /// Tallest pitch (line spacing) in the minimap canvas, in points.
-pub const MAX_PITCH: f32 = 3.0;
+pub const MAX_PITCH: f32 = 2.0;
 /// Shortest pitch so dense files still resolve every line.
 pub const MIN_PITCH: f32 = 1.0;
 /// Columns that fit across the minimap width: one point per character.
 pub const COLUMNS: f32 = WIDTH;
 /// Alpha applied to every bar colour.
-pub const BAR_ALPHA: f32 = 0.55;
+pub const BAR_ALPHA: f32 = 0.45;
+/// Narrowest a bar can get, so a one-character line stays visible.
+pub const MIN_BAR_W: f32 = 1.0;
 /// Shortest the viewport slider can get.
 pub const SLIDER_MIN_H: f32 = 20.0;
 /// Width of the hover preview card in points.
-pub const PREVIEW_W: f32 = 300.0;
+pub const PREVIEW_W: f32 = 240.0;
 /// Lines shown in the hover preview.
 pub const PREVIEW_LINES: usize = 8;
 /// Font scale of the hover preview relative to the editor's 12.5pt default.
 pub const PREVIEW_SCALE: f32 = 1.2;
+/// Seconds the pointer must rest on the minimap before the preview opens.
+pub const HOVER_DELAY: f64 = 0.25;
+/// Pointer travel (points) that restarts the hover settle timer.
+pub const HOVER_SLOP: f32 = 4.0;
 
 const TOK_KINDS: [Tok; 13] = [
     Tok::Plain,
@@ -197,6 +205,12 @@ pub fn tok_color(theme: &Theme, tok: Tok) -> Color32 {
     base.gamma_multiply(BAR_ALPHA)
 }
 
+/// Translucent canvas colour: the editor background showing through keeps the
+/// minimap reading as a slim overlay rather than an opaque panel.
+pub fn canvas_color(theme: &Theme) -> Color32 {
+    theme.panel_soft.gamma_multiply(CANVAS_ALPHA)
+}
+
 /// Width of one character column in a minimap canvas `width` wide.
 pub fn col_width(width: f32) -> f32 {
     width.max(0.0) / COLUMNS
@@ -212,7 +226,7 @@ pub fn bar_x(indent: usize, width: f32) -> f32 {
 /// the row so long lines stop at the minimap edge.
 pub fn bar_width(len: usize, avail: f32) -> f32 {
     let avail = avail.max(0.0);
-    (len as f32 * col_width(WIDTH)).clamp(1.5_f32.min(avail), avail)
+    (len as f32 * col_width(WIDTH)).clamp(MIN_BAR_W.min(avail), avail)
 }
 
 /// Vertical pitch between minimap lines: fills the canvas for dense files and
@@ -383,8 +397,10 @@ pub fn inner_rect(canvas: Rect) -> Rect {
 
 /// Paint the minimap: background, separator, syntax-coloured line bars, hover
 /// highlight, viewport slider and the magnified hover preview. `hover` is the
-/// pointer position while it is over the minimap (suppressed while dragging).
-/// Returns the line the pointer is over, if any.
+/// pointer position while it is over the minimap (suppressed while dragging);
+/// `show_preview` is set once the pointer has rested long enough to open the
+/// preview card. Returns the line the pointer is over, if any.
+#[allow(clippy::too_many_arguments)]
 pub fn paint(
     ui: &Ui,
     canvas: Rect,
@@ -395,12 +411,13 @@ pub fn paint(
     content_h: f32,
     view_h: f32,
     hover: Option<Pos2>,
+    show_preview: bool,
 ) -> Option<usize> {
     if !cache.within_limit() {
         return None;
     }
     let painter = ui.painter();
-    painter.rect_filled(canvas, 4.0, theme.panel_soft);
+    painter.rect_filled(canvas, 3.0, canvas_color(theme));
     painter.line_segment(
         [canvas.left_top(), canvas.left_bottom()],
         Stroke::new(1.0, theme.border_soft),
@@ -453,8 +470,10 @@ pub fn paint(
         );
     }
 
-    if let (Some(p), Some(line)) = (hover, hover_line) {
-        paint_preview(ui, canvas, p, line, cache, buffer, theme, inner);
+    if show_preview {
+        if let (Some(p), Some(line)) = (hover, hover_line) {
+            paint_preview(ui, canvas, p, line, cache, buffer, theme, inner);
+        }
     }
     hover_line
 }
@@ -562,8 +581,26 @@ mod tests {
     }
 
     #[test]
+    fn minimap_is_a_sixty_point_sliver() {
+        assert!(
+            (WIDTH - 60.0).abs() < 0.01,
+            "minimap width stays a slim 60pt sliver"
+        );
+        assert_eq!(COLUMNS, WIDTH);
+        assert!((col_width(WIDTH) - 1.0).abs() < 0.01);
+        // The canvas is translucent so the editor shows through it.
+        let bg = canvas_color(&DARK);
+        assert_eq!(bg, DARK.panel_soft.gamma_multiply(CANVAS_ALPHA));
+        assert!(
+            bg.a() < 255 && bg.a() > 100,
+            "canvas alpha {} is softly transparent",
+            bg.a()
+        );
+    }
+
+    #[test]
     fn bars_start_at_their_indent_and_cap_at_the_edge() {
-        // One point per character across a 90pt minimap.
+        // One point per character across the 60pt minimap.
         assert_eq!(bar_x(0, WIDTH), 0.0);
         assert!((bar_x(4, WIDTH) - 4.0).abs() < 0.01);
         assert!((bar_x(12, WIDTH) - 12.0).abs() < 0.01);
@@ -573,19 +610,25 @@ mod tests {
         assert!((bar_width(30, WIDTH) - 30.0).abs() < 0.01);
         let x = bar_x(8, WIDTH);
         assert!((bar_width(500, WIDTH - x) - (WIDTH - x)).abs() < 0.01);
-        assert!(bar_width(1, WIDTH) >= 1.5, "single chars stay visible");
+        assert!(
+            (bar_width(1, WIDTH) - MIN_BAR_W).abs() < 0.01,
+            "single chars stay a 1px sliver"
+        );
         assert_eq!(bar_width(10, 0.0), 0.0);
     }
 
     #[test]
-    fn line_pitch_keeps_a_two_pixel_text_look() {
-        // A handful of lines settles at the max pitch and 2px bars.
+    fn line_pitch_caps_at_two_points() {
+        // A handful of lines settles at the 2pt max pitch and 1px bars.
+        assert_eq!(MAX_PITCH, 2.0);
         assert_eq!(line_pitch(600.0, 10), MAX_PITCH);
         assert_eq!(bar_height(MAX_PITCH), BAR_HEIGHT);
-        // Dense files squeeze into the canvas.
+        assert_eq!(BAR_HEIGHT, 1.0, "bars stay a thin one-point line");
+        // Dense files squeeze into the canvas at the 1pt floor.
         let dense = line_pitch(600.0, 1000);
         assert!(dense >= MIN_PITCH && dense < MAX_PITCH);
         assert!(bar_height(dense) >= 1.0);
+        assert!(bar_height(dense) <= BAR_HEIGHT + 0.01);
     }
 
     #[test]
@@ -618,11 +661,13 @@ mod tests {
     }
 
     #[test]
-    fn bar_colours_use_syntax_hues_at_half_alpha() {
+    fn bar_colours_use_soft_syntax_hues() {
         let comment = tok_color(&DARK, Tok::Comment);
         let expected = DARK.syn_comment.gamma_multiply(BAR_ALPHA);
         assert_eq!(comment, expected);
-        assert_eq!(comment.a(), 140, "alpha ~0.55");
+        let alpha = (255.0 * BAR_ALPHA + 0.5) as u8;
+        assert_eq!(comment.a(), alpha, "alpha ~0.45");
+        assert!(comment.a() < 128, "comments stay softer than half alpha");
         let keyword = tok_color(&DARK, Tok::Keyword);
         assert_ne!(keyword, tok_color(&DARK, Tok::Str), "classes stay distinct");
         let plain = tok_color(&DARK, Tok::Plain);
@@ -695,7 +740,7 @@ mod tests {
         assert_eq!((top, h), (0.0, 500.0));
 
         let rect = slider_rect(
-            Rect::from_min_size(pos2(10.0, 100.0), vec2(90.0, 500.0)),
+            Rect::from_min_size(pos2(10.0, 100.0), vec2(WIDTH, 500.0)),
             750.0,
             2000.0,
             500.0,
@@ -703,7 +748,8 @@ mod tests {
         .unwrap();
         assert!((rect.top() - 287.5).abs() < 0.01, "mid-scroll centres it");
         assert!((rect.height() - 125.0).abs() < 0.01);
-        assert_eq!(rect.width(), 88.0);
+        assert_eq!(rect.width(), WIDTH - 2.0);
+        assert!((rect.width() - 58.0).abs() < 0.01);
     }
 
     #[test]
@@ -746,10 +792,10 @@ mod tests {
 
     #[test]
     fn hover_maps_to_the_nearest_line() {
-        // 100 lines at the 3pt pitch occupy 300pt of the 500pt canvas.
+        // 100 lines at the 2pt pitch occupy 200pt of the 500pt canvas.
         assert_eq!(line_at_y(0.0, 0.0, 500.0, 100), 0);
-        assert_eq!(line_at_y(4.0, 0.0, 500.0, 100), 1);
-        assert_eq!(line_at_y(299.0, 0.0, 500.0, 100), 99);
+        assert_eq!(line_at_y(2.5, 0.0, 500.0, 100), 1);
+        assert_eq!(line_at_y(199.0, 0.0, 500.0, 100), 99);
         assert_eq!(
             line_at_y(480.0, 0.0, 500.0, 100),
             99,

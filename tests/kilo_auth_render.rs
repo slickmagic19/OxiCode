@@ -406,6 +406,73 @@ fn render_signin_plain_error_card_at_both_sizes() {
     }
 }
 
+#[test]
+fn render_verified_signed_in_and_clean_error_cards_at_both_sizes() {
+    for (label, size) in sizes() {
+        let mut data = ready_data();
+        data.profile = Some(Profile {
+            name: "Achi".into(),
+            email: "achi@example.com".into(),
+        });
+        let mut state = SignInState::default();
+        state.begin();
+        state.challenge(
+            Some("https://uts.kiloapps.io/device".into()),
+            Some("XBKM-NBFM".into()),
+        );
+        // A stale failure toast text must be dropped once the account verifies.
+        state.fail("Sign-in failed: --auto     auto-approve permissions that are not explicitly denied (dangerous!)");
+        state.succeed();
+        data.signin = state;
+        let texts = render_agent_card(
+            size,
+            &format!("signin-verified-signed-in-{label}.png"),
+            &data,
+        );
+        assert!(
+            texts.iter().any(|t| t == "Signed in as Achi"),
+            "the verified account name is shown: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Done"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("Sign-in failed")),
+            "no stale failure on the signed-in card: {texts:?}"
+        );
+
+        let mut data = ready_data();
+        data.signin.begin();
+        data.signin.challenge(
+            Some("https://uts.kiloapps.io/device".into()),
+            Some("XBKM-NBFM".into()),
+        );
+        data.signin.fail(
+            "Sign-in failed: Kilo CLI exited before showing a sign-in code. Run `kilo account login --device` in a terminal for details.",
+        );
+        let texts = render_agent_card(
+            size,
+            &format!("signin-clean-error-{label}.png"),
+            &data,
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("exited before showing a sign-in code")),
+            "clean failure reason is shown: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Retry"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "kilo account login --device"),
+            "manual fallback is offered: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("--auto") || t.contains("auto-approve")),
+            "help text never reaches the error card: {texts:?}"
+        );
+    }
+}
+
 fn render_account_card(
     size: egui::Vec2,
     name: &str,

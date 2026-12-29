@@ -10,8 +10,8 @@ use crate::notify;
 use crate::theme::{self, Theme};
 use crate::update::{Phase, Updater};
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, Layout, Response, RichText, Sense, Stroke, StrokeKind,
-    Ui, Vec2,
+    pos2, vec2, Align, Color32, CornerRadius, Layout, Response, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2,
 };
 
 #[derive(Default)]
@@ -132,15 +132,52 @@ const SEARCH_H: f32 = 40.0;
 const SCOPE_H: f32 = 30.0;
 /// Width of the category rail.
 const TOC_W: f32 = 190.0;
-/// Below this body width the rail drops so the rows keep a readable column.
-const RAIL_MIN_W: f32 = 760.0;
+/// Slimmer rail for a narrow editor pane, so the rows still have room.
+const TOC_NARROW_W: f32 = 156.0;
+/// Below this body width the rail collapses to a page picker on the scope row.
+const RAIL_MIN_W: f32 = 420.0;
 /// Left inset of a setting's text, matching VS Code's content gutter.
 const PAD: f32 = 20.0;
 /// Gap between the text column and the control column's right edge.
 const EDGE: f32 = 20.0;
 /// Width of the right-hand control column: every row's control sits in this
-/// zone, so the right edges line up from page to page.
+/// zone, so the right edges line up from page to page. It shrinks with the
+/// pane, never below `MIN_CONTROL_W` above `STACK_ROW_W` (where the control
+/// wraps under its description instead).
 const CONTROL_W: f32 = 300.0;
+const MIN_CONTROL_W: f32 = 200.0;
+const MIN_TEXT_W: f32 = 220.0;
+const STACK_ROW_W: f32 = 520.0;
+
+/// Width of the category rail for a body of `body_w` pixels. Always positive
+/// above the compact threshold; below it the rail becomes a dropdown.
+fn rail_width(body_w: f32) -> f32 {
+    if body_w >= 760.0 {
+        TOC_W
+    } else if body_w >= RAIL_MIN_W {
+        TOC_NARROW_W
+    } else {
+        0.0
+    }
+}
+
+/// Width of the right-hand control column for a row of `row_w` pixels.
+fn control_column_w(row_w: f32) -> f32 {
+    if row_w < STACK_ROW_W {
+        (row_w - PAD * 2.0).clamp(140.0, CONTROL_W)
+    } else {
+        (row_w - PAD * 2.0 - 30.0 - MIN_TEXT_W).clamp(MIN_CONTROL_W, CONTROL_W)
+    }
+}
+
+/// Width of a secondary/ghost button painted with `label`, matching
+/// `crate::ui::button`'s padding.
+fn button_label_w(ui: &Ui, theme: &Theme, label: &str) -> f32 {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), theme::ui_medium(12.0), theme.text);
+    galley.size().x + 22.0
+}
 /// Widest the settings list grows, so a 2000px editor does not stretch a row
 /// across the whole window.
 const CONTENT_MAX_W: f32 = 1040.0;
@@ -200,6 +237,32 @@ pub fn show(
     scope: &mut Scope,
     theme: &Theme,
 ) -> SettingsAction {
+    show_impl(ui, settings, view, page, scope, theme, true)
+}
+
+/// Settings as an editor tab: the editor tab strip already carries the
+/// "Settings" tab and its close control, so this variant skips the view's own
+/// title strip and keeps the search box and pages.
+pub fn show_tab(
+    ui: &mut Ui,
+    settings: &mut Settings,
+    view: View<'_>,
+    page: &mut Page,
+    scope: &mut Scope,
+    theme: &Theme,
+) -> SettingsAction {
+    show_impl(ui, settings, view, page, scope, theme, false)
+}
+
+fn show_impl(
+    ui: &mut Ui,
+    settings: &mut Settings,
+    view: View<'_>,
+    page: &mut Page,
+    scope: &mut Scope,
+    theme: &Theme,
+    with_tab: bool,
+) -> SettingsAction {
     let View {
         status,
         has_workspace,
@@ -253,7 +316,8 @@ pub fn show(
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, theme.bg);
 
-    let tab_rect = egui::Rect::from_min_max(full.min, pos2(full.right(), full.top() + TAB_H));
+    let tab_h = if with_tab { TAB_H } else { 0.0 };
+    let tab_rect = egui::Rect::from_min_max(full.min, pos2(full.right(), full.top() + tab_h));
     let search_rect = egui::Rect::from_min_max(
         pos2(full.left(), tab_rect.bottom()),
         pos2(full.right(), tab_rect.bottom() + SEARCH_H),
@@ -264,16 +328,46 @@ pub fn show(
     );
     let body = egui::Rect::from_min_max(pos2(full.left(), scope_rect.bottom()), full.max);
 
-    settings_tab(ui, tab_rect, theme, &mut action);
+    if with_tab {
+        settings_tab(ui, tab_rect, theme, &mut action);
+    }
     let query_changed = search_row(ui, search_rect, theme, &mut st, &mut action);
-    let list_left = body.left()
-        + if body.width() >= RAIL_MIN_W {
-            TOC_W
-        } else {
-            0.0
-        };
+    let rail_w = rail_width(body.width());
+    let list_left = body.left() + if rail_w > 0.0 { rail_w + 1.0 } else { 0.0 };
     let was = *scope;
-    scope_tabs(ui, scope_rect, theme, list_left + 4.0, scope, has_workspace);
+    let tabs_end = scope_tabs(ui, scope_rect, theme, list_left + 4.0, scope, has_workspace);
+    if rail_w <= 0.0 {
+        // Compact pane: the rail collapses into a page picker on the scope
+        // row so every category stays reachable.
+        let labels: Vec<&str> = Page::ALL.iter().map(|p| p.label()).collect();
+        let index = page.index();
+        let x = (tabs_end + 8.0).max(scope_rect.right() - 8.0 - 170.0);
+        let w = (scope_rect.right() - 8.0 - x).max(60.0);
+        let pick = egui::Rect::from_min_size(
+            pos2(x, scope_rect.top() + 3.0),
+            vec2(w, scope_rect.height() - 6.0),
+        );
+        let mut pick_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(pick)
+                .layout(Layout::left_to_right(egui::Align::Min)),
+        );
+        if let Some(picked) = dropdown_in(
+            &mut pick_ui,
+            theme,
+            "settings-page-picker",
+            &labels,
+            index,
+            pick,
+            w,
+        ) {
+            let target = Page::ALL[picked];
+            if target != *page {
+                *page = target;
+                st.jump = Some(target);
+            }
+        }
+    }
     if *scope != was {
         st.offset = 0.0;
         st.jump = Some(Page::ALL[0]);
@@ -348,13 +442,8 @@ pub fn show(
         st.total = dry.total;
     }
 
-    // ── Category rail. A sliver of an editor group drops it so the list
-    // keeps a readable width, the way VS Code sheds chrome on small groups.
-    let rail_w = if body.width() >= RAIL_MIN_W {
-        TOC_W
-    } else {
-        0.0
-    };
+    // ── Category rail. Visible at every width above the compact threshold
+    // (a really narrow pane collapses it to the page picker on the scope row).
     if rail_w > 0.0 {
         let toc = egui::Rect::from_min_max(body.min, pos2(body.left() + rail_w, body.bottom()));
         ui.painter().rect_filled(toc, 0.0, theme.bg);
@@ -365,44 +454,64 @@ pub fn show(
             ],
             Stroke::new(1.0, theme.border_soft),
         );
+        let inner = egui::Rect::from_min_max(
+            pos2(toc.left() + 8.0, toc.top() + 10.0),
+            pos2(
+                toc.right() - 4.0,
+                (toc.bottom() - 10.0).max(toc.top() + 20.0),
+            ),
+        );
         let mut toc_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(
-                    pos2(toc.left() + 8.0, toc.top() + 10.0),
-                    pos2(toc.right() - 4.0, toc.bottom() - 10.0),
-                ))
+                .max_rect(inner)
                 .layout(Layout::top_down(egui::Align::Min)),
         );
         toc_ui.spacing_mut().item_spacing.y = 0.0;
-        for candidate in Page::ALL {
-            let count = counts[candidate.index()];
-            if searching && count == 0 {
-                continue;
+        let toc_scroll = crate::ui::vscroll(&mut toc_ui, "settings-rail")
+            .auto_shrink([false, false])
+            .max_height(inner.height());
+        toc_scroll.show(&mut toc_ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_width(ui.available_width());
+            for candidate in Page::ALL {
+                let count = counts[candidate.index()];
+                if searching && count == 0 {
+                    continue;
+                }
+                if toc_item(
+                    ui,
+                    theme,
+                    candidate,
+                    *page,
+                    if searching { Some(count) } else { None },
+                )
+                .clicked()
+                {
+                    *page = candidate;
+                    st.jump = Some(candidate);
+                }
             }
-            if toc_item(
-                &mut toc_ui,
-                theme,
-                candidate,
-                *page,
-                if searching { Some(count) } else { None },
-            )
-            .clicked()
-            {
-                *page = candidate;
-                st.jump = Some(candidate);
-            }
-        }
+        });
     }
 
     // ── The list itself.
     let list_rect = egui::Rect::from_min_max(
         pos2(
-            body.left() + rail_w + if rail_w > 0.0 { 1.0 } else { 0.0 },
+            body.left() + if rail_w > 0.0 { rail_w + 1.0 } else { 0.0 },
             body.top(),
         ),
         body.max,
     );
-    let bar_h = 30.0f32;
+    let bar_inner = (list_rect.width() - PAD * 1.2 - 4.0).max(60.0);
+    let bw_ws = button_label_w(ui, theme, "Open Workspace Settings (JSON)");
+    let bw_user = button_label_w(ui, theme, "Open Settings (JSON)");
+    let bar_h = if bw_ws + bw_user + 8.0 <= bar_inner {
+        30.0
+    } else if bw_ws.max(bw_user) <= bar_inner {
+        58.0
+    } else {
+        84.0
+    };
     let bar_rect = egui::Rect::from_min_max(
         list_rect.min,
         pos2(
@@ -657,25 +766,67 @@ fn settings_bar(
         [rect.left_bottom(), rect.right_bottom()],
         Stroke::new(1.0, theme.border_soft),
     );
+    let note = if overrides == 0 {
+        None
+    } else if overrides == 1 {
+        Some("1 setting is overridden by .oxicode/settings.json".to_string())
+    } else {
+        Some(format!(
+            "{overrides} settings are overridden by .oxicode/settings.json"
+        ))
+    };
+    let inner = rect.shrink2(vec2(PAD * 0.6, 0.0));
+    if rect.height() <= 32.0 {
+        let mut bar = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::left_to_right(egui::Align::Center)),
+        );
+        bar.spacing_mut().item_spacing.x = 8.0;
+        if let Some(note) = note {
+            let buttons_w = button_label_w(&bar, theme, "Open Workspace Settings (JSON)")
+                + button_label_w(&bar, theme, "Open Settings (JSON)")
+                + 24.0;
+            let room = (bar.available_width() - buttons_w).max(40.0);
+            bar.label(
+                RichText::new(crate::design::ellipsize(&note, room, 5.6))
+                    .size(11.5)
+                    .color(theme.text_dim),
+            );
+        }
+        bar.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+            if fitted_button(ui, theme, "Open Workspace Settings (JSON)", false).clicked() {
+                action.open_workspace_settings_json = true;
+            }
+            if fitted_button(ui, theme, "Open Settings (JSON)", false).clicked() {
+                action.open_settings_json = true;
+            }
+        });
+        return;
+    }
+    // Narrow bar: notes and the two JSON buttons take their own rows so
+    // nothing gets squeezed off the edge.
     let mut bar = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(PAD * 0.6, 0.0)))
-            .layout(Layout::left_to_right(egui::Align::Center)),
+            .max_rect(rect.shrink2(vec2(PAD * 0.6, 2.0)))
+            .layout(Layout::top_down(egui::Align::Min)),
     );
-    bar.spacing_mut().item_spacing.x = 8.0;
-    if overrides > 0 {
-        let note = if overrides == 1 {
-            "1 setting is overridden by .oxicode/settings.json".to_string()
-        } else {
-            format!("{overrides} settings are overridden by .oxicode/settings.json")
-        };
-        bar.label(RichText::new(note).size(11.5).color(theme.text_dim));
+    bar.spacing_mut().item_spacing = vec2(4.0, 2.0);
+    if let Some(note) = note {
+        let room = bar.available_width();
+        bar.label(
+            RichText::new(crate::design::ellipsize(&note, room, 5.6))
+                .size(11.5)
+                .color(theme.text_dim),
+        );
     }
-    bar.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-        if crate::ui::ghost_button(ui, "Open Workspace Settings (JSON)", theme).clicked() {
+    bar.horizontal(|ui| {
+        if fitted_button(ui, theme, "Open Workspace Settings (JSON)", false).clicked() {
             action.open_workspace_settings_json = true;
         }
-        if crate::ui::ghost_button(ui, "Open Settings (JSON)", theme).clicked() {
+    });
+    bar.horizontal(|ui| {
+        if fitted_button(ui, theme, "Open Settings (JSON)", false).clicked() {
             action.open_settings_json = true;
         }
     });
@@ -769,7 +920,7 @@ fn scope_tabs(
     left: f32,
     scope: &mut Scope,
     has_workspace: bool,
-) {
+) -> f32 {
     let mut x = left;
     for candidate in [Scope::User, Scope::Workspace] {
         let label = candidate.label();
@@ -829,6 +980,7 @@ fn scope_tabs(
         [rect.left_bottom(), rect.right_bottom()],
         Stroke::new(1.0, theme.border_soft),
     );
+    x
 }
 
 fn toc_item(
@@ -863,10 +1015,11 @@ fn toc_item(
             theme.text_faint,
         );
     }
+    let label_room = rect.width() - 18.0 - if count.is_some() { 22.0 } else { 0.0 };
     ui.painter().text(
         pos2(rect.left() + 10.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        page.label(),
+        crate::design::ellipsize(page.label(), label_room, 6.2),
         theme::ui_font(12.5),
         color,
     );
@@ -1097,7 +1250,7 @@ fn editor_fonts(
             150.0,
             26.0,
             |ui| {
-                if crate::ui::secondary_button(ui, "Import Theme…", theme).clicked() {
+                if fitted_button(ui, theme, "Import Theme…", false).clicked() {
                     action.import_theme = true;
                 }
                 false
@@ -1126,7 +1279,7 @@ fn editor_fonts(
                 150.0,
                 26.0,
                 |ui| {
-                    if crate::ui::secondary_button(ui, "Remove Theme", theme).clicked() {
+                    if fitted_button(ui, theme, "Remove Theme", false).clicked() {
                         action.remove_theme = Some(key.clone());
                         s.set_custom_theme(None);
                         true
@@ -1737,6 +1890,7 @@ fn features(
         "Agent: Model Catalog",
         "Providers and models are written to Kilo's own configuration, so the CLI sees them too.",
     ) {
+        let two_rows = control_column_w(ui.available_width()) < 224.0;
         let out = setting(
             ui,
             theme,
@@ -1744,14 +1898,27 @@ fn features(
             "Providers and models are written to Kilo's own configuration, so the CLI sees them too.",
             false,
             248.0,
-            26.0,
+            if two_rows { 58.0 } else { 26.0 },
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if crate::ui::secondary_button(ui, "Add Model…", theme).clicked() {
-                    action.add_model = true;
-                }
-                if crate::ui::secondary_button(ui, "Add Provider…", theme).clicked() {
-                    action.add_provider = true;
+                if two_rows {
+                    ui.horizontal(|ui| {
+                        if fitted_button(ui, theme, "Add Model…", false).clicked() {
+                            action.add_model = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if fitted_button(ui, theme, "Add Provider…", false).clicked() {
+                            action.add_provider = true;
+                        }
+                    });
+                } else {
+                    if fitted_button(ui, theme, "Add Model…", false).clicked() {
+                        action.add_model = true;
+                    }
+                    if fitted_button(ui, theme, "Add Provider…", false).clicked() {
+                        action.add_provider = true;
+                    }
                 }
                 false
             },
@@ -2025,7 +2192,7 @@ fn features(
             150.0,
             26.0,
             |ui| {
-                if crate::ui::secondary_button(ui, "Open tasks.json", theme).clicked() {
+                if fitted_button(ui, theme, "Open tasks.json", false).clicked() {
                     action.open_tasks_json = true;
                 }
                 false
@@ -2226,7 +2393,9 @@ fn application(
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let mut path = s.kilo_bin.clone().unwrap_or_default();
-                let changed = text_field(ui, theme, "kilo-bin", &mut path, 168.0, "Auto-detect");
+                let browse_w = button_label_w(ui, theme, "Browse…");
+                let field_w = (ui.available_width() - 8.0 - browse_w).clamp(60.0, 168.0);
+                let changed = text_field(ui, theme, "kilo-bin", &mut path, field_w, "Auto-detect");
                 if changed {
                     s.kilo_bin = if path.trim().is_empty() {
                         None
@@ -2234,7 +2403,7 @@ fn application(
                         Some(path.trim().to_string())
                     };
                 }
-                if crate::ui::secondary_button(ui, "Browse…", theme).clicked() {
+                if fitted_button(ui, theme, "Browse…", false).clicked() {
                     if let Some(file) = rfd::FileDialog::new()
                         .set_title("Select the Kilo Code executable")
                         .pick_file()
@@ -2263,8 +2432,9 @@ fn application(
             230.0,
             26.0,
             |ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(CONTROL_W, 26.0), Sense::hover());
-                let label = crate::design::ellipsize(&title_case(model_label), CONTROL_W, 6.6);
+                let col_w = ui.available_width().clamp(60.0, CONTROL_W);
+                let (rect, _) = ui.allocate_exact_size(vec2(col_w, 26.0), Sense::hover());
+                let label = crate::design::ellipsize(&title_case(model_label), col_w, 6.6);
                 ui.painter().text(
                     pos2(rect.right(), rect.center().y),
                     egui::Align2::RIGHT_CENTER,
@@ -2321,15 +2491,17 @@ fn application(
             26.0,
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                let detect_w = button_label_w(ui, theme, "Detect");
+                let field_w = (ui.available_width() - 8.0 - detect_w).clamp(60.0, 164.0);
                 let changed = text_field(
                     ui,
                     theme,
                     "ollama-base-url",
                     &mut s.ollama_base_url,
-                    164.0,
+                    field_w,
                     "http://127.0.0.1:11434",
                 );
-                if crate::ui::secondary_button(ui, "Detect", theme).clicked() {
+                if fitted_button(ui, theme, "Detect", false).clicked() {
                     crate::agent::ollama::probe_async(&s.ollama_base_url);
                 }
                 changed
@@ -2351,10 +2523,14 @@ fn application(
         };
     let ollama_model_desc = "The local Ollama model the agent and completions use. Type a name or pick one the server reports.";
     if rows.hit("Ollama: Model", ollama_model_desc) {
-        let height = if ollama_models.is_empty() {
+        let col = control_column_w(ui.available_width());
+        let per_row = if col >= 250.0 { 2 } else { 1 };
+        let chips = ollama_models.len().min(4);
+        let chip_rows = (chips + per_row - 1) / per_row;
+        let height = if chips == 0 {
             26.0
         } else {
-            26.0 + 22.0 * ollama_models.len().min(4) as f32
+            32.0 + 26.0 * chip_rows as f32
         };
         let models = ollama_models.clone();
         let out = setting(
@@ -2369,21 +2545,33 @@ fn application(
                 let mut changed = false;
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
+                    let field_w = ui.available_width().clamp(80.0, 220.0);
                     changed |= text_field(
                         ui,
                         theme,
                         "ollama-model",
                         &mut s.ollama_model,
-                        220.0,
+                        field_w,
                         "qwen2.5-coder:7b",
                     );
                     if !models.is_empty() {
-                        for chunk in models.chunks(2) {
+                        let chip_w = if per_row == 2 {
+                            (ui.available_width() - 6.0) * 0.5
+                        } else {
+                            ui.available_width()
+                        };
+                        for chunk in models.chunks(per_row) {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 for name in chunk {
                                     let selected = s.ollama_model.trim() == name;
-                                    let label = RichText::new(name).size(10.5).color(if selected {
+                                    let label = RichText::new(crate::design::ellipsize(
+                                        name,
+                                        chip_w - 18.0,
+                                        5.8,
+                                    ))
+                                    .size(10.5)
+                                    .color(if selected {
                                         theme.accent_text
                                     } else {
                                         theme.text_dim
@@ -2493,7 +2681,8 @@ fn application(
                     Phase::Downloading | Phase::Installing => {
                         // The bar the status chip shows, in the row that
                         // explains what is happening.
-                        let (rect, _) = ui.allocate_exact_size(vec2(120.0, 10.0), Sense::hover());
+                        let w = ui.available_width().clamp(40.0, 120.0);
+                        let (rect, _) = ui.allocate_exact_size(vec2(w, 10.0), Sense::hover());
                         let fraction = if update.phase == Phase::Installing {
                             1.0
                         } else {
@@ -2635,7 +2824,8 @@ fn update_status(update: &Updater, theme: &Theme) -> (Color32, String) {
 }
 
 fn usage_bar(ui: &mut Ui, theme: &Theme, usage: Usage) {
-    let (rect, _) = ui.allocate_exact_size(vec2(210.0, 4.0), Sense::hover());
+    let w = ui.available_width().clamp(40.0, 240.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 4.0), Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same(2), theme.border);
     let total = usage.total();
@@ -2707,10 +2897,19 @@ fn keybindings(
                 let mut changed = false;
                 // Fixed-width slots left to right: chord field, Rebind, Reset
                 // and the conflict note, so the chords form one aligned column
-                // and a Reset or a warning never nudges its neighbours.
+                // and a Reset or a warning never nudges its neighbours. The
+                // whole strip scales down together when the column is narrow.
+                let full = CHORD_W + REBIND_W + RESET_W + CONFLICT_W + 18.0;
+                let scale = (ui.available_width() / full).clamp(0.45, 1.0);
+                let (chord_w, rebind_w, reset_w, conflict_w) = (
+                    CHORD_W * scale,
+                    REBIND_W * scale,
+                    RESET_W * scale,
+                    CONFLICT_W * scale,
+                );
                 ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if chord_field(ui, theme, &text, capturing).clicked() {
+                    ui.spacing_mut().item_spacing.x = 6.0 * scale;
+                    if chord_field(ui, theme, chord_w, &text, capturing).clicked() {
                         *capture = if capturing {
                             None
                         } else {
@@ -2718,7 +2917,7 @@ fn keybindings(
                         };
                         changed = true;
                     }
-                    if fixed_button(ui, theme, "Rebind", REBIND_W, capturing).clicked() {
+                    if fixed_button(ui, theme, "Rebind", rebind_w, capturing).clicked() {
                         *capture = if capturing {
                             None
                         } else {
@@ -2727,17 +2926,17 @@ fn keybindings(
                         changed = true;
                     }
                     if modified {
-                        if fixed_button(ui, theme, "Reset", RESET_W, false).clicked() {
+                        if fixed_button(ui, theme, "Reset", reset_w, false).clicked() {
                             s.keybindings.remove(item.id);
                             changed = true;
                         }
                     } else {
-                        ui.allocate_space(vec2(RESET_W, 26.0));
+                        ui.allocate_space(vec2(reset_w, 26.0));
                     }
                     if !capturing && !clashes.is_empty() {
-                        conflict_note(ui, theme, &clashes);
+                        conflict_note(ui, theme, conflict_w, &clashes);
                     } else {
-                        ui.allocate_space(vec2(CONFLICT_W, 26.0));
+                        ui.allocate_space(vec2(conflict_w, 26.0));
                     }
                 });
                 changed
@@ -2749,8 +2948,8 @@ fn keybindings(
 
 /// A keybinding's shortcut: a click-to-rebind field of fixed width so every
 /// chord starts at the same x.
-fn chord_field(ui: &mut Ui, theme: &Theme, text: &str, capturing: bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(CHORD_W, 26.0), Sense::click());
+fn chord_field(ui: &mut Ui, theme: &Theme, width: f32, text: &str, capturing: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
     let stroke = if capturing {
         theme.accent
     } else if resp.hovered() {
@@ -2779,7 +2978,7 @@ fn chord_field(ui: &mut Ui, theme: &Theme, text: &str, capturing: bool) -> Respo
         ui.painter().text(
             pos2(rect.left() + 8.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            crate::design::ellipsize(label, CHORD_W - 14.0, 5.6),
+            crate::design::ellipsize(label, width - 14.0, 5.6),
             theme::ui_font(11.5),
             color,
         );
@@ -2830,7 +3029,7 @@ fn fixed_button(ui: &mut Ui, theme: &Theme, label: &str, width: f32, active: boo
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            label,
+            crate::design::ellipsize(label, width - 6.0, 6.2),
             theme::ui_medium(12.0),
             if active {
                 theme.accent_text
@@ -2846,13 +3045,13 @@ fn fixed_button(ui: &mut Ui, theme: &Theme, label: &str, width: f32, active: boo
 }
 
 /// The warning that a chord is bound twice, in its reserved column slot.
-fn conflict_note(ui: &mut Ui, theme: &Theme, clashes: &[&str]) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(CONFLICT_W, 26.0), Sense::hover());
+fn conflict_note(ui: &mut Ui, theme: &Theme, width: f32, clashes: &[&str]) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter().text(
             pos2(rect.left(), rect.center().y),
             egui::Align2::LEFT_CENTER,
-            "Conflict",
+            crate::design::ellipsize("Conflict", width - 2.0, 5.6),
             theme::ui_font(11.0),
             theme.yellow,
         );
@@ -2888,13 +3087,14 @@ fn workspace_files(
         let mut next = std::collections::BTreeMap::new();
         for (key, value) in &current {
             list_row(ui, 36.0, |row_ui| {
+                let (ext_w, lang_w) = association_field_widths(row_ui);
                 let mut edited_key = key.clone();
                 text_field(
                     row_ui,
                     theme,
                     &format!("assoc-ext-{key}"),
                     &mut edited_key,
-                    124.0,
+                    ext_w,
                     ".ext",
                 );
                 let mut edited_lang = value.clone();
@@ -2903,28 +3103,35 @@ fn workspace_files(
                     theme,
                     &format!("assoc-lang-{key}"),
                     &mut edited_lang,
-                    150.0,
+                    lang_w,
                     "Rust",
                 );
                 let known = crate::lang::Lang::from_label(&edited_lang).is_some();
-                if !known && !edited_lang.trim().is_empty() {
+                let after_fields = row_ui.available_width();
+                if !known
+                    && !edited_lang.trim().is_empty()
+                    && after_fields > 165.0
+                {
                     row_ui.label(
                         RichText::new("unknown language")
                             .size(10.5)
                             .color(theme.yellow),
                     );
                 }
+                let before_remove = row_ui.available_width();
                 let remove = right_aligned(row_ui, |ui| {
                     crate::ui::ghost_button(ui, "Remove", theme).clicked()
                 });
                 if !remove {
                     let store_key = normalize_association_key(&edited_key);
                     if store_key.is_empty() {
-                        row_ui.label(
-                            RichText::new("missing extension")
-                                .size(10.5)
-                                .color(theme.red),
-                        );
+                        if before_remove > 175.0 {
+                            row_ui.label(
+                                RichText::new("missing extension")
+                                    .size(10.5)
+                                    .color(theme.red),
+                            );
+                        }
                     } else {
                         next.insert(store_key, edited_lang.trim().to_string());
                     }
@@ -2947,8 +3154,23 @@ fn workspace_files(
             .data(|d| d.get_temp::<String>(lang_id))
             .unwrap_or_default();
         list_row(ui, 36.0, |row_ui| {
-            text_field(row_ui, theme, "settings-new-assoc-ext", &mut new_ext, 124.0, ".foo");
-            text_field(row_ui, theme, "settings-new-assoc-lang", &mut new_lang, 150.0, "Rust");
+            let (ext_w, lang_w) = association_field_widths(row_ui);
+            text_field(
+                row_ui,
+                theme,
+                "settings-new-assoc-ext",
+                &mut new_ext,
+                ext_w,
+                ".foo",
+            );
+            text_field(
+                row_ui,
+                theme,
+                "settings-new-assoc-lang",
+                &mut new_lang,
+                lang_w,
+                "Rust",
+            );
             let key = normalize_association_key(&new_ext);
             let can_add = !key.is_empty() && crate::lang::Lang::from_label(&new_lang).is_some();
             let add = right_aligned(row_ui, |ui| {
@@ -3064,7 +3286,16 @@ fn right_aligned<R>(ui: &mut Ui, build: impl FnOnce(&mut Ui) -> R) -> R {
 /// How wide an exclude-pattern field may grow: room for the label column's
 /// list row minus its right-aligned button.
 fn exclude_field_w(ui: &Ui) -> f32 {
-    (ui.available_width() - 84.0).clamp(160.0, 320.0)
+    (ui.available_width() - 84.0).clamp(60.0, 320.0)
+}
+
+/// Widths of the extension and language fields in a file-association row,
+/// leaving room for the right-aligned Remove button and any warning label.
+fn association_field_widths(ui: &Ui) -> (f32, f32) {
+    let room = (ui.available_width() - 84.0).max(80.0);
+    let ext_w = (room * 0.45).clamp(52.0, 124.0);
+    let lang_w = (room - ext_w - 8.0).clamp(52.0, 150.0);
+    (ext_w, lang_w)
 }
 
 fn normalize_association_key(ext: &str) -> String {
@@ -3128,20 +3359,16 @@ fn setting(
     title: &str,
     desc: &str,
     modified: bool,
-    control_w: f32,
+    _control_w: f32,
     control_h: f32,
     control: impl FnOnce(&mut Ui) -> bool,
 ) -> RowOut {
     let width = ui.available_width();
-    // Wide column: the control sits at the right in one fixed-width column,
-    // VS Code's two-column row. A narrow one wraps it under the description
-    // rather than squeezing the words into a sliver.
-    let stacked = width < 560.0;
-    let column_w = if stacked {
-        (width - PAD * 2.0).min(control_w.max(CONTROL_W))
-    } else {
-        control_w.max(CONTROL_W).min((width - 200.0).max(72.0))
-    };
+    // Wide column: the control sits at the right in one shared column, VS
+    // Code's two-column row. The column shrinks with the pane; a really
+    // narrow one wraps the control under the description instead.
+    let stacked = width < STACK_ROW_W;
+    let column_w = control_column_w(width);
     let zone = if stacked { 0.0 } else { column_w + 30.0 };
     let text_w = (width - PAD * 2.0 - zone).max(96.0);
     let title_galley = ui.painter().layout_no_wrap(
@@ -3257,81 +3484,124 @@ fn setting(
 
 // ── Controls ────────────────────────────────────────────────────────────────
 
-/// DARK / LIGHT / System segmented switch for the colour theme.
+/// A button whose label shrinks to an ellipsis rather than painting past the
+/// control column when the column gets narrow.
+fn fitted_button(ui: &mut Ui, theme: &Theme, label: &str, primary: bool) -> Response {
+    let room = ui.available_width();
+    let pad = if primary { 30.0 } else { 22.0 };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), theme::ui_medium(12.0), theme.text);
+    let text = if galley.size().x + pad > room && room > pad + 14.0 {
+        crate::design::ellipsize(label, room - pad - 2.0, 6.4)
+    } else {
+        label.to_string()
+    };
+    if primary {
+        crate::ui::primary_button(ui, &text, None, theme)
+    } else {
+        crate::ui::secondary_button(ui, &text, theme)
+    }
+}
+
+/// DARK / LIGHT / System segmented switch for the colour theme. Laid out on
+/// explicit rects so it fits the control column without spilling out, with
+/// the label size stepping down if the segments get tight.
 fn mode_switch(ui: &mut Ui, theme: &Theme, current: theme::Mode) -> theme::Mode {
     let modes = [theme::Mode::Dark, theme::Mode::Light, theme::Mode::System];
     let labels = ["DARK", "LIGHT", "System"];
-    let total = ui.available_width();
+    let total = ui.available_width().max(60.0);
     let gap = 4.0;
-    let w = ((total - gap * 2.0) / 3.0).max(36.0);
-    let mut picked = current;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for (mode, label) in modes.iter().zip(labels) {
-            let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
-            let on = *mode == current;
-            let fill = if on { theme.accent } else { theme.surface_hi };
-            let stroke = if on {
-                theme.accent
-            } else if resp.hovered() {
-                theme.border_strong
-            } else {
-                theme.border
-            };
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(4),
-                fill,
-                Stroke::new(1.0, stroke),
-                StrokeKind::Inside,
-            );
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                label,
-                theme::ui_medium(10.5),
-                if on {
-                    theme::on_accent(fill)
-                } else {
-                    theme.text_dim
-                },
-            );
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if resp.clicked() {
-                picked = *mode;
-            }
+    let w = ((total - gap * 2.0) / 3.0).max(18.0);
+    let mut size = 10.5f32;
+    loop {
+        let widest = labels
+            .iter()
+            .map(|l| {
+                ui.painter()
+                    .layout_no_wrap((*l).to_owned(), theme::ui_medium(size), theme.text)
+                    .size()
+                    .x
+            })
+            .fold(0.0f32, f32::max);
+        if widest <= w - 6.0 || size <= 7.5 {
+            break;
         }
-    });
+        size -= 0.5;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(total, 26.0), Sense::hover());
+    let mut picked = current;
+    for (i, (mode, label)) in modes.iter().zip(labels).enumerate() {
+        let seg = egui::Rect::from_min_size(
+            pos2(rect.left() + i as f32 * (w + gap), rect.top()),
+            vec2(w, 26.0),
+        );
+        let resp = ui.interact(seg, ui.scope_id().with(("mode-switch", i)), Sense::click());
+        let on = *mode == current;
+        let fill = if on { theme.accent } else { theme.surface_hi };
+        let stroke = if on {
+            theme.accent
+        } else if resp.hovered() {
+            theme.border_strong
+        } else {
+            theme.border
+        };
+        ui.painter().rect(
+            seg,
+            CornerRadius::same(4),
+            fill,
+            Stroke::new(1.0, stroke),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            seg.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            theme::ui_medium(size),
+            if on {
+                theme::on_accent(fill)
+            } else {
+                theme.text_dim
+            },
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            picked = *mode;
+        }
+    }
     picked
 }
 
 /// Accent presets as colour dots; the active one carries a ring.
 fn accent_picker(ui: &mut Ui, theme: &Theme, current: theme::Accent) -> Option<theme::Accent> {
     let mut picked = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for accent in theme::Accent::ALL {
-            let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-            let center = rect.center();
-            ui.painter().circle_filled(center, 7.0, accent.swatch());
-            if accent == current {
-                ui.painter()
-                    .circle_stroke(center, 9.0, Stroke::new(1.5, theme.text));
-            } else if resp.hovered() {
-                ui.painter()
-                    .circle_stroke(center, 9.0, Stroke::new(1.0, theme.border_strong));
-            }
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if resp.clicked() {
-                picked = Some(accent);
-            }
-            let _ = resp.on_hover_text(accent.label());
+    let total = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(total, 18.0), Sense::hover());
+    for (i, accent) in theme::Accent::ALL.iter().enumerate() {
+        let dot = egui::Rect::from_min_size(
+            pos2(rect.left() + i as f32 * 24.0, rect.top()),
+            vec2(18.0, 18.0),
+        );
+        let resp = ui.interact(dot, ui.scope_id().with(("accent", i)), Sense::click());
+        let center = dot.center();
+        ui.painter().circle_filled(center, 7.0, accent.swatch());
+        if *accent == current {
+            ui.painter()
+                .circle_stroke(center, 9.0, Stroke::new(1.5, theme.text));
+        } else if resp.hovered() {
+            ui.painter()
+                .circle_stroke(center, 9.0, Stroke::new(1.0, theme.border_strong));
         }
-    });
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            picked = Some(*accent);
+        }
+        let _ = resp.on_hover_text(accent.label());
+    }
     picked
 }
 

@@ -167,6 +167,80 @@ pub fn find_kilo(explicit: Option<&str>) -> Option<KiloBinary> {
     None
 }
 
+/// What `kilo account status` says about the account right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountCheck {
+    SignedIn,
+    NotSignedIn,
+    /// The CLI could not answer: it is missing, errored, or another Kilo
+    /// process (for example the login that is just exiting) holds the lock.
+    Unavailable,
+}
+
+/// Interpret `kilo account status` output. The real CLI prints
+/// `Not signed in to the Kilo personal account` with exit code 1 when signed
+/// out, and a signed-in line with exit code 0 when signed in.
+pub fn parse_account_status(success: bool, text: &str) -> AccountCheck {
+    let lower = text.to_lowercase();
+    if lower.contains("another kilo account operation")
+        || lower.contains("account lock")
+        || lower.contains("lock is held")
+        || lower.contains("busy")
+    {
+        return AccountCheck::Unavailable;
+    }
+    if lower.contains("not signed in")
+        || lower.contains("no active account")
+        || lower.contains("signed out")
+    {
+        return AccountCheck::NotSignedIn;
+    }
+    if !success {
+        return AccountCheck::Unavailable;
+    }
+    AccountCheck::SignedIn
+}
+
+/// Run `kilo account status` once and classify the result.
+pub fn probe_account_status(bin: &Path) -> AccountCheck {
+    let mut cmd = Command::new(bin);
+    cmd.args(["account", "status"]).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(out) = cmd.output() else {
+        return AccountCheck::Unavailable;
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    parse_account_status(out.status.success(), &text)
+}
+
+/// Ask the CLI for the account state after a login attempt, retrying a few
+/// times with short backoff while the account store is still locked. A
+/// definite answer (signed in or signed out) is returned immediately.
+pub fn verify_account_status(bin: &Path, attempts: usize) -> AccountCheck {
+    let mut delay = Duration::from_millis(250);
+    for attempt in 0..attempts.max(1) {
+        match probe_account_status(bin) {
+            AccountCheck::SignedIn => return AccountCheck::SignedIn,
+            AccountCheck::NotSignedIn => return AccountCheck::NotSignedIn,
+            AccountCheck::Unavailable => {
+                if attempt + 1 < attempts {
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_secs(1));
+                }
+            }
+        }
+    }
+    AccountCheck::Unavailable
+}
+
 /// Read `kilo account status`. Returns `(signed_in, message)`.
 pub fn account_status(bin: &Path) -> Option<(bool, String)> {
     let mut cmd = Command::new(bin);
@@ -182,8 +256,11 @@ pub fn account_status(bin: &Path) -> Option<(bool, String)> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let signed_in = out.status.success() && !text.to_lowercase().contains("not signed in");
-    Some((signed_in, text.trim().to_string()))
+    match parse_account_status(out.status.success(), &text) {
+        AccountCheck::SignedIn => Some((true, text.trim().to_string())),
+        AccountCheck::NotSignedIn => Some((false, text.trim().to_string())),
+        AccountCheck::Unavailable => None,
+    }
 }
 
 /// `kilo account login --device` arguments, shared by the worker and tests.
@@ -871,6 +948,24 @@ fn wait_ready(child: &mut Child, client: &KiloClient, timeout: Duration) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_status_classifies_real_cli_output() {
+        // Captured verbatim from `kilo account status` on Windows (exit code 1).
+        assert_eq!(
+            parse_account_status(false, "Not signed in to the Kilo personal account\n"),
+            AccountCheck::NotSignedIn
+        );
+        assert_eq!(
+            parse_account_status(true, "Signed in to the Kilo personal account\n"),
+            AccountCheck::SignedIn
+        );
+        assert_eq!(
+            parse_account_status(false, "Another Kilo account operation is running"),
+            AccountCheck::Unavailable
+        );
+        assert_eq!(parse_account_status(false, ""), AccountCheck::Unavailable);
+    }
 
     #[test]
     fn platform_dir_is_well_formed() {

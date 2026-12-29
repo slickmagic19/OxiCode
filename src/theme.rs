@@ -736,6 +736,31 @@ pub fn install_fonts_for(ctx: &egui::Context, family: &str) {
     ctx.set_fonts(defs);
 }
 
+/// Width of the app-wide slim scrollbar, in points.
+pub const SLIM_SCROLL_WIDTH: f32 = 6.0;
+
+/// The app-wide slim scrollbar: one constant-width handle with rounded ends,
+/// a low-contrast gutter, and a handle that only brightens on hover or drag —
+/// it never widens, so `floating_width` is pinned to `bar_width`.
+pub fn slim_scroll_style() -> egui::style::ScrollStyle {
+    let mut scroll = egui::style::ScrollStyle::thin();
+    scroll.floating = true;
+    scroll.bar_width = SLIM_SCROLL_WIDTH;
+    scroll.floating_width = SLIM_SCROLL_WIDTH;
+    scroll.floating_allocated_width = SLIM_SCROLL_WIDTH;
+    scroll.bar_inner_margin = 2.0;
+    scroll.bar_outer_margin = 1.0;
+    scroll.handle_min_length = 24.0;
+    scroll.foreground_color = true;
+    scroll.dormant_background_opacity = 0.45;
+    scroll.active_background_opacity = 0.65;
+    scroll.interact_background_opacity = 0.85;
+    scroll.dormant_handle_opacity = 0.9;
+    scroll.active_handle_opacity = 1.0;
+    scroll.interact_handle_opacity = 1.0;
+    scroll
+}
+
 pub fn apply_style(ctx: &egui::Context, mono_size: f32, ui_scale: f32) {
     let t = active();
     let light = is_light();
@@ -801,10 +826,6 @@ pub fn apply_style(ctx: &egui::Context, mono_size: f32, ui_scale: f32) {
     v.widgets.active.bg_stroke = Stroke::new(1.0, t.accent);
     v.widgets.active.fg_stroke = Stroke::new(1.0, t.text);
 
-    style.spacing.scroll.bar_width = 4.0;
-    style.spacing.scroll.bar_inner_margin = 2.0;
-    style.spacing.scroll.handle_min_length = 24.0;
-    style.spacing.scroll.floating = false;
     v.widgets.open.bg_fill = t.surface_hi;
     v.widgets.open.weak_bg_fill = t.surface_hi;
     v.widgets.open.fg_stroke = Stroke::new(1.0, t.text);
@@ -812,12 +833,7 @@ pub fn apply_style(ctx: &egui::Context, mono_size: f32, ui_scale: f32) {
     style.spacing.item_spacing = egui::vec2(space::S, space::S);
     style.spacing.button_padding = egui::vec2(space::M, 5.0);
     style.spacing.interact_size.y = space::ROW;
-    style.spacing.scroll = egui::style::ScrollStyle::thin();
-    style.spacing.scroll.bar_width = 4.0;
-    style.spacing.scroll.bar_inner_margin = 2.0;
-    style.spacing.scroll.floating = false;
-    style.spacing.scroll.foreground_color = true;
-    style.spacing.scroll.bar_outer_margin = 2.0;
+    style.spacing.scroll = slim_scroll_style();
     style.spacing.menu_margin = egui::Margin::same(space::S as i8);
     style.spacing.window_margin = egui::Margin::same(space::L as i8);
     style.spacing.indent = space::L;

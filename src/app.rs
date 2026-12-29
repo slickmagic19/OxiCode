@@ -118,7 +118,7 @@ pub struct OxiApp {
     editor_anchor: Option<egui::Rect>,
     /// Diagnostic whose LSP quick fix was requested by "Fix this diagnostic".
     lsp_fix_problem: Option<crate::diagnostics::Diagnostic>,
-    settings_open: bool,
+    settings_tab: SettingsTabState,
     settings_page: settings_view::Page,
     /// The HTTP client, open over the editor area like Thunder Client's panel.
     api_open: bool,
@@ -335,6 +335,74 @@ impl NavHistory {
 struct SecondPane {
     open: Vec<OpenFile>,
     active: Option<usize>,
+}
+
+/// The Settings view is a virtual editor tab in the active pane's strip: it
+/// stays open beside the file tabs, can be activated and closed like one, and
+/// never enters the file list used by save/format/session code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettingsTabState {
+    /// The Settings tab is present at the end of the active pane's strip.
+    pub visible: bool,
+    /// The Settings tab is the selected tab; its content fills the editor area.
+    pub active: bool,
+}
+
+impl SettingsTabState {
+    /// Open the Settings tab, or activate it when it is already open.
+    pub fn open(&mut self) {
+        self.visible = true;
+        self.active = true;
+    }
+
+    /// Click the Settings tab in the strip.
+    pub fn activate(&mut self) {
+        if self.visible {
+            self.active = true;
+        }
+    }
+
+    /// Switch to a file tab, leaving the Settings tab open in the strip.
+    pub fn show_file(&mut self) {
+        self.active = false;
+    }
+
+    /// Close the Settings tab; the current file tab becomes active again.
+    pub fn close(&mut self) {
+        self.visible = false;
+        self.active = false;
+    }
+
+    /// Ctrl+W / Close Tab: close Settings when it is active and report it, so
+    /// the caller only falls through to closing a file when Settings is not.
+    pub fn close_if_active(&mut self) -> bool {
+        if self.active {
+            self.close();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ctrl+W / Close Tab: the file tab to close, if any. Closing an active
+    /// Settings tab consumes the shortcut; otherwise the active file tab does.
+    pub fn close_tab_shortcut(&mut self, active_file: Option<usize>) -> Option<usize> {
+        if self.close_if_active() {
+            None
+        } else {
+            active_file
+        }
+    }
+
+    /// Keep the tab coherent after tabs are closed: it cannot be active when
+    /// absent, and it is the only tab left when no files remain.
+    pub fn sync(&mut self, file_tabs: usize) {
+        if !self.visible {
+            self.active = false;
+        } else if file_tabs == 0 {
+            self.active = true;
+        }
+    }
 }
 
 /// Workspace files offered by the Explorer's "Compare with…" picker.
@@ -1161,7 +1229,7 @@ impl OxiApp {
             ai_edit_idx: None,
             editor_anchor: None,
             lsp_fix_problem: None,
-            settings_open: false,
+            settings_tab: SettingsTabState::default(),
             api_open: false,
             api: crate::api::Api::new(crate::api::store_path(None)),
             problems: Vec::new(),
@@ -1858,7 +1926,7 @@ impl OxiApp {
         if !path.is_file() {
             let _ = crate::workspace_settings::write_settings_file(&path, &self.user_settings);
         }
-        self.settings_open = false;
+        self.settings_tab.show_file();
         self.open_file(path, None, None);
     }
 
@@ -1874,7 +1942,7 @@ impl OxiApp {
             self.toast(format!("Could not create workspace settings: {e}"), true);
             return;
         }
-        self.settings_open = false;
+        self.settings_tab.show_file();
         self.open_file(path, None, None);
     }
 
@@ -2328,6 +2396,27 @@ _Exported from OxiCode_
         }
     }
 
+    /// Drop queued red sign-in failure toasts from the current attempt.
+    fn drop_signin_failure_toasts(&mut self) {
+        self.toasts
+            .retain(|t| !(t.error && t.text.starts_with("Sign-in failed")));
+    }
+
+    /// An account status check reported signed in by another path (profile
+    /// refresh, kernel ready): clear stale sign-in error state and close the
+    /// card instead of leaving a failure on screen.
+    fn clear_stale_signin_error(&mut self) {
+        let had_failure = self.agent.signin.has_failed();
+        let was_waiting = self.agent.signin.is_waiting();
+        self.agent.signin.confirm_signed_in();
+        if had_failure {
+            self.drop_signin_failure_toasts();
+        }
+        if was_waiting {
+            self.toast("Signed in to Kilo Code", false);
+        }
+    }
+
     fn workspace_name(&self) -> String {
         self.workspace
             .as_ref()
@@ -2757,9 +2846,9 @@ _Exported from OxiCode_
         col: Option<usize>,
         preview: bool,
     ) {
-        // Settings has no tab of its own yet, so opening a file leaves it the
-        // way switching to a file tab leaves the settings tab in VS Code.
-        self.settings_open = false;
+        // Opening a file switches to its tab; the Settings tab stays open in
+        // the strip, the way VS Code keeps it beside file tabs.
+        self.settings_tab.show_file();
         self.api_open = false;
         let preview = preview && self.settings.preview_tabs;
         if let Some(idx) = self
@@ -3368,6 +3457,7 @@ _Exported from OxiCode_
     /// Pinned tabs survive unless closed explicitly; the rest go onto the
     /// reopen stack left-most last, so Ctrl+Shift+T brings them back in order.
     fn close_all_tabs(&mut self) {
+        self.settings_tab.close();
         if self
             .open
             .iter()
@@ -3424,6 +3514,7 @@ _Exported from OxiCode_
         if keep >= self.open.len() {
             return;
         }
+        self.settings_tab.close();
         let keep_path = self.open[keep].buffer.path.clone();
         let mut i = self.open.len();
         while i > 0 {
@@ -3467,6 +3558,9 @@ _Exported from OxiCode_
     }
 
     fn save_active(&mut self) {
+        if self.settings_tab.active {
+            return;
+        }
         if let Some(idx) = self.active {
             self.save_tab(idx);
         }
@@ -3923,6 +4017,9 @@ _Exported from OxiCode_
                                 names.into_iter().next()
                             };
                         }
+                        if self.agent.profile.is_some() {
+                            self.clear_stale_signin_error();
+                        }
                     }
                 }
                 Ev::Connected(ok) => self.agent.connected = ok,
@@ -3942,6 +4039,7 @@ _Exported from OxiCode_
                             | crate::agent::types::SignInPhase::Failed
                             | crate::agent::types::SignInPhase::TimedOut
                     );
+                    self.drop_signin_failure_toasts();
                     self.agent.signin.succeed();
                     self.agent.signout_error = None;
                     if was_open {
@@ -3950,22 +4048,38 @@ _Exported from OxiCode_
                     self.agent_cmd.send(Cmd::Refresh);
                 }
                 Ev::Profile(profile) => {
+                    let signed_in = profile.is_some();
                     self.agent.profile = profile;
+                    if signed_in {
+                        self.agent.signout_error = None;
+                        self.agent.signout_pending = false;
+                        self.clear_stale_signin_error();
+                    }
                 }
                 Ev::SignInFailed(text) => {
-                    let duplicate = self.agent.signin.error.as_deref() == Some(text.as_str());
-                    self.agent.signin.fail(text.clone());
                     self.agent.installing = false;
-                    if !duplicate {
-                        self.toast(text, true);
+                    if self.agent.profile.is_some() {
+                        self.clear_stale_signin_error();
+                        self.agent_cmd.send(Cmd::Refresh);
+                    } else {
+                        let duplicate = self.agent.signin.error.as_deref() == Some(text.as_str());
+                        self.agent.signin.fail(text.clone());
+                        if !duplicate {
+                            self.toast(text, true);
+                        }
+                        self.agent_open = true;
                     }
-                    self.agent_open = true;
                 }
                 Ev::SignInTimedOut(text) => {
-                    self.agent.signin.timeout(text.clone());
                     self.agent.installing = false;
-                    self.toast(text, true);
-                    self.agent_open = true;
+                    if self.agent.profile.is_some() {
+                        self.clear_stale_signin_error();
+                        self.agent_cmd.send(Cmd::Refresh);
+                    } else {
+                        self.agent.signin.timeout(text.clone());
+                        self.toast(text, true);
+                        self.agent_open = true;
+                    }
                 }
                 Ev::SignedOut => {
                     self.agent.profile = None;
@@ -4741,7 +4855,7 @@ _Exported from OxiCode_
                     self.agent.error = None;
                     self.agent.run_error = None;
                 }
-                AgentAction::OpenSettings => self.settings_open = true,
+                AgentAction::OpenSettings => self.settings_tab.open(),
                 AgentAction::Suggest(text) => {
                     self.agent_ui.composer = text;
                     self.agent_ui.focus_composer = true;
@@ -4992,6 +5106,7 @@ _Exported from OxiCode_
             .iter()
             .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
         {
+            self.settings_tab.show_file();
             self.active = Some(i);
             self.want_editor_focus = true;
         } else if self.second.as_ref().is_some_and(|p| {
@@ -5005,6 +5120,7 @@ _Exported from OxiCode_
                 .iter()
                 .position(|f| f.buffer.path.as_deref() == Some(path.as_path()))
             {
+                self.settings_tab.show_file();
                 self.active = Some(i);
                 self.want_editor_focus = true;
             }
@@ -5318,7 +5434,7 @@ _Exported from OxiCode_
             self.agent_open = !self.agent_open;
         }
         if hit("settings") {
-            self.settings_open = true;
+            self.settings_tab.open();
         }
         if consume("word_wrap") {
             self.toggle_word_wrap();
@@ -5326,8 +5442,8 @@ _Exported from OxiCode_
         if consume("toggle_minimap") {
             self.toggle_minimap();
         }
-        if hit("close_tab") && self.active.is_some() {
-            if let Some(idx) = self.active {
+        if hit("close_tab") {
+            if let Some(idx) = self.settings_tab.close_tab_shortcut(self.active) {
                 self.request_close(idx);
             }
         }
@@ -5338,15 +5454,11 @@ _Exported from OxiCode_
             self.agent_open = true;
             self.agent_cmd.send(Cmd::NewSession);
         }
-        if cmd && pressed(egui::Key::PageDown) && self.open.len() > 1 {
-            if let Some(idx) = self.active {
-                self.active = Some((idx + 1) % self.open.len());
-            }
+        if cmd && pressed(egui::Key::PageDown) {
+            self.cycle_editor_tab(1);
         }
-        if cmd && pressed(egui::Key::PageUp) && self.open.len() > 1 {
-            if let Some(idx) = self.active {
-                self.active = Some((idx + self.open.len() - 1) % self.open.len());
-            }
+        if cmd && pressed(egui::Key::PageUp) {
+            self.cycle_editor_tab(-1);
         }
     }
 
@@ -5951,7 +6063,7 @@ _Exported from OxiCode_
                     ui.close();
                 }
                 if crate::ui::menu_item(ui, theme, "About OxiCode", "", true) {
-                    self.settings_open = true;
+                    self.settings_tab.open();
                     self.settings_page = settings_view::Page::Application;
                     ui.close();
                 }
@@ -6204,6 +6316,9 @@ _Exported from OxiCode_
 
     /// Shift+Alt+F: format the focused buffer in place.
     fn format_active(&mut self) {
+        if self.settings_tab.active {
+            return;
+        }
         let Some(idx) = self.active else {
             return;
         };
@@ -6222,6 +6337,9 @@ _Exported from OxiCode_
 
     /// Format only the lines the selection touches, leaving the rest alone.
     fn format_selection(&mut self) {
+        if self.settings_tab.active {
+            return;
+        }
         let Some(idx) = self.active else {
             return;
         };
@@ -6545,26 +6663,12 @@ _Exported from OxiCode_
                 }
             }
             C::SplitEditor => self.toggle_split(),
-            C::GoToNextEditor => {
-                if self.open.len() > 1 {
-                    if let Some(idx) = self.active {
-                        self.active = Some((idx + 1) % self.open.len());
-                    }
-                }
-            }
-            C::GoToPreviousEditor => {
-                if self.open.len() > 1 {
-                    if let Some(idx) = self.active {
-                        self.active = Some((idx + self.open.len() - 1) % self.open.len());
-                    }
-                }
-            }
+            C::GoToNextEditor => self.cycle_editor_tab(1),
+            C::GoToPreviousEditor => self.cycle_editor_tab(-1),
             C::CloseTab => {
                 // Settings is a tab of its own: close it before the files
                 // underneath, the way VS Code does.
-                if self.settings_open {
-                    self.settings_open = false;
-                } else if let Some(idx) = self.active {
+                if let Some(idx) = self.settings_tab.close_tab_shortcut(self.active) {
                     self.request_close(idx);
                 }
             }
@@ -6671,7 +6775,7 @@ _Exported from OxiCode_
                     false,
                 );
             }
-            C::Settings => self.settings_open = !self.settings_open,
+            C::Settings => self.settings_tab.open(),
             C::SettingsJson => self.open_settings_json(),
             C::WorkspaceSettingsJson => self.open_workspace_settings_json(),
             C::OpenTrash => self.trash.open(),
@@ -7034,7 +7138,7 @@ _Exported from OxiCode_
         );
 
         if settings_resp.clicked() {
-            self.settings_open = true;
+            self.settings_tab.open();
         }
         if agent_resp.clicked() {
             self.agent_open = !self.agent_open;
@@ -7659,7 +7763,7 @@ _Exported from OxiCode_
                     let mut split = false;
                     let mut tab_rects: Vec<egui::Rect> = Vec::with_capacity(self.open.len());
                     for (idx, file) in self.open.iter().enumerate() {
-                        let active = self.active == Some(idx);
+                        let active = !self.settings_tab.active && self.active == Some(idx);
                         let name = file
                             .buffer
                             .path
@@ -7782,9 +7886,67 @@ _Exported from OxiCode_
                             if ui.input(|i| i.modifiers.command) && self.second.is_some() {
                                 move_other = Some(idx);
                             } else {
+                                self.settings_tab.show_file();
                                 self.active = Some(idx);
                                 self.want_editor_focus = true;
                             }
+                        }
+                    }
+                    if self.settings_tab.visible {
+                        let active = self.settings_tab.active;
+                        let idx = self.open.len();
+                        let width = editor_view::settings_tab_width();
+                        let (rect, resp) = ui
+                            .allocate_exact_size(vec2(width, space::TAB), Sense::click_and_drag());
+                        let mut close_settings = false;
+                        if resp.middle_clicked() {
+                            close_settings = true;
+                        }
+                        let resp = resp.on_hover_text("Settings");
+                        resp.context_menu(|ui| {
+                            if ui.button("Close").clicked() {
+                                close_settings = true;
+                                ui.close();
+                            }
+                        });
+                        if active {
+                            ui.painter().rect_filled(rect, 0.0, theme::active().bg);
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    rect.min,
+                                    pos2(rect.right(), rect.top() + 2.0),
+                                ),
+                                0.0,
+                                theme::active().accent,
+                            );
+                        } else if resp.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, 0.0, Color32::from_white_alpha(4));
+                        }
+                        if !active {
+                            ui.painter().line_segment(
+                                [
+                                    pos2(rect.right() - 0.5, rect.top() + 9.0),
+                                    pos2(rect.right() - 0.5, rect.bottom() - 9.0),
+                                ],
+                                Stroke::new(1.0, theme::active().border_soft),
+                            );
+                        }
+                        editor_view::paint_settings_tab(ui, rect, active);
+                        let close_rect = egui::Rect::from_center_size(
+                            pos2(rect.right() - 16.0, rect.center().y),
+                            vec2(18.0, 18.0),
+                        );
+                        if tab_close_control(ui, idx, close_rect, false) {
+                            close_settings = true;
+                        }
+                        if resp.clicked() {
+                            self.settings_tab.activate();
+                            self.want_editor_focus = false;
+                            self.shown_tab = None;
+                        }
+                        if close_settings {
+                            self.settings_tab.close();
                         }
                     }
                     // Finish a tab drag: drop it into the slot under the pointer,
@@ -7898,13 +8060,10 @@ _Exported from OxiCode_
             }
             return;
         }
-        if self.settings_open {
-            self.settings_surface(ui);
-            return;
-        }
         self.collapse_empty_panes();
+        self.settings_tab.sync(self.open.len());
         let second_empty = self.second.as_ref().is_none_or(|p| p.open.is_empty());
-        if self.open.is_empty() && second_empty {
+        if self.open.is_empty() && second_empty && !self.settings_tab.visible {
             return;
         }
 
@@ -7924,11 +8083,14 @@ _Exported from OxiCode_
         self.editor_pane(ui, if focus_left { left } else { right }, true);
         // The unfocused pane renders through the same code by swapping state in
         // and out, so every tab and editor action works on it unchanged.
+        let saved_settings = self.settings_tab;
+        self.settings_tab = SettingsTabState::default();
         std::mem::swap(&mut self.open, &mut other.open);
         std::mem::swap(&mut self.active, &mut other.active);
         self.editor_pane(ui, if focus_left { right } else { left }, false);
         std::mem::swap(&mut self.open, &mut other.open);
         std::mem::swap(&mut self.active, &mut other.active);
+        self.settings_tab = saved_settings;
         self.second = Some(other);
         self.split_divider(ui, divider, below, rect);
         if std::mem::take(&mut self.want_second_focus) {
@@ -7983,7 +8145,7 @@ _Exported from OxiCode_
                 .layout(Layout::top_down(Align::Min)),
         );
         let ui = &mut pane_ui;
-        if self.open.is_empty() {
+        if self.open.is_empty() && !self.settings_tab.active {
             ui.painter().rect_filled(rect, 0.0, theme::active().panel);
             ui.add_space(space::XL);
             ui.vertical_centered(|ui| {
@@ -8013,6 +8175,10 @@ _Exported from OxiCode_
             self.tab_strip(ui, rect);
             crate::ui::hline(ui, theme::active());
             ui.spacing_mut().item_spacing.y = gap;
+            if self.settings_tab.active {
+                self.settings_surface(ui);
+                return;
+            }
             let Some(idx) = self.active else { return };
             if idx >= self.open.len() {
                 return;
@@ -9889,6 +10055,31 @@ _Exported from OxiCode_
         (line, col)
     }
 
+    /// Ctrl+PageDown / Go to Next Editor: walk the strip including the
+    /// virtual Settings tab when it is open.
+    fn cycle_editor_tab(&mut self, step: isize) {
+        let files = self.open.len();
+        let total = files + usize::from(self.settings_tab.visible);
+        if total <= 1 {
+            return;
+        }
+        let cur = if self.settings_tab.active {
+            files
+        } else {
+            self.active.unwrap_or(0)
+        };
+        let next = (cur as isize + step).rem_euclid(total as isize) as usize;
+        if next == files && self.settings_tab.visible {
+            self.settings_tab.activate();
+            self.shown_tab = None;
+            self.want_editor_focus = false;
+        } else if next < files {
+            self.settings_tab.show_file();
+            self.active = Some(next);
+            self.want_editor_focus = true;
+        }
+    }
+
     fn active_file_path(&self) -> Option<PathBuf> {
         self.active
             .and_then(|idx| self.open.get(idx))
@@ -11198,7 +11389,7 @@ _Exported from OxiCode_
             ui.ctx(),
             crate::workspace_settings::override_count(&self.workspace_settings),
         );
-        let action = settings_view::show(
+        let action = settings_view::show_tab(
             ui,
             &mut shown,
             settings_view::View {
@@ -11330,7 +11521,7 @@ _Exported from OxiCode_
                 self.agent.signout_error = None;
                 self.agent.signout_pending = false;
                 self.agent_cmd.send(Cmd::SignIn);
-                self.settings_open = false;
+                self.settings_tab.close();
                 self.agent_open = true;
             }
             if action.sign_out {
@@ -11353,14 +11544,14 @@ _Exported from OxiCode_
             }
             if action.add_model {
                 self.open_add_model(false);
-                self.settings_open = false;
+                self.settings_tab.close();
             }
             if action.add_provider {
                 self.open_add_model(true);
-                self.settings_open = false;
+                self.settings_tab.close();
             }
             if action.close {
-                self.settings_open = false;
+                self.settings_tab.close();
             }
         }
     }
