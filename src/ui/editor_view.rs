@@ -601,6 +601,8 @@ pub struct ViewState {
     pub minimap: crate::ui::minimap::MinimapCache,
     /// Pointer offset inside the minimap slider while it is being dragged.
     minimap_grab: Option<f32>,
+    /// Where the pointer last settled on the minimap and when (hover delay).
+    minimap_hover: Option<(egui::Pos2, f64)>,
     /// Working-tree diff lines shown as green/amber inline change markers.
     pub inline_marks: Vec<crate::git::LineMark>,
     /// Insert matching brackets and quotes as the person types.
@@ -654,6 +656,7 @@ impl Default for ViewState {
             snippet_picker: None,
             minimap: crate::ui::minimap::MinimapCache::default(),
             minimap_grab: None,
+            minimap_hover: None,
             inline_marks: Vec::new(),
             auto_close: true,
         }
@@ -2069,6 +2072,32 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             } else {
                 resp.hover_pos().filter(|p| minimap_rect.contains(*p))
             };
+            let preview = match hover {
+                Some(p) => {
+                    let settled = match view.minimap_hover {
+                        Some((last, since))
+                            if last.distance(p) <= crate::ui::minimap::HOVER_SLOP =>
+                        {
+                            (last, since)
+                        }
+                        _ => (p, now),
+                    };
+                    view.minimap_hover = Some(settled);
+                    let waited = now - settled.1;
+                    if waited >= crate::ui::minimap::HOVER_DELAY {
+                        true
+                    } else {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+                            crate::ui::minimap::HOVER_DELAY - waited,
+                        ));
+                        false
+                    }
+                }
+                None => {
+                    view.minimap_hover = None;
+                    false
+                }
+            };
             crate::ui::minimap::paint(
                 ui,
                 minimap_rect,
@@ -2079,6 +2108,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 content_h,
                 view_h,
                 hover,
+                preview,
             );
         }
         view.wrap_layout = wrap;
