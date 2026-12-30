@@ -18,6 +18,7 @@ pub mod preview_view;
 pub mod problems_view;
 pub mod settings_view;
 pub mod sidebar;
+pub mod statusbar;
 pub mod task_palette;
 pub mod terminal_view;
 pub mod tests_view;

@@ -12,6 +12,7 @@ use crate::ui::explorer::{
 };
 use crate::ui::palette::{self, PaletteAction, PaletteMode, PaletteState};
 use crate::ui::settings_view;
+use crate::ui::statusbar;
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Order, RichText,
     Sense, Stroke, Ui, Vec2, ViewportCommand,
@@ -8868,333 +8869,245 @@ _Exported from OxiCode_
     }
 
     fn statusbar(&mut self, ui: &mut Ui) {
-        let mut sign_in = false;
-        let mut start_update = false;
-        let mut toggle_eol = false;
         self.refresh_blame();
-        ui.horizontal_centered(|ui| {
-            ui.add_space(space::L);
-            let mut shown_path = false;
-            if let Some(idx) = self.active {
-                if let Some(file) = self.open.get(idx) {
-                    let rel = file
-                        .buffer
-                        .path
-                        .as_ref()
-                        .map(|p| crate::util::display_path(p, self.workspace.as_deref()))
-                        .unwrap_or_default();
-                    let label = ui.add(
-                        egui::Label::new(
-                            RichText::new(rel)
-                                .size(11.0)
-                                .color(theme::active().text_dim),
-                        )
-                        .truncate(),
-                    );
-                    let _ = label;
-                    if file.buffer.dirty {
-                        ui.label(RichText::new("●").size(9.0).color(theme::active().accent));
-                    }
-                    if let Some(blame) = &self.blame {
-                        ui.add_space(space::M);
-                        editor_view::blame_label(ui, blame, theme::active());
-                    }
-                    shown_path = true;
+        let t = theme::active();
+        let mut model = statusbar::Model::default();
 
-                    let image_dims = file.image.as_ref().map(|i| i.dimensions());
-                    let sel = file.buffer.selection().map(|(s, e)| {
-                        let mut count = 0usize;
-                        for line in s.line..=e.line {
-                            let len = file.buffer.len_of_line(line);
-                            let from = if line == s.line { s.col } else { 0 };
-                            let to = if line == e.line { e.col } else { len };
-                            count += to.saturating_sub(from);
-                            if line != e.line {
-                                count += 1;
-                            }
-                        }
-                        count
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(space::L);
-                        self.agent_badge(ui);
-                        sign_in |= self.account_badge(ui);
-                        start_update |= self.update_chip(ui);
-                        self.usage_badge(ui);
-                        ui.add_space(space::M);
-                        ui.label(
-                            RichText::new(
-                                image_dims
-                                    .clone()
-                                    .unwrap_or_else(|| file.buffer.position_label()),
-                            )
-                            .size(11.0)
-                            .color(theme::active().text_faint),
-                        );
-                        if let Some(n) = sel.filter(|n| *n > 0) {
-                            ui.label(
-                                RichText::new(format!("{n} selected"))
-                                    .size(11.0)
-                                    .color(theme::active().text_faint),
-                            );
-                        }
-                        if self.git.status.repo && !self.git.status.branch.is_empty() {
-                            ui.label(
-                                RichText::new(&self.git.status.branch)
-                                    .size(11.0)
-                                    .color(theme::active().text_faint),
-                            )
-                            .on_hover_text("Current Git branch");
-                        }
-                        if image_dims.is_none() {
-                            ui.label(
-                                RichText::new(file.buffer.encoding_label())
-                                    .size(11.0)
-                                    .color(theme::active().text_faint),
-                            );
-                            let eol = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(file.buffer.eol_label())
-                                            .size(11.0)
-                                            .color(theme::active().text_faint),
-                                    )
-                                    .sense(egui::Sense::click()),
-                                )
-                                .on_hover_text(
-                                    "Click to switch between LF and CRLF (applied on save)",
-                                );
-                            if eol.clicked() {
-                                toggle_eol = true;
-                            }
-                        }
-                        ui.label(
-                            RichText::new(if image_dims.is_some() {
-                                "Image"
-                            } else {
-                                file.buffer.lang.label()
-                            })
-                            .size(11.0)
-                            .color(theme::active().text_faint),
-                        );
-                    });
+        if let Some(idx) = self.active {
+            if let Some(file) = self.open.get(idx) {
+                let rel = file
+                    .buffer
+                    .path
+                    .as_ref()
+                    .map(|p| crate::util::display_path(p, self.workspace.as_deref()))
+                    .unwrap_or_default();
+                model
+                    .left
+                    .push(statusbar::Item::new(rel, t.text_dim).shrink().priority(9));
+                if file.buffer.dirty {
+                    model
+                        .left
+                        .push(statusbar::Item::new("", t.accent).dot(t.accent).priority(9));
                 }
-            }
-            ui.add_space(space::M);
-            if crate::ui::problems_view::badge(
-                ui,
-                &self.merged_problems(),
-                self.diag_running || self.lint_running,
-                theme::active(),
-            ) {
-                self.toggle_problems();
-            }
-            if !shown_path {
-                ui.label(
-                    RichText::new("Ready")
-                        .size(11.0)
-                        .color(theme::active().text_faint),
-                );
-                if self.git.status.repo && !self.git.status.branch.is_empty() {
-                    ui.add_space(space::S);
-                    ui.label(
-                        RichText::new(&self.git.status.branch)
-                            .size(11.0)
-                            .color(theme::active().text_faint),
-                    )
-                    .on_hover_text("Current Git branch");
+                if let Some(blame) = &self.blame {
+                    model.left.push(
+                        statusbar::Item::new(blame.summary(), t.text_faint)
+                            .tooltip(blame.tooltip())
+                            .shrink()
+                            .priority(3),
+                    );
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(space::L);
-                    self.agent_badge(ui);
-                    sign_in |= self.account_badge(ui);
-                    start_update |= self.update_chip(ui);
+
+                let image_dims = file.image.as_ref().map(|i| i.dimensions());
+                let sel = file.buffer.selection().map(|(s, e)| {
+                    let mut count = 0usize;
+                    for line in s.line..=e.line {
+                        let len = file.buffer.len_of_line(line);
+                        let from = if line == s.line { s.col } else { 0 };
+                        let to = if line == e.line { e.col } else { len };
+                        count += to.saturating_sub(from);
+                        if line != e.line {
+                            count += 1;
+                        }
+                    }
+                    count
                 });
+
+                model.right.push(
+                    statusbar::Item::new(
+                        if image_dims.is_some() {
+                            "Image".to_string()
+                        } else {
+                            file.buffer.lang.label().to_string()
+                        },
+                        t.text_faint,
+                    )
+                    .priority(7),
+                );
+                if image_dims.is_none() {
+                    model.right.push(
+                        statusbar::Item::new(file.buffer.eol_label(), t.text_faint)
+                            .tooltip("Click to switch between LF and CRLF (applied on save)")
+                            .action(statusbar::Action::ToggleEol)
+                            .priority(6),
+                    );
+                    model.right.push(
+                        statusbar::Item::new(file.buffer.encoding_label(), t.text_faint)
+                            .priority(6),
+                    );
+                }
+                if self.git.status.repo && !self.git.status.branch.is_empty() {
+                    model.right.push(
+                        statusbar::Item::new(self.git.status.branch.clone(), t.text_faint)
+                            .tooltip("Current Git branch")
+                            .shrink()
+                            .max_width(180.0)
+                            .priority(6),
+                    );
+                }
+                if let Some(n) = sel.filter(|n| *n > 0) {
+                    model.right.push(
+                        statusbar::Item::new(format!("{n} selected"), t.text_faint).priority(6),
+                    );
+                }
+                model.right.push(
+                    statusbar::Item::new(
+                        image_dims.unwrap_or_else(|| file.buffer.position_label()),
+                        t.text_faint,
+                    )
+                    .priority(8),
+                );
+                if let Some(item) = self.usage_item() {
+                    model.right.push(item);
+                }
             }
-        });
-        if start_update {
-            // A click has to land the new build in this session, not the next
-            // launch: the poll loop installs and closes once it is staged.
-            self.updater.start();
-            ui.ctx().request_repaint();
+        } else {
+            model
+                .left
+                .push(statusbar::Item::new("Ready", t.text_faint).priority(9));
+            if self.git.status.repo && !self.git.status.branch.is_empty() {
+                model.left.push(
+                    statusbar::Item::new(self.git.status.branch.clone(), t.text_faint)
+                        .tooltip("Current Git branch")
+                        .shrink()
+                        .max_width(180.0)
+                        .priority(6),
+                );
+            }
         }
-        if sign_in {
-            self.agent_open = true;
-            self.agent.signin.begin();
-            self.agent_ui.stick_bottom = true;
-            self.agent.signout_error = None;
-            self.agent_cmd.send(Cmd::SignIn);
+
+        model.left.push(self.problems_item());
+        if let Some(item) = self.update_item() {
+            model.right.push(item);
         }
-        if toggle_eol {
-            if let Some(idx) = self.active {
-                if let Some(file) = self.open.get_mut(idx) {
-                    file.buffer.toggle_eol();
+        model.right.push(self.account_item());
+        model.right.push(self.agent_item());
+
+        let out = statusbar::show(ui, &model, t);
+        for action in out.clicked {
+            match action {
+                statusbar::Action::ToggleProblems => self.toggle_problems(),
+                statusbar::Action::ToggleEol => {
+                    if let Some(idx) = self.active {
+                        if let Some(file) = self.open.get_mut(idx) {
+                            file.buffer.toggle_eol();
+                        }
+                    }
+                }
+                statusbar::Action::StartUpdate => {
+                    // A click has to land the new build in this session, not the next
+                    // launch: the poll loop installs and closes once it is staged.
+                    self.updater.start();
+                    ui.ctx().request_repaint();
+                }
+                statusbar::Action::SignIn => {
+                    self.agent_open = true;
+                    self.agent.signin.begin();
+                    self.agent_ui.stick_bottom = true;
+                    self.agent.signout_error = None;
+                    self.agent_cmd.send(Cmd::SignIn);
                 }
             }
         }
     }
 
+    fn problems_item(&self) -> statusbar::Item {
+        let t = theme::active();
+        let problems = self.merged_problems();
+        let errors = problems.iter().filter(|p| p.is_error()).count();
+        let warnings = problems.len() - errors;
+        let text = if self.diag_running || self.lint_running {
+            "checking…".to_string()
+        } else if errors == 0 && warnings == 0 {
+            "0 problems".to_string()
+        } else if errors == 0 {
+            format!("{warnings} warnings")
+        } else {
+            format!("{errors} errors")
+        };
+        let color = if errors > 0 {
+            t.red
+        } else if warnings > 0 {
+            t.yellow
+        } else {
+            t.text_dim
+        };
+        statusbar::Item::new(text, color)
+            .icon(Icon::Warning, color)
+            .action(statusbar::Action::ToggleProblems)
+            .priority(8)
+    }
+
     /// Who is signed in, at the foot of the window beside the agent state.
-    /// Returns `true` when the signed-out chip was clicked.
-    fn account_badge(&self, ui: &mut Ui) -> bool {
+    fn account_item(&self) -> statusbar::Item {
         let t = theme::active();
         let Some(profile) = self.agent.profile.as_ref() else {
-            let (rect, resp) = ui.allocate_exact_size(vec2(66.0, 19.0), egui::Sense::click());
-            let hot = resp.hovered();
-            ui.painter().rect(
-                rect,
-                egui::CornerRadius::same(5),
-                if hot {
-                    t.accent_soft
-                } else {
-                    egui::Color32::TRANSPARENT
-                },
-                egui::Stroke::new(1.0, if hot { t.accent_line } else { t.border }),
-                egui::StrokeKind::Inside,
-            );
-            icons::paint(
-                ui.painter(),
-                egui::Rect::from_center_size(
-                    pos2(rect.left() + 12.0, rect.center().y),
-                    vec2(11.0, 11.0),
-                ),
-                Icon::SignIn,
-                t.accent_text,
-                1.1,
-            );
-            ui.painter().text(
-                pos2(rect.left() + 22.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                "Sign in",
-                theme::ui_font(11.0),
-                t.accent_text,
-            );
-            if hot {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            return resp
-                .on_hover_text(
-                    RichText::new("Sign in to Kilo Code")
-                        .size(11.0)
-                        .color(t.text_dim),
-                )
-                .clicked();
+            return statusbar::Item::new("Sign in", t.accent_text)
+                .icon(Icon::SignIn, t.accent_text)
+                .chip(statusbar::Chip::Outline {
+                    border: t.border,
+                    hover_fill: t.accent_soft,
+                })
+                .tooltip("Sign in to Kilo Code")
+                .action(statusbar::Action::SignIn)
+                .priority(7);
         };
         let name = if profile.name.is_empty() {
             profile.email.clone()
         } else {
             profile.name.clone()
         };
-        let galley = ui
-            .painter()
-            .layout_no_wrap(name.clone(), theme::ui_font(11.0), t.text_faint);
-        let width = galley.size().x.min(120.0) + 26.0;
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, 19.0), egui::Sense::hover());
-        icons::paint(
-            ui.painter(),
-            egui::Rect::from_center_size(
-                pos2(rect.left() + 6.0, rect.center().y),
-                vec2(11.0, 11.0),
-            ),
-            Icon::User,
-            t.text_faint,
-            1.1,
-        );
-        ui.painter().text(
-            pos2(rect.left() + 15.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            design::ellipsize(&name, width - 20.0, 5.6),
-            theme::ui_font(11.0),
-            t.text_faint,
-        );
-        let _ = resp.on_hover_text(
-            RichText::new(format!("Signed in as {} · {}", name, profile.email))
-                .size(11.0)
-                .color(t.text_dim),
-        );
-        false
+        statusbar::Item::new(name.clone(), t.text_faint)
+            .icon(Icon::User, t.text_faint)
+            .shrink()
+            .max_width(120.0)
+            .tooltip(format!("Signed in as {} · {}", name, profile.email))
+            .priority(7)
     }
 
     /// The update chip at the foot of the window. One click downloads the new
     /// build, swaps it in and restarts this editor; while that runs the chip
     /// turns into a progress bar so the wait is visible from anywhere.
-    fn update_chip(&self, ui: &mut Ui) -> bool {
+    fn update_item(&self) -> Option<statusbar::Item> {
         let t = theme::active();
-        let Some(chip) = crate::ui::update_chip(&self.updater, t) else {
-            return false;
-        };
-        ui.add_space(space::M);
-        let font = theme::ui_medium(10.5);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(chip.label.clone(), font.clone(), t.text);
-        let width = (galley.size().x + 24.0).max(84.0);
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, 19.0), Sense::click());
-        if chip.clickable && resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        let radius = egui::CornerRadius::same((rect.height() * 0.5) as u8);
-        match chip.fraction {
+        let chip = crate::ui::update_chip(&self.updater, t)?;
+        let item = match chip.fraction {
             Some(fraction) => {
-                crate::ui::progress_track(ui.painter(), rect, t, fraction, chip.color);
-                ui.painter()
-                    .galley(rect.center() - galley.size() * 0.5, galley, t.text);
+                statusbar::Item::new(chip.label.clone(), t.text).chip(statusbar::Chip::Progress {
+                    fraction,
+                    color: chip.color,
+                })
             }
-            None => {
-                let fill = if resp.hovered() {
-                    chip.color.gamma_multiply(1.18)
-                } else {
-                    chip.color
-                };
-                ui.painter().rect_filled(rect, radius, fill);
-                // The galley carries its own colour, so the label on the solid
-                // chip is laid out white rather than tinted like a link.
-                let white = ui.painter().layout_no_wrap(
-                    chip.label.clone(),
-                    font.clone(),
-                    egui::Color32::WHITE,
-                );
-                ui.painter().galley(
-                    rect.center() - white.size() * 0.5,
-                    white,
-                    egui::Color32::WHITE,
-                );
-            }
+            None => statusbar::Item::new(chip.label.clone(), Color32::WHITE)
+                .chip(statusbar::Chip::Solid(chip.color)),
         }
-        let resp = resp.on_hover_text(RichText::new(chip.tip).size(11.0).color(t.text_dim));
-        chip.clickable && resp.clicked()
+        .tooltip(chip.tip.clone())
+        .priority(8);
+        Some(if chip.clickable {
+            item.action(statusbar::Action::StartUpdate)
+        } else {
+            item
+        })
     }
 
-    fn usage_badge(&self, ui: &mut Ui) {
+    fn usage_item(&self) -> Option<statusbar::Item> {
         if !self.settings.show_usage || !self.agent.ready() {
-            return;
+            return None;
         }
         let usage = self.agent.usage();
         if usage.total() == 0 && usage.cost <= 0.0 {
-            return;
+            return None;
         }
         let tokens = if usage.total() >= 10_000 {
             format!("{:.1}k tok", usage.total() as f64 / 1000.0)
         } else {
             format!("{} tok", usage.total())
         };
-        ui.add_space(space::M);
-        let label = ui.add(
-            egui::Label::new(
-                RichText::new(tokens)
-                    .size(10.5)
-                    .color(theme::active().text_faint),
-            )
-            .truncate(),
-        );
-        if usage.cost > 0.0 {
-            ui.add_space(space::XS);
-            ui.label(
-                RichText::new(format!("${:.4}", usage.cost))
-                    .size(10.5)
-                    .color(theme::active().text_faint),
-            );
-        }
+        let text = if usage.cost > 0.0 {
+            format!("{tokens}  ${:.4}", usage.cost)
+        } else {
+            tokens
+        };
         let model = self
             .settings
             .model
@@ -9204,76 +9117,48 @@ _Exported from OxiCode_
         let window = context_window_for(&self.settings.model);
         let used = usage.total();
         let pct = (used as f32 / window as f32 * 100.0).clamp(0.0, 100.0);
-        let label = label.on_hover_ui(|ui| {
-            let t = theme::active();
-            ui.set_width(186.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("Context · {pct:.0}%"))
-                        .size(10.5)
-                        .color(t.text_faint),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} / {}",
-                            fmt_tokens(used as f64),
-                            fmt_tokens(window as f64)
-                        ))
-                        .size(10.5)
-                        .color(t.text_dim),
-                    );
-                });
-            });
-            let frac = (used as f32 / window as f32).clamp(0.0, 1.0);
-            let (rect, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 4.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(2), t.surface_hi);
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height())),
-                egui::CornerRadius::same(2),
-                if frac > 0.9 { t.red } else { t.accent },
-            );
-            ui.add_space(6.0);
-            row(ui, "Input", &fmt_tokens(usage.input as f64));
-            row(ui, "Output", &fmt_tokens(usage.output as f64));
-            row(ui, "Total", &fmt_tokens(used as f64));
-            row(
-                ui,
-                "Cost",
-                &if usage.cost > 0.0 {
-                    format!("${:.4}", usage.cost)
-                } else {
-                    "$0.00".to_string()
-                },
-            );
-            row(ui, "Model", &model);
-        });
-        let _ = label;
+        let hover = statusbar::UsageHover {
+            pct: format!("{pct:.0}%"),
+            window: format!(
+                "{} / {}",
+                fmt_tokens(used as f64),
+                fmt_tokens(window as f64)
+            ),
+            fraction: used as f32 / window as f32,
+            input: fmt_tokens(usage.input as f64),
+            output: fmt_tokens(usage.output as f64),
+            total: fmt_tokens(used as f64),
+            cost: if usage.cost > 0.0 {
+                format!("${:.4}", usage.cost)
+            } else {
+                "$0.00".to_string()
+            },
+            model,
+        };
+        Some(
+            statusbar::Item::new(text, theme::active().text_faint)
+                .usage_hover(hover)
+                .priority(5),
+        )
     }
 
-    fn agent_badge(&self, ui: &mut Ui) {
+    fn agent_item(&self) -> statusbar::Item {
+        let t = theme::active();
         let (color, text) = match &self.agent.status {
             crate::agent::AgentStatus::Ready { .. } => (
-                theme::active().accent,
+                t.accent,
                 if self.agent.is_busy() {
                     "Agent Working"
                 } else {
                     "Agent Ready"
                 },
             ),
-            crate::agent::AgentStatus::Starting => (theme::active().yellow, "Agent Starting"),
-            crate::agent::AgentStatus::Offline(_) => (theme::active().red, "Agent Offline"),
+            crate::agent::AgentStatus::Starting => (t.yellow, "Agent Starting"),
+            crate::agent::AgentStatus::Offline(_) => (t.red, "Agent Offline"),
         };
-        ui.label(
-            RichText::new(text)
-                .size(11.0)
-                .color(theme::active().text_faint),
-        );
-        let (rect, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-        ui.painter().circle_filled(rect.center(), 3.0, color);
+        statusbar::Item::new(text, t.text_faint)
+            .dot(color)
+            .priority(9)
     }
 
     fn agent_section(&mut self, ui: &mut Ui) {
@@ -12376,26 +12261,6 @@ fn context_window_for(model: &Option<crate::config::ModelChoice>) -> u64 {
     } else {
         131_072
     }
-}
-
-fn row(ui: &mut egui::Ui, key: &str, value: &str) {
-    let t = theme::active();
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 15.0), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.text(
-        egui::pos2(rect.left(), rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        key,
-        theme::ui_font(10.5),
-        t.text_faint,
-    );
-    painter.text(
-        egui::pos2(rect.right(), rect.center().y),
-        egui::Align2::RIGHT_CENTER,
-        crate::design::ellipsize(value, 118.0, 6.2),
-        theme::ui_font(10.5),
-        t.text_dim,
-    );
 }
 
 fn truncate_text(text: &mut String, max: usize) {
