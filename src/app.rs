@@ -116,6 +116,8 @@ pub struct OxiApp {
     agent: AgentData,
     agent_ui: AgentUi,
     agent_cmd: agent::WorkerHandle,
+    /// Last "Full auto approvals" value handed to the agent worker.
+    agent_full_auto: bool,
     /// Per-turn snapshots of files the agent changed, for "Revert this turn".
     checkpoints: crate::checkpoints::Checkpoints,
     agent_rx: Receiver<Ev>,
@@ -1138,6 +1140,8 @@ impl OxiApp {
         let (ev_tx, agent_rx) = channel();
         let notifier = crate::notify::Notifier::spawn();
         let agent_cmd = agent::spawn(ev_tx, notifier.sender());
+        let full_auto = settings.full_auto;
+        agent_cmd.send(Cmd::SetFullAuto(full_auto));
         let app_dir = settings.initial_folder().map(|p| p.display().to_string());
         let agent_store = {
             let mut store = crate::agent::sessions::SessionStore::load();
@@ -1222,6 +1226,7 @@ impl OxiApp {
                 ..AgentUi::new()
             },
             agent_cmd,
+            agent_full_auto: full_auto,
             agent_rx,
             checkpoints: crate::checkpoints::Checkpoints::new(),
             palette: PaletteState::default(),
@@ -2352,6 +2357,16 @@ _Exported from OxiCode_
             error: self.settings.sound_error.clone(),
             alert: self.settings.sound_alert.clone(),
         });
+    }
+
+    /// Keep the agent worker's Full auto flag in step with the live setting,
+    /// whether it was toggled from the command palette or the settings page.
+    fn sync_agent_full_auto(&mut self) {
+        if self.agent_full_auto != self.settings.full_auto {
+            self.agent_full_auto = self.settings.full_auto;
+            self.agent_cmd
+                .send(Cmd::SetFullAuto(self.settings.full_auto));
+        }
     }
 
     /// The volume each notification is played at, or the default 80 %.
@@ -6594,6 +6609,7 @@ _Exported from OxiCode_
             C::ToggleFullAuto => {
                 self.settings.full_auto = !self.settings.full_auto;
                 self.save_user_settings();
+                self.sync_agent_full_auto();
                 self.toast(
                     format!(
                         "Full auto approvals {}",
@@ -11132,6 +11148,7 @@ _Exported from OxiCode_
                 self.applied_font = self.settings.mono_size;
                 self.applied_scale = self.settings.ui_scale;
                 self.save_user_settings();
+                self.sync_agent_full_auto();
                 self.agent_cmd.send(Cmd::ConfigureOllama {
                     base_url: self.settings.ollama_base_url.clone(),
                 });
@@ -11497,6 +11514,7 @@ impl eframe::App for OxiApp {
         let ctx = ui.ctx().clone();
         self.window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.sync_notifications();
+        self.sync_agent_full_auto();
         if !self.fitted_window {
             if self.settings.maximized {
                 self.fitted_window = true;

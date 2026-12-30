@@ -52,6 +52,9 @@ pub enum Cmd {
     ConfigureOllama {
         base_url: String,
     },
+    /// Whether "Full auto approvals" is on, so permission cards that are
+    /// answered automatically do not fire a notification.
+    SetFullAuto(bool),
     Shutdown,
 }
 
@@ -449,6 +452,12 @@ struct Worker {
     ollama_next: u64,
     ollama_tx: Sender<OllamaReply>,
     ollama_rx: Receiver<OllamaReply>,
+    /// Mirrors the app's "Full auto approvals" setting; while on, permissions
+    /// are answered automatically and must not notify.
+    full_auto: bool,
+    /// Permission cards that already sent an approval notice, so repeated
+    /// updates for the same card do not stack notifications.
+    notified_permissions: std::cell::RefCell<std::collections::HashSet<String>>,
 }
 
 impl Worker {
@@ -495,6 +504,8 @@ impl Worker {
             ollama_next: 0,
             ollama_tx,
             ollama_rx,
+            full_auto: false,
+            notified_permissions: std::cell::RefCell::new(std::collections::HashSet::new()),
         }
     }
 
@@ -504,12 +515,22 @@ impl Worker {
     fn emit(&self, ev: Ev) {
         match &ev {
             Ev::Permission(card) => {
-                let what = if card.title.is_empty() {
-                    "Kilo needs your approval".to_string()
-                } else {
-                    format!("Kilo needs approval: {}", card.title)
-                };
-                let _ = self.notices.send(crate::notify::Notice::Approval(what));
+                if !self.full_auto
+                    && self
+                        .notified_permissions
+                        .borrow_mut()
+                        .insert(card.permission_id.clone())
+                {
+                    let what = if card.title.is_empty() {
+                        "Kilo needs your approval".to_string()
+                    } else {
+                        format!("Kilo needs approval: {}", card.title)
+                    };
+                    let _ = self.notices.send(crate::notify::Notice::Approval(what));
+                }
+            }
+            Ev::PermissionCleared { permission, .. } => {
+                self.notified_permissions.borrow_mut().remove(permission);
             }
             Ev::Busy { status, .. } => {
                 let was_busy = self.run_busy.get();
@@ -603,6 +624,7 @@ impl Worker {
             Cmd::ConfigureOllama { base_url } => {
                 self.ollama_base = normalize_base(&base_url);
             }
+            Cmd::SetFullAuto(on) => self.full_auto = on,
             Cmd::NewSession => self.new_session(),
             Cmd::SelectSession(id) => {
                 if self.is_local_session(&id) {
@@ -2505,12 +2527,12 @@ fn base64(bytes: &[u8]) -> String {
 mod tests {
     use super::{
         is_cli_help_line, is_signin_success, normalize_path, parse_device_login, read_signin_err,
-        read_signin_out, signin_error_reason, signin_finish, strip_ansi, Ev, RunPhase, RunVerdict,
-        SendRequest, SignInCapture, SignInFinish, TrackedRun, Worker, AUTO_RETRY_DELAY,
+        read_signin_out, signin_error_reason, signin_finish, strip_ansi, Cmd, Ev, RunPhase,
+        RunVerdict, SendRequest, SignInCapture, SignInFinish, TrackedRun, Worker, AUTO_RETRY_DELAY,
         SIGNIN_TIMEOUT,
     };
     use crate::agent::kilo::AccountCheck;
-    use crate::agent::types::{Message, MessageInfo, Part, ToolState};
+    use crate::agent::types::{Message, MessageInfo, Part, PendingPermission, ToolState};
     use crate::config::ModelChoice;
     use std::path::PathBuf;
     use std::sync::mpsc::channel;
@@ -2613,6 +2635,73 @@ mod tests {
         assert!(!events
             .iter()
             .any(|e| matches!(e, Ev::SignOutFailed(_) | Ev::Error(_))));
+    }
+
+    fn permission_card(id: &str, title: &str) -> PendingPermission {
+        PendingPermission {
+            session_id: "s1".into(),
+            permission_id: id.into(),
+            title: title.into(),
+            kind: "bash".into(),
+            target: "cargo test".into(),
+            detail: None,
+        }
+    }
+
+    fn approval_notices(rx: &std::sync::mpsc::Receiver<crate::notify::Notice>) -> usize {
+        rx.try_iter()
+            .filter(|n| matches!(n, crate::notify::Notice::Approval(_)))
+            .count()
+    }
+
+    #[test]
+    fn full_auto_suppresses_the_approval_notice() {
+        let (ev, _ev_rx) = channel::<Ev>();
+        let (notices, notice_rx) = channel::<crate::notify::Notice>();
+        let mut worker = Worker::new(ev, notices);
+        worker.handle(Cmd::SetFullAuto(true));
+        worker.emit(Ev::Permission(permission_card("p1", "bash: cargo test")));
+        assert_eq!(
+            approval_notices(&notice_rx),
+            0,
+            "auto-answered permission cards must not toast, sound or ping the window"
+        );
+        worker.emit(Ev::Permission(permission_card("p2", "edit: src/lib.rs")));
+        assert_eq!(approval_notices(&notice_rx), 0);
+    }
+
+    #[test]
+    fn approval_notice_fires_once_per_card_when_full_auto_is_off() {
+        let (ev, _ev_rx) = channel::<Ev>();
+        let (notices, notice_rx) = channel::<crate::notify::Notice>();
+        let mut worker = Worker::new(ev, notices);
+        worker.handle(Cmd::SetFullAuto(false));
+        worker.emit(Ev::Permission(permission_card("p1", "bash: cargo test")));
+        assert_eq!(approval_notices(&notice_rx), 1);
+        worker.emit(Ev::Permission(permission_card("p1", "bash: cargo test")));
+        assert_eq!(
+            approval_notices(&notice_rx),
+            0,
+            "a repeated update for the same permission card must not notify again"
+        );
+        worker.emit(Ev::Permission(permission_card("p2", "edit: src/lib.rs")));
+        assert_eq!(approval_notices(&notice_rx), 1);
+    }
+
+    #[test]
+    fn toggling_full_auto_at_runtime_takes_effect_on_the_next_permission() {
+        let (ev, _ev_rx) = channel::<Ev>();
+        let (notices, notice_rx) = channel::<crate::notify::Notice>();
+        let mut worker = Worker::new(ev, notices);
+        worker.handle(Cmd::SetFullAuto(true));
+        worker.emit(Ev::Permission(permission_card("p1", "bash: cargo test")));
+        assert_eq!(approval_notices(&notice_rx), 0);
+        worker.handle(Cmd::SetFullAuto(false));
+        worker.emit(Ev::Permission(permission_card("p2", "bash: cargo build")));
+        assert_eq!(approval_notices(&notice_rx), 1);
+        worker.handle(Cmd::SetFullAuto(true));
+        worker.emit(Ev::Permission(permission_card("p3", "bash: cargo clippy")));
+        assert_eq!(approval_notices(&notice_rx), 0);
     }
 
     #[test]
