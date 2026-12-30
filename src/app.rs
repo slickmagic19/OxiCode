@@ -39,6 +39,27 @@ struct TestTarget {
     line: Option<usize>,
 }
 
+/// Draw the Settings tab page into the region a pane has left after its tab
+/// strip and hairline. The page paints an opaque background across its own
+/// `max_rect`, so it must get a child UI bounded to the space under the strip;
+/// handing it the pane UI directly would bury the Settings tab and file tabs.
+pub fn settings_surface_in(
+    ui: &mut Ui,
+    settings: &mut Settings,
+    view: settings_view::View<'_>,
+    page: &mut settings_view::Page,
+    scope: &mut settings_view::Scope,
+) -> settings_view::SettingsAction {
+    let body = ui.available_rect_before_wrap();
+    let mut surface = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(body)
+            .id_salt("settings-surface")
+            .layout(Layout::top_down(Align::Min)),
+    );
+    settings_view::show_tab(&mut surface, settings, view, page, scope, theme::active())
+}
+
 pub struct OxiApp {
     /// The settings the app runs with: the user's file, overridden by the
     /// open folder's `.oxicode/settings.json`.
@@ -11242,7 +11263,7 @@ _Exported from OxiCode_
             ui.ctx(),
             crate::workspace_settings::override_count(&self.workspace_settings),
         );
-        let action = settings_view::show_tab(
+        let action = settings_surface_in(
             ui,
             &mut shown,
             settings_view::View {
@@ -11256,7 +11277,6 @@ _Exported from OxiCode_
             },
             &mut self.settings_page,
             &mut self.settings_scope,
-            theme::active(),
         );
         let changed = settings_diff(&before, &shown);
         if !changed.is_empty() {

@@ -460,3 +460,282 @@ fn save_png(path: &Path, width: usize, height: usize, rgba: &[u8]) {
     let mut writer = encoder.write_header().expect("png header");
     writer.write_image_data(rgba).expect("png data");
 }
+
+// ---- app pane: strip stays above the settings surface ----------------------
+
+fn text_rects(out: &FullOutput) -> Vec<(String, Rect)> {
+    fn walk(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            Shape::Text(t) => out.push((
+                t.galley.text().to_string(),
+                Rect::from_min_size(t.pos, t.galley.size()),
+            )),
+            Shape::Vec(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    for shape in &out.shapes {
+        walk(&shape.shape, &mut texts);
+    }
+    texts
+}
+
+/// Reproduce the app's editor pane: the strip is allocated on the pane UI,
+/// then the settings surface is handed the same pane UI the way
+/// `editor_pane` does. The surface must stay below the strip.
+fn draw_app_pane(
+    ui: &mut Ui,
+    size: Vec2,
+    files: &[(&str, &str)],
+    settings_open: bool,
+    settings_active: bool,
+) {
+    use egui::{Align, Layout, Sense};
+    let strip_h = 34.0;
+    let (strip_rect, _) = ui.allocate_exact_size(vec2(size.x, strip_h), Sense::hover());
+    let mut strip = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(strip_rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    oxicode::ui::hscroll(&mut strip, "tabs-test")
+        .auto_shrink([false, true])
+        .show(&mut strip, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (name, text) in files {
+                    let base = Path::new(name)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(name);
+                    let file = OpenFile::new(Buffer::from_text(
+                        Some(PathBuf::from(*name)),
+                        *text,
+                    ));
+                    let width = editor_view::tab_slot_width(&file, base);
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, strip_h), Sense::hover());
+                    let active = !settings_active;
+                    if active {
+                        ui.painter().rect_filled(rect, 0.0, DARK.bg);
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 2.0)),
+                            0.0,
+                            DARK.accent,
+                        );
+                    }
+                    editor_view::paint_tab(ui, rect, &file, active, base);
+                }
+                if settings_open {
+                    let width = editor_view::settings_tab_width();
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, strip_h), Sense::hover());
+                    if settings_active {
+                        ui.painter().rect_filled(rect, 0.0, DARK.bg);
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 2.0)),
+                            0.0,
+                            DARK.accent,
+                        );
+                    }
+                    editor_view::paint_settings_tab(ui, rect, settings_active);
+                }
+            });
+        });
+    ui.painter().line_segment(
+        [
+            pos2(strip_rect.left(), strip_rect.bottom()),
+            pos2(strip_rect.right(), strip_rect.bottom()),
+        ],
+        egui::Stroke::new(1.0, DARK.border_soft),
+    );
+
+    if settings_active {
+        let update = Updater::new();
+        let defaults = Settings::default();
+        let mut settings = Settings::default();
+        let mut page = Page::EditorFonts;
+        let mut scope = Scope::User;
+        let _ = oxicode::app::settings_surface_in(
+            ui,
+            &mut settings,
+            View {
+                status: &AgentStatus::Offline("Kilo Code CLI not found".into()),
+                has_workspace: false,
+                baseline: &defaults,
+                model_label: "kilo-auto/free",
+                usage: Default::default(),
+                profile: None,
+                update: &update,
+            },
+            &mut page,
+            &mut scope,
+        );
+    } else {
+        ui.painter().text(
+            pos2(16.0, strip_h + 20.0),
+            egui::Align2::LEFT_TOP,
+            "EDITOR CONTENT",
+            theme::ui_font(13.0),
+            DARK.text,
+        );
+    }
+}
+
+fn render_pane(
+    size: Vec2,
+    files: &[(&str, &str)],
+    settings_open: bool,
+    settings_active: bool,
+    label: &str,
+) -> (Context, FullOutput) {
+    let ctx = context();
+    let mut textures = TexMap::new();
+    let mut out: Option<FullOutput> = None;
+    for _ in 0..3 {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            focused: true,
+            ..Default::default()
+        };
+        let mut frame = ctx.run_ui(input, |ui| {
+            draw_app_pane(ui, size, files, settings_open, settings_active);
+        });
+        apply_deltas(&mut textures, &frame.textures_delta);
+        frame.textures_delta.clear();
+        out = Some(frame);
+    }
+    let out = out.expect("at least one frame");
+    let text = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let _ = text;
+    let prims = ctx.tessellate(out.shapes.clone(), 1.0);
+    let (w, h) = (size.x as usize, size.y as usize);
+    let mut buf = vec![0u8; w * h * 4];
+    for p in buf.chunks_exact_mut(4) {
+        p[0] = DARK.bg.r();
+        p[1] = DARK.bg.g();
+        p[2] = DARK.bg.b();
+        p[3] = 255;
+    }
+    for prim in &prims {
+        let Primitive::Mesh(mesh) = &prim.primitive else {
+            continue;
+        };
+        let Some(tex) = textures.get(&mesh.texture_id) else {
+            continue;
+        };
+        paint_mesh(&mut buf, w, h, mesh, prim.clip_rect, tex);
+    }
+    let path = render_dir().join(format!("settings-strip-{label}.png"));
+    save_png(&path, w, h, &buf);
+    println!("wrote {}", path.display());
+    (ctx, out)
+}
+
+#[test]
+fn app_pane_keeps_tab_strip_visible_above_settings_at_every_size() {
+    let files = [("src/app.rs", "fn main() {}\n"), ("src/lib.rs", "pub fn x() {}\n")];
+    for (label, size) in [
+        ("1280x720", vec2(1280.0, 720.0)),
+        ("1000x620", vec2(1000.0, 620.0)),
+        ("640x620-narrow", vec2(640.0, 620.0)),
+    ] {
+        let (_ctx, out) = render_pane(size, &files, true, true, label);
+        assert_inside(&out, size);
+        let texts = text_rects(&out);
+        let find = |needle: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == needle)
+                .unwrap_or_else(|| panic!("{needle:?} missing at {label}"))
+        };
+        let strip_bottom = 34.0;
+        let settings = find("Settings");
+        assert!(
+            settings.1.center().y <= strip_bottom,
+            "Settings tab must sit in the strip at {label}: {:?}",
+            settings.1
+        );
+        for (name, _) in &files {
+            let base = Path::new(name).file_name().unwrap().to_str().unwrap();
+            let (_, rect) = texts
+                .iter()
+                .find(|(t, _)| t == base)
+                .unwrap_or_else(|| panic!("file tab {base} missing at {label}"));
+            assert!(
+                rect.center().y <= strip_bottom,
+                "file tab {base} must sit in the strip at {label}: {rect:?}"
+            );
+        }
+        let count_settings = texts.iter().filter(|(t, _)| t == "Settings").count();
+        assert_eq!(
+            count_settings, 1,
+            "the Settings tab title must not be duplicated by an inner title strip at {label}"
+        );
+        let search = texts
+            .iter()
+            .find(|(t, _)| t.contains("Search settings"))
+            .unwrap_or_else(|| panic!("settings search missing at {label}"));
+        assert!(
+            search.1.top() >= strip_bottom - 0.5,
+            "settings content overlaps the tab strip at {label}: {:?}",
+            search.1
+        );
+        let content = texts
+            .iter()
+            .find(|(t, _)| t == "Editor & Fonts")
+            .unwrap_or_else(|| panic!("settings content missing at {label}"));
+        assert!(
+            content.1.top() >= strip_bottom - 0.5,
+            "settings page starts under the strip at {label}: {:?}",
+            content.1
+        );
+        // No large filled background may be painted over the strip region.
+        for shape in &out.shapes {
+            if let Shape::Rect(r) = &shape.shape {
+                if r.rect.height() > 100.0 {
+                    assert!(
+                        r.rect.top() >= strip_bottom - 0.5,
+                        "a tall background covers the tab strip at {label}: {:?}",
+                        r.rect
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inactive_settings_tab_remains_in_strip_when_a_file_is_shown() {
+    let files = [("src/app.rs", "fn main() {}\n")];
+    let size = vec2(1000.0, 620.0);
+    let (_ctx, out) = render_pane(size, &files, true, false, "1000x620-file-active");
+    assert_inside(&out, size);
+    let texts = text_rects(&out);
+    let settings = texts
+        .iter()
+        .find(|(t, _)| t == "Settings")
+        .expect("Settings tab stays in the strip after switching to a file");
+    assert!(settings.1.center().y <= 34.0);
+    let app = texts.iter().find(|(t, _)| t == "app.rs").expect("file tab");
+    assert!(app.1.center().y <= 34.0);
+    let content = texts
+        .iter()
+        .find(|(t, _)| t == "EDITOR CONTENT")
+        .expect("file content");
+    assert!(content.1.top() >= 34.0, "file content begins below strip");
+    assert!(
+        !texts.iter().any(|(t, _)| t.contains("Search settings")),
+        "settings page is hidden while the file tab is active"
+    );
+}
