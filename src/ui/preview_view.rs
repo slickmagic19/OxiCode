@@ -119,11 +119,11 @@ pub fn show(
         theme.text_faint,
     );
 
-    let close = ui.interact(
+    let close = crate::ui::pointer(ui.interact(
         close_rect,
         ui.make_persistent_id("preview-close"),
         Sense::click(),
-    );
+    ));
     if close.hovered() {
         ui.painter().rect_filled(
             close_rect,

@@ -6875,6 +6875,11 @@ _Exported from OxiCode_
                 Id::unique(if forward { "nav-forward" } else { "nav-back" }),
                 Sense::click(),
             );
+            let resp = if enabled {
+                crate::ui::pointer(resp)
+            } else {
+                resp
+            };
             let color = if !enabled {
                 theme.text_disabled
             } else if resp.hovered() {
@@ -6966,7 +6971,11 @@ _Exported from OxiCode_
                     theme.text_faint
                 },
             );
-            let resp = ui.interact(pill, Id::unique("titlebar-search"), Sense::click());
+            let resp = crate::ui::pointer(ui.interact(
+                pill,
+                Id::unique("titlebar-search"),
+                Sense::click(),
+            ));
             if resp.clicked() {
                 self.open_palette(PaletteMode::Files);
             }
@@ -7247,6 +7256,7 @@ _Exported from OxiCode_
                 for (idx, name, path) in &recents {
                     let (rect, resp) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+                    let resp = crate::ui::pointer(resp);
                     if resp.hovered() {
                         ui.painter().rect_filled(
                             rect.shrink2(vec2(4.0, 0.0)),
@@ -7273,11 +7283,11 @@ _Exported from OxiCode_
                         pos2(rect.right() - 15.0, rect.center().y),
                         vec2(18.0, 18.0),
                     );
-                    let x_resp = ui.interact(
+                    let x_resp = crate::ui::pointer(ui.interact(
                         x_rect,
                         ui.scope_id().with(("welcome-recent-remove", idx)),
                         Sense::click(),
-                    );
+                    ));
                     if x_resp.hovered() {
                         ui.painter()
                             .rect_filled(x_rect, CornerRadius::same(3), theme.wash(14));
@@ -7619,7 +7629,7 @@ _Exported from OxiCode_
                         if resp.drag_started() || (resp.dragged() && self.tab_drag == Some(idx)) {
                             self.tab_drag = Some(idx);
                         }
-                        let resp = resp.on_hover_text(&name);
+                        let resp = crate::ui::pointer(resp.on_hover_text(&name));
                         if resp.middle_clicked() {
                             close = Some(idx);
                         }
@@ -7742,7 +7752,7 @@ _Exported from OxiCode_
                         if resp.middle_clicked() {
                             close_settings = true;
                         }
-                        let resp = resp.on_hover_text("Settings");
+                        let resp = crate::ui::pointer(resp.on_hover_text("Settings"));
                         resp.context_menu(|ui| {
                             if ui.button("Close").clicked() {
                                 close_settings = true;
@@ -10688,6 +10698,7 @@ _Exported from OxiCode_
                                         vec2(ui.available_width(), 24.0),
                                         Sense::click(),
                                     );
+                                    let resp = crate::ui::pointer(resp);
                                     if selected || resp.hovered() {
                                         ui.painter().rect_filled(
                                             rect,
@@ -12291,7 +12302,7 @@ fn window_button(
         WinButton::Maximize(_) => "win-maximize",
         WinButton::Close => "win-close",
     };
-    let resp = ui.interact(rect, Id::unique(id), Sense::click());
+    let resp = crate::ui::pointer(ui.interact(rect, Id::unique(id), Sense::click()));
     if resp.hovered() {
         let fill = match kind {
             WinButton::Close => theme.red,
@@ -12351,7 +12362,7 @@ fn window_button(
 }
 
 fn chrome_icon(ui: &mut Ui, rect: egui::Rect, icon: Icon, tip: &str) -> egui::Response {
-    let resp = ui.interact(rect, Id::unique(("chrome", tip)), Sense::click());
+    let resp = crate::ui::pointer(ui.interact(rect, Id::unique(("chrome", tip)), Sense::click()));
     if resp.hovered() {
         ui.painter().rect_filled(
             rect,
@@ -12554,6 +12565,19 @@ mod tests {
         assert!(
             clicks.iter().any(|c| *c),
             "clicking the close control on a dirty tab must register a close"
+        );
+    }
+
+    #[test]
+    fn tab_close_shows_pointing_hand() {
+        let ctx = headless();
+        let size = egui::vec2(120.0, 40.0);
+        let rect = egui::Rect::from_min_size(egui::pos2(8.0, 8.0), egui::vec2(18.0, 18.0));
+        let (outputs, _) = drive(&ctx, size, rect, false);
+        assert_eq!(
+            outputs[1].platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand,
+            "hovering the tab close X must show the pointing hand"
         );
     }
 

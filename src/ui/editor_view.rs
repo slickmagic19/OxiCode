@@ -4789,6 +4789,7 @@ fn snippet_picker_popup(
                         let selected = idx == picker.selected;
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(248.0, 24.0), Sense::click());
+                        let resp = crate::ui::pointer(resp);
                         if selected || resp.hovered() {
                             ui.painter().rect_filled(
                                 rect,

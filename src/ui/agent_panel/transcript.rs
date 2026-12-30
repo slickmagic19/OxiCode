@@ -538,6 +538,7 @@ fn empty_state(
             ui.set_width(inner);
             for text in suggestions {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(inner, 30.0), Sense::click());
+                let resp = crate::ui::pointer(resp);
                 let hot = resp.hovered();
                 ui.painter().rect_filled(
                     rect,
@@ -780,6 +781,7 @@ fn assistant_turn(
             };
             let (rect, resp) = ui
                 .allocate_exact_size(egui::Vec2::splat(super::style::ACTION_ICON), Sense::click());
+            let resp = crate::ui::pointer(resp);
             if resp.hovered() {
                 ui.painter()
                     .rect_filled(rect, CornerRadius::same(5), hover_fill());
@@ -1144,6 +1146,7 @@ fn fold_header(
     width: f32,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 26.0), Sense::click());
+    let resp = crate::ui::pointer(resp);
     if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), hover_fill());
@@ -1231,6 +1234,7 @@ fn worked_header(
     width: f32,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    let resp = crate::ui::pointer(resp);
     if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(6), hover_fill());
@@ -1540,6 +1544,7 @@ fn file_view(part: &Part) -> Option<FileView> {
 
 fn file_card(ui: &mut Ui, f: &FileView, theme: &Theme, width: f32, actions: &mut Vec<AgentAction>) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 30.0), Sense::click());
+    let resp = crate::ui::pointer(resp);
     ui.painter().rect(
         rect,
         CornerRadius::same(7),
@@ -1659,7 +1664,7 @@ fn files_card(ui: &mut Ui, parts: &[&Part], state: &mut AgentUi, theme: &Theme, 
                     }
                 });
             });
-            if head.response.interact(Sense::click()).clicked() {
+            if crate::ui::pointer(head.response.interact(Sense::click())).clicked() {
                 if open {
                     state.collapsed_cards.insert(key);
                 } else {
@@ -1673,6 +1678,7 @@ fn files_card(ui: &mut Ui, parts: &[&Part], state: &mut AgentUi, theme: &Theme, 
                         egui::vec2(ui.available_width(), 24.0),
                         Sense::click(),
                     );
+                    let resp = crate::ui::pointer(resp);
                     if resp.hovered() {
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(5), hover_fill());

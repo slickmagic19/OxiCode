@@ -308,11 +308,11 @@ fn show_roots_rows(
                 if out.action.is_some() {
                     return;
                 }
-                let header_resp = ui.interact(
+                let header_resp = crate::ui::pointer(ui.interact(
                     header_rect,
                     ui.scope_id().with(("root-header", root)),
                     Sense::click(),
-                );
+                ));
                 if clicked_section || header_resp.clicked() {
                     if single {
                         tree.root_open = !tree.root_open;
@@ -609,6 +609,7 @@ fn show_entry(
     let active = look.active;
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click_and_drag());
+    let resp = crate::ui::pointer(resp);
     let is_active = active.map(|p| p == entry.path).unwrap_or(false);
     let is_open = entry.is_dir && tree.open.contains(&entry.path);
     let pointer_released = ui.input(|i| i.pointer.any_released());
@@ -823,6 +824,7 @@ impl EditorRow<'_> {
         let theme = self.theme;
         let (rect, resp) =
             ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
+        let resp = crate::ui::pointer(resp);
         sidebar::row_background(ui, rect, self.selected, resp.hovered(), theme);
         let x = rect.left() + sidebar::PAD + 18.0;
         let icon = file_icons::for_path(path);

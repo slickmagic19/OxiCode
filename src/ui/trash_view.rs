@@ -447,10 +447,12 @@ fn list_row(
             content(ui);
         });
     });
-    ui.interact(
-        rect,
-        ui.scope_id()
-            .with(("trash-row", rect.min.x.to_bits(), rect.min.y.to_bits())),
-        Sense::click(),
+    crate::ui::pointer(
+        ui.interact(
+            rect,
+            ui.scope_id()
+                .with(("trash-row", rect.min.x.to_bits(), rect.min.y.to_bits())),
+            Sense::click(),
+        ),
     )
 }

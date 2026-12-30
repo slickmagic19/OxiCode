@@ -782,6 +782,7 @@ pub fn apply_style(ctx: &egui::Context, mono_size: f32, ui_scale: f32) {
         egui::Visuals::dark()
     };
     let v = &mut style.visuals;
+    v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     v.panel_fill = t.panel;
     v.window_fill = t.surface;
     v.extreme_bg_color = t.bg;
