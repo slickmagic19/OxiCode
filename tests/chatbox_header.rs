@@ -1,12 +1,11 @@
-//! Chatbox header rework: no persistent chat list column at rest, Chats and
-//! Templates header popups (open/close, search filter, insert, manager entry).
+//! Chatbox chrome: no slim header bar, no Chats/Templates/Split controls;
+//! chats switch from the session tab strip and no usage strip is painted.
 
-use egui::{pos2, vec2, Context, Event, Key, Modifiers, PointerButton, RawInput, Rect};
+use egui::{pos2, vec2, Context, RawInput, Rect};
 use oxicode::agent::sessions::SessionStore;
 use oxicode::agent::types::{AgentStatus, Message, SessionInfo};
-use oxicode::config::PromptTemplate;
 use oxicode::theme::{self, DARK};
-use oxicode::ui::agent_panel::{self, AgentAction, AgentData, AgentPrefs, AgentUi};
+use oxicode::ui::agent_panel::{self, AgentData, AgentPrefs, AgentUi};
 
 fn prefs() -> AgentPrefs<'static> {
     AgentPrefs {
@@ -82,7 +81,6 @@ fn sample_data() -> AgentData {
 
 struct Frame {
     output: egui::FullOutput,
-    actions: Vec<AgentAction>,
 }
 
 const SIZE: egui::Vec2 = egui::Vec2::new(1280.0, 720.0);
@@ -95,7 +93,7 @@ fn context() -> Context {
     ctx
 }
 
-fn run(ctx: &Context, events: Vec<Event>, data: &AgentData, state: &mut AgentUi) -> Frame {
+fn run(ctx: &Context, events: Vec<egui::Event>, data: &AgentData, state: &mut AgentUi) -> Frame {
     run_sized(ctx, SIZE.x, SIZE.y, events, data, state)
 }
 
@@ -103,7 +101,7 @@ fn run_sized(
     ctx: &Context,
     width: f32,
     height: f32,
-    events: Vec<Event>,
+    events: Vec<egui::Event>,
     data: &AgentData,
     state: &mut AgentUi,
 ) -> Frame {
@@ -114,17 +112,16 @@ fn run_sized(
         focused: true,
         ..Default::default()
     };
-    let mut actions: Vec<AgentAction> = Vec::new();
     let mut output = ctx.run_ui(input, |ui| {
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(panel)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
-        actions = agent_panel::show(&mut child, data, state, &DARK, prefs());
+        let _ = agent_panel::show(&mut child, data, state, &DARK, prefs());
     });
     output.textures_delta.clear();
-    Frame { output, actions }
+    Frame { output }
 }
 
 fn texts(output: &egui::FullOutput) -> Vec<(String, Rect)> {
@@ -141,49 +138,8 @@ fn texts(output: &egui::FullOutput) -> Vec<(String, Rect)> {
         .collect()
 }
 
-fn click_events(pos: egui::Pos2) -> (Vec<Event>, Vec<Event>) {
-    let press = vec![
-        Event::PointerMoved(pos),
-        Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: Modifiers::NONE,
-        },
-    ];
-    let release = vec![Event::PointerButton {
-        pos,
-        button: PointerButton::Primary,
-        pressed: false,
-        modifiers: Modifiers::NONE,
-    }];
-    (press, release)
-}
-
-fn click_text(
-    ctx: &Context,
-    data: &AgentData,
-    state: &mut AgentUi,
-    label: &str,
-) -> Vec<AgentAction> {
-    for _ in 0..2 {
-        run(ctx, Vec::new(), data, state);
-    }
-    let frame = run(ctx, Vec::new(), data, state);
-    let (_, rect) = texts(&frame.output)
-        .into_iter()
-        .find(|(t, _)| t == label)
-        .unwrap_or_else(|| {
-            let all: Vec<String> = texts(&frame.output).into_iter().map(|(t, _)| t).collect();
-            panic!("label {label:?} painted; got {all:?}")
-        });
-    let (press, release) = click_events(rect.center());
-    run(ctx, press, data, state);
-    run(ctx, release, data, state).actions
-}
-
 #[test]
-fn panel_paints_no_persistent_chat_column_at_rest() {
+fn chatbox_header_and_its_controls_are_gone() {
     let ctx = context();
     let data = sample_data();
     let mut state = AgentUi::new();
@@ -192,158 +148,23 @@ fn panel_paints_no_persistent_chat_column_at_rest() {
     }
     let frame = run(&ctx, Vec::new(), &data, &mut state);
     let labels: Vec<String> = texts(&frame.output).into_iter().map(|(t, _)| t).collect();
-    assert!(
-        labels.iter().any(|t| t == "Fix parser bug"),
-        "title in header"
-    );
-    assert!(
-        labels.iter().any(|t| t == "Chats"),
-        "Chats header button is present"
-    );
-    assert!(
-        labels.iter().any(|t| t == "Templates"),
-        "Templates header button is present"
-    );
-    assert!(
-        !labels.iter().any(|t| t == "Draft release notes"),
-        "inactive sessions are not painted at rest: {labels:?}"
-    );
+    for gone in ["Chats", "Templates", "Split", "Close", "Prompt templates"] {
+        assert!(
+            !labels.iter().any(|t| t == gone),
+            "{gone:?} must not be painted in the chatbox: {labels:?}"
+        );
+    }
     assert!(
         !labels.iter().any(|t| t.contains("Search chats")),
-        "no persistent search field: {labels:?}"
+        "no chat search field: {labels:?}"
     );
     assert!(
-        !labels.iter().any(|t| t == "No saved chats yet"),
-        "no persistent chat list column: {labels:?}"
-    );
-}
-
-#[test]
-fn chats_popup_opens_on_header_button() {
-    let ctx = context();
-    let data = sample_data();
-    let mut state = AgentUi::new();
-    click_text(&ctx, &data, &mut state, "Chats");
-    assert!(state.chats_popup_open, "clicking Chats opens the popup");
-    let frame = run(&ctx, Vec::new(), &data, &mut state);
-    let labels: Vec<String> = texts(&frame.output).into_iter().map(|(t, _)| t).collect();
-    assert!(labels.iter().any(|t| t == "Fix parser bug"));
-    assert!(
-        labels.iter().any(|t| t == "Draft release notes"),
-        "popup lists sessions: {labels:?}"
-    );
-    assert!(labels.iter().any(|t| t.contains("New chat")));
-    // Clicking the same button closes it again.
-    click_text(&ctx, &data, &mut state, "Chats");
-    assert!(!state.chats_popup_open, "second click closes the popup");
-}
-
-#[test]
-fn chats_popup_search_filters_and_selecting_switches_chat() {
-    let ctx = context();
-    let data = sample_data();
-    let mut state = AgentUi::new();
-    click_text(&ctx, &data, &mut state, "Chats");
-    assert!(state.chats_popup_open);
-    // The search input is auto-focused on open: typing lands in it.
-    run(&ctx, Vec::new(), &data, &mut state);
-    run(
-        &ctx,
-        vec![Event::Text("changelog".into())],
-        &data,
-        &mut state,
-    );
-    assert_eq!(state.chats_search, "changelog");
-    let frame = run(&ctx, Vec::new(), &data, &mut state);
-    let labels: Vec<String> = texts(&frame.output).into_iter().map(|(t, _)| t).collect();
-    assert!(
-        labels.iter().any(|t| t == "Draft release notes"),
-        "matching session stays: {labels:?}"
+        labels.iter().any(|t| t == "Fix parser bug"),
+        "active chat tab stays in the session strip: {labels:?}"
     );
     assert!(
-        !labels.iter().any(|t| t.contains("07:53 · 2 msg")),
-        "non-matching session row is filtered out: {labels:?}"
-    );
-    let actions = click_text(&ctx, &data, &mut state, "Draft release notes");
-    assert!(
-        actions
-            .iter()
-            .any(|a| matches!(a, AgentAction::SelectSession(id) if id == "ses_b")),
-        "picking a session emits SelectSession"
-    );
-    assert!(!state.chats_popup_open, "picking a chat closes the popup");
-}
-
-#[test]
-fn chats_popup_escape_closes() {
-    let ctx = context();
-    let data = sample_data();
-    let mut state = AgentUi::new();
-    click_text(&ctx, &data, &mut state, "Chats");
-    assert!(state.chats_popup_open);
-    run(
-        &ctx,
-        vec![Event::Key {
-            key: Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        }],
-        &data,
-        &mut state,
-    );
-    assert!(!state.chats_popup_open, "Escape closes the chats popup");
-}
-
-#[test]
-fn templates_popup_inserts_and_opens_manager() {
-    let ctx = context();
-    let data = sample_data();
-    let mut state = AgentUi::new();
-    state.templates = vec![
-        PromptTemplate {
-            name: "Review diff".into(),
-            prompt: "Review the diff and list risks".into(),
-        },
-        PromptTemplate {
-            name: "Write tests".into(),
-            prompt: "Add unit tests for this change".into(),
-        },
-    ];
-    click_text(&ctx, &data, &mut state, "Templates");
-    assert!(state.templates_popup_open);
-    let _ = click_text(&ctx, &data, &mut state, "Review diff");
-    assert_eq!(state.composer, "Review the diff and list risks");
-    assert!(!state.templates_popup_open, "inserting closes the popup");
-    let _ = click_text(&ctx, &data, &mut state, "Templates");
-    assert!(state.templates_popup_open);
-    let _ = click_text(&ctx, &data, &mut state, "Manage Prompt Templates…");
-    assert!(state.templates_open, "manager entry opens the manager");
-    assert!(!state.templates_popup_open);
-}
-
-#[test]
-fn pane_b_keeps_its_own_popups_in_split_view() {
-    let ctx = context();
-    let data = sample_data();
-    let mut state = AgentUi::new();
-    state.split = true;
-    state.pane_sessions = [Some("ses_a".into()), Some("ses_b".into())];
-    let second = state.pane_ui_mut(1);
-    second.templates = vec![PromptTemplate {
-        name: "Pane B template".into(),
-        prompt: "From pane B".into(),
-    }];
-    second.templates_popup_open = true;
-    for _ in 0..2 {
-        run(&ctx, Vec::new(), &data, &mut state);
-    }
-    let frame = run(&ctx, Vec::new(), &data, &mut state);
-    let all: Vec<String> = texts(&frame.output).into_iter().map(|(t, _)| t).collect();
-    assert!(
-        all.iter().any(|t| t == "Pane B template"),
-        "pane B's templates popup renders its own list: {all:?}"
+        labels.iter().any(|t| t.starts_with("Draft release")),
+        "other chat tabs stay in the session strip: {labels:?}"
     );
 }
 
@@ -372,34 +193,9 @@ fn usage_strip_is_not_painted_at_rest() {
             .find(|(t, _)| t.contains("Why does the parser choke on tabs?"))
             .unwrap_or_else(|| panic!("first message painted at {w}x{h}: {labels:?}"));
         assert!(
-            msg_rect.top() < 124.0,
-            "transcript starts right under the header (no 20px strip) at {w}x{h}: top {}",
+            msg_rect.top() < 100.0,
+            "transcript starts right under the session strip with no header at {w}x{h}: top {}",
             msg_rect.top()
-        );
-    }
-}
-
-#[test]
-fn split_panes_paint_no_usage_line_at_rest() {
-    for (w, h) in [(1280.0, 720.0), (1000.0, 620.0)] {
-        let ctx = context();
-        let data = sample_data();
-        let mut state = AgentUi::new();
-        state.split = true;
-        state.focused_pane = 0;
-        state.pane_sessions = [Some("ses_a".into()), Some("ses_b".into())];
-        for _ in 0..3 {
-            run_sized(&ctx, w, h, Vec::new(), &data, &mut state);
-        }
-        let frame = run_sized(&ctx, w, h, Vec::new(), &data, &mut state);
-        let labels: Vec<String> = texts(&frame.output).into_iter().map(|(t, _)| t).collect();
-        assert!(
-            !labels.iter().any(|t| t.contains(" in / ")),
-            "split pane headers paint no usage line at {w}x{h}: {labels:?}"
-        );
-        assert!(
-            !labels.iter().any(|t| t.contains("No token usage recorded")),
-            "no usage placeholder in split view at {w}x{h}: {labels:?}"
         );
     }
 }

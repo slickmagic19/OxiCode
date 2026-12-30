@@ -6,7 +6,6 @@
 mod changes;
 pub mod composer;
 mod pending;
-mod sessions;
 mod style;
 mod tabs;
 mod templates;
@@ -236,8 +235,8 @@ pub struct AgentData {
     pub sessions_loading: bool,
     /// The open session's transcript is on its way.
     pub messages_loading: bool,
-    /// Persisted conversation history: cached transcripts for search and
-    /// split panes, titles, and per-conversation token/cost totals.
+    /// Persisted conversation history: cached transcripts, titles, and
+    /// per-conversation token/cost totals.
     pub store: crate::agent::sessions::SessionStore,
 }
 
@@ -346,8 +345,8 @@ impl AgentData {
         }
     }
 
-    /// A pane's view of one conversation: the live transcript when it is the
-    /// active session, otherwise the cached transcript from the store.
+    /// A view of one conversation: the live transcript when it is the active
+    /// session, otherwise the cached transcript from the store.
     pub fn for_session(&self, id: Option<&str>) -> AgentData {
         let mut out = self.clone();
         out.active = id.map(str::to_string);
@@ -386,21 +385,6 @@ pub struct MsgGeo {
     pub bottom: f32,
 }
 
-/// A deleted conversation the sidebar can put back.
-#[derive(Clone)]
-pub struct UndoDelete {
-    pub record: crate::agent::sessions::SessionRecord,
-    pub expires: f64,
-}
-
-/// What a send from one split pane asks the app to do.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PaneSend {
-    pub pane: usize,
-    pub session: Option<String>,
-    pub text: String,
-}
-
 #[derive(Default)]
 pub struct AgentUi {
     pub composer: String,
@@ -437,30 +421,9 @@ pub struct AgentUi {
     pub turn_checkpoints: Vec<crate::checkpoints::TurnCheckpointView>,
     /// Checkpoint id awaiting the person's confirm click.
     pub revert_confirm: Option<u64>,
-    /// Chats popup in the chat header: search, list, rename, delete/undo.
-    pub chats_popup_open: bool,
-    pub chats_focus_search: bool,
-    pub chats_search: String,
-    pub chats_renaming: Option<(String, String)>,
-    pub chats_confirm_delete: Option<String>,
-    pub chats_undo: Option<UndoDelete>,
-    /// Two independent conversations side by side.
-    pub split: bool,
-    /// The pane the sidebar's click goes to, and a badge click sets it.
-    pub focused_pane: usize,
-    /// Each split pane's own conversation id; pane 0 falls back to `active`.
-    pub pane_sessions: [Option<String>; 2],
-    /// Pane B's independent UI state (composer, attachments, scroll, folds).
-    pub second: Option<Box<AgentUi>>,
-    /// Whether the split view has initialised pane sessions once.
-    pub split_ready: bool,
     /// Agent edits staged and waiting for Apply / Reject in the review strip.
     pub pending_edits: Vec<crate::agent::pending::PendingEdit>,
     pub pending_open: bool,
-    /// Templates popup in the chat header: saved prompts + manager entry.
-    pub templates_popup_open: bool,
-    pub templates_focus_search: bool,
-    pub templates_search: String,
     /// Prompt templates manager window.
     pub templates_open: bool,
     pub templates_draft: ManagerDraft,
@@ -474,141 +437,6 @@ impl AgentUi {
             pending_open: true,
             ..Default::default()
         }
-    }
-
-    /// Open/close the chats popup; opening seeds the search focus.
-    pub fn toggle_chats_popup(&mut self) {
-        self.chats_popup_open = !self.chats_popup_open;
-        self.chats_focus_search = self.chats_popup_open;
-        if !self.chats_popup_open {
-            self.chats_renaming = None;
-            self.chats_confirm_delete = None;
-        }
-    }
-
-    pub fn close_chats_popup(&mut self) {
-        self.chats_popup_open = false;
-        self.chats_focus_search = false;
-        self.chats_renaming = None;
-        self.chats_confirm_delete = None;
-    }
-
-    pub fn chat_items(&self, data: &AgentData) -> Vec<crate::agent::sessions::SessionListItem> {
-        crate::agent::sessions::session_items(
-            &data.store,
-            &data.sessions,
-            &data.titles,
-            &self.chats_search,
-        )
-    }
-
-    pub fn toggle_templates_popup(&mut self) {
-        self.templates_popup_open = !self.templates_popup_open;
-        self.templates_focus_search = self.templates_popup_open;
-    }
-
-    pub fn close_templates_popup(&mut self) {
-        self.templates_popup_open = false;
-        self.templates_focus_search = false;
-    }
-
-    /// Templates matching the popup search (name or body), in saved order.
-    pub fn template_matches(&self) -> Vec<&crate::config::PromptTemplate> {
-        let terms: Vec<String> = self
-            .templates_search
-            .split_whitespace()
-            .map(|t| t.to_lowercase())
-            .collect();
-        self.templates
-            .iter()
-            .filter(|t| {
-                let hay = format!("{} {}", t.name, t.prompt).to_lowercase();
-                terms.iter().all(|term| hay.contains(term))
-            })
-            .collect()
-    }
-
-    /// Pane B's state, created lazily so single-chat sessions pay nothing.
-    pub fn pane_ui_mut(&mut self, pane: usize) -> &mut AgentUi {
-        if pane == 0 {
-            return self;
-        }
-        if self.second.is_none() {
-            self.second = Some(Box::new(AgentUi::new()));
-        }
-        self.second.as_deref_mut().unwrap()
-    }
-
-    pub fn pane_ui(&self, pane: usize) -> Option<&AgentUi> {
-        if pane == 0 {
-            Some(self)
-        } else {
-            self.second.as_deref()
-        }
-    }
-
-    /// The conversation each pane shows: pane 0 falls back to the active one.
-    pub fn effective_pane_sessions(&self, active: Option<&str>) -> [Option<String>; 2] {
-        let a = self.pane_sessions[0]
-            .clone()
-            .or_else(|| active.map(str::to_string));
-        let b = self.pane_sessions[1].clone().or_else(|| a.clone());
-        [a, b]
-    }
-
-    pub fn select_in_pane(&mut self, pane: usize, id: &str) {
-        if pane == 0 {
-            self.pane_sessions[0] = Some(id.to_string());
-        } else {
-            self.pane_sessions[1] = Some(id.to_string());
-        }
-        self.focused_pane = pane.min(1);
-    }
-
-    /// Turn the split view on/off, seeding pane A with the active chat and
-    /// pane B with the newest other conversation (or the same chat).
-    pub fn toggle_split(&mut self, active: Option<&str>, other: Option<&str>) {
-        self.split = !self.split;
-        if self.split {
-            if self.pane_sessions[0].is_none() {
-                self.pane_sessions[0] = active.map(str::to_string);
-            }
-            if self.pane_sessions[1].is_none() {
-                self.pane_sessions[1] = other
-                    .map(str::to_string)
-                    .or_else(|| self.pane_sessions[0].clone());
-            }
-            self.pane_ui_mut(1);
-        } else {
-            self.focused_pane = 0;
-        }
-    }
-
-    /// Route a send from `pane`: returns the pane's target session and its
-    /// draft, clearing only that pane's composer and leaving the other pane's
-    /// state untouched.
-    pub fn take_pane_draft(&mut self, pane: usize) -> Option<PaneSend> {
-        let session = self.pane_sessions.get(pane).cloned().flatten();
-        let text = if pane == 0 {
-            self.composer.trim().to_string()
-        } else {
-            self.second.as_deref()?.composer.trim().to_string()
-        };
-        if text.is_empty() {
-            return None;
-        }
-        if pane == 0 {
-            self.composer.clear();
-            self.stick_bottom = true;
-        } else if let Some(ui) = self.second.as_deref_mut() {
-            ui.composer.clear();
-            ui.stick_bottom = true;
-        }
-        Some(PaneSend {
-            pane,
-            session,
-            text,
-        })
     }
 }
 
@@ -664,7 +492,6 @@ pub enum AgentAction {
     /// Restore the files a turn changed to their pre-turn content.
     RevertTurn(u64),
     /// Switch between one chat and two side-by-side chats.
-    ToggleSplit,
     /// Commit an inline rename from the sidebar.
     RenameSessionTo {
         id: String,
@@ -672,16 +499,6 @@ pub enum AgentAction {
     },
     /// Restore a deleted conversation from the sidebar's undo bar.
     RestoreSession(Box<crate::agent::sessions::SessionRecord>),
-    /// Pick a conversation for one specific split pane.
-    SelectInPane {
-        pane: usize,
-        id: String,
-    },
-    /// An action emitted by pane B; the app routes it to that pane's chat.
-    Pane {
-        pane: usize,
-        action: Box<AgentAction>,
-    },
     /// Apply one staged pending edit to disk.
     ApplyPending(u64),
     /// Discard one staged pending edit.
@@ -842,89 +659,14 @@ pub fn show(
     ui.painter().rect_filled(avail, 0, theme.panel);
     ui.allocate_rect(avail, Sense::hover());
 
-    // 0) Slim header: active chat title, Split, Chats and Templates popups.
-    let header_rect = egui::Rect::from_min_max(
-        avail.min,
-        egui::pos2(avail.right(), avail.top() + sessions::HEADER_H),
-    );
-    let mut head_ui = child_ui(ui, header_rect);
-    sessions::header(&mut head_ui, data, state, theme, prefs, &mut actions);
-    let top = header_rect.bottom();
-
-    // The chatbox spans the full panel width; chats live in the header popup.
-    let content = egui::Rect::from_min_max(egui::pos2(avail.left(), top), avail.max);
-    if content.width() > 40.0 && content.height() > 20.0 {
-        if state.split && content.width() >= 300.0 {
-            let mid = content.center().x;
-            ui.painter().line_segment(
-                [
-                    egui::pos2(mid, content.top()),
-                    egui::pos2(mid, content.bottom()),
-                ],
-                Stroke::new(1.0, theme.border),
-            );
-            let left_rect =
-                egui::Rect::from_min_max(content.min, egui::pos2(mid - 1.0, content.bottom()));
-            let right_rect =
-                egui::Rect::from_min_max(egui::pos2(mid + 1.0, content.top()), content.max);
-
-            // Pane A: the primary state, its own selected conversation.
-            let ids = state.effective_pane_sessions(data.active.as_deref());
-            let pane_a = data.for_session(ids[0].as_deref());
-            show_pane(
-                ui,
-                left_rect,
-                &pane_a,
-                state,
-                theme,
-                prefs,
-                0,
-                true,
-                &mut actions,
-            );
-
-            // Pane B: independent state, transcript, composer and session.
-            let ids = state.effective_pane_sessions(data.active.as_deref());
-            let pane_b = data.for_session(ids[1].as_deref());
-            let mut pane_actions = Vec::new();
-            let second = state.pane_ui_mut(1);
-            show_pane(
-                ui,
-                right_rect,
-                &pane_b,
-                second,
-                theme,
-                prefs,
-                1,
-                true,
-                &mut pane_actions,
-            );
-            for action in pane_actions {
-                actions.push(AgentAction::Pane {
-                    pane: 1,
-                    action: Box::new(action),
-                });
-            }
-        } else {
-            show_pane(
-                ui,
-                content,
-                data,
-                state,
-                theme,
-                prefs,
-                0,
-                false,
-                &mut actions,
-            );
-        }
+    if avail.width() > 40.0 && avail.height() > 20.0 {
+        show_pane(ui, avail, data, state, theme, prefs, &mut actions);
     }
     actions
 }
 
 /// One conversation pane: composer, changes, todos, banners, transcript and
-/// (in split mode) the per-pane session picker.
-#[allow(clippy::too_many_arguments)]
+/// the session tab strip.
 fn show_pane(
     parent: &mut Ui,
     rect: egui::Rect,
@@ -932,14 +674,12 @@ fn show_pane(
     state: &mut AgentUi,
     theme: &Theme,
     prefs: AgentPrefs<'_>,
-    pane: usize,
-    split_mode: bool,
     actions: &mut Vec<AgentAction>,
 ) {
     let mut pane_ui = parent.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
-            .id_salt(("agent-pane", pane))
+            .id_salt("agent-pane")
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     pane_ui.set_clip_rect(rect);
@@ -1050,24 +790,14 @@ fn show_pane(
         permission_card(&mut child, p, theme, actions);
     }
 
-    // 7) Top strip: per-pane session picker when split, session tabs otherwise.
-    let strip_h = if split_mode {
-        let pane_rect = egui::Rect::from_min_max(
-            avail.min,
-            egui::pos2(avail.right(), avail.top() + sessions::PANE_HEADER_H),
-        );
-        let mut ph_ui = child_ui(ui, pane_rect);
-        sessions::pane_header(&mut ph_ui, data, state, theme, pane, actions);
-        pane_rect.height()
-    } else {
-        let tabs_rect = egui::Rect::from_min_max(
-            avail.min,
-            egui::pos2(avail.right(), avail.top() + style::STRIP_H),
-        );
-        let mut tabs_ui = child_ui(ui, tabs_rect);
-        tabs::strip(&mut tabs_ui, data, state, theme, actions);
-        tabs_rect.height()
-    };
+    // 7) Session tab strip at the top of the chatbox.
+    let tabs_rect = egui::Rect::from_min_max(
+        avail.min,
+        egui::pos2(avail.right(), avail.top() + style::STRIP_H),
+    );
+    let mut tabs_ui = child_ui(ui, tabs_rect);
+    tabs::strip(&mut tabs_ui, data, state, theme, actions);
+    let strip_h = tabs_rect.height();
 
     // 8) Transcript fills the middle.
     let list_rect = egui::Rect::from_min_max(
@@ -1078,13 +808,8 @@ fn show_pane(
         let mut list_ui = child_ui(ui, list_rect);
         let list_h = list_rect.height();
         state.msg_geo.clear();
-        let salt = if pane == 0 {
-            "agent-transcript".to_string()
-        } else {
-            format!("agent-transcript-{pane}")
-        };
         let mut scroll = egui::ScrollArea::vertical()
-            .id_salt(salt)
+            .id_salt("agent-transcript")
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .max_height(list_h)
@@ -2085,97 +1810,5 @@ mod tests {
     fn tool_names_read_like_sentences() {
         assert_eq!(upper_first("edit"), "Edit");
         assert_eq!(upper_first(""), "");
-    }
-
-    fn popup_test_data() -> AgentData {
-        let server: Vec<SessionInfo> = serde_json::from_value(serde_json::json!([
-            {"id": "ses_a", "title": "Fix parser bug", "time": {"created": 1u64, "updated": 1798444200000u64}},
-            {"id": "ses_b", "title": "Draft release notes", "time": {"created": 1u64, "updated": 1798443600000u64}},
-        ]))
-        .unwrap();
-        let mut store = crate::agent::sessions::SessionStore::new();
-        store.upsert_server(&server, "C:/work/app", 1798444300000);
-        let msg = |text: &str| -> Message {
-            serde_json::from_value(serde_json::json!({
-                "info": {"role": "user"},
-                "parts": [{"type": "text", "text": text}],
-            }))
-            .unwrap()
-        };
-        store.sync_messages(
-            "ses_a",
-            &[msg("Why does the tokenizer choke on tabs?")],
-            None,
-            1,
-        );
-        store.sync_messages("ses_b", &[msg("Write the v0.1.28 changelog")], None, 2);
-        AgentData {
-            sessions: server,
-            active: Some("ses_a".into()),
-            store,
-            ..AgentData::default()
-        }
-    }
-
-    #[test]
-    fn chats_popup_opens_and_closes_with_search_focus() {
-        let mut ui = AgentUi::new();
-        assert!(!ui.chats_popup_open);
-        ui.toggle_chats_popup();
-        assert!(ui.chats_popup_open && ui.chats_focus_search);
-        ui.chats_focus_search = false;
-        ui.chats_search = "tokenizer".into();
-        ui.toggle_chats_popup();
-        assert!(!ui.chats_popup_open);
-        assert!(!ui.chats_focus_search);
-        ui.chats_popup_open = true;
-        ui.close_chats_popup();
-        assert!(!ui.chats_popup_open);
-    }
-
-    #[test]
-    fn chats_popup_search_filters_titles_and_message_content() {
-        let data = popup_test_data();
-        let mut ui = AgentUi::new();
-        assert_eq!(ui.chat_items(&data).len(), 2);
-        ui.chats_search = "release".into();
-        let by_title = ui.chat_items(&data);
-        assert_eq!(by_title.len(), 1);
-        assert_eq!(by_title[0].id, "ses_b");
-        ui.chats_search = "tokenizer".into();
-        let by_content = ui.chat_items(&data);
-        assert_eq!(by_content.len(), 1);
-        assert_eq!(by_content[0].id, "ses_a");
-        ui.chats_search = "no such words".into();
-        assert!(ui.chat_items(&data).is_empty());
-        ui.chats_search.clear();
-        assert_eq!(ui.chat_items(&data).len(), 2);
-    }
-
-    #[test]
-    fn templates_popup_search_filters_names_and_bodies() {
-        let mut ui = AgentUi::new();
-        ui.templates = vec![
-            crate::config::PromptTemplate {
-                name: "Review diff".into(),
-                prompt: "Review the diff for bugs".into(),
-            },
-            crate::config::PromptTemplate {
-                name: "Write tests".into(),
-                prompt: "Add unit tests covering the new behavior".into(),
-            },
-        ];
-        assert_eq!(ui.template_matches().len(), 2);
-        ui.templates_search = "diff".into();
-        assert_eq!(ui.template_matches().len(), 1);
-        assert_eq!(ui.template_matches()[0].name, "Review diff");
-        ui.templates_search = "behavior".into();
-        assert_eq!(ui.template_matches()[0].name, "Write tests");
-        ui.templates_search = "missing".into();
-        assert!(ui.template_matches().is_empty());
-        ui.toggle_templates_popup();
-        assert!(ui.templates_popup_open && ui.templates_focus_search);
-        ui.close_templates_popup();
-        assert!(!ui.templates_popup_open && !ui.templates_focus_search);
     }
 }

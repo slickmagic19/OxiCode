@@ -187,8 +187,8 @@ pub fn show_tree(
 }
 
 /// The explorer tree for one or more workspace root folders. Each root is its
-/// own collapsible section followed by an "Add Folder" control, and each root
-/// header offers a context menu to add or remove roots.
+/// own collapsible section, and each root header offers a context menu to add
+/// or remove roots.
 pub fn show_roots(
     ui: &mut Ui,
     roots: &[PathBuf],
@@ -388,34 +388,6 @@ fn show_roots_rows(
                     if out.action.is_some() {
                         return;
                     }
-                }
-            }
-            if out.action.is_none() && out.create.is_none() {
-                let (rect, resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
-                if resp.hovered() {
-                    ui.painter()
-                        .rect_filled(rect, CornerRadius::ZERO, theme.wash(10));
-                }
-                icons::paint(
-                    ui.painter(),
-                    egui::Rect::from_center_size(
-                        pos2(rect.left() + sidebar::PAD + 10.0, rect.center().y),
-                        vec2(12.0, 12.0),
-                    ),
-                    Icon::FolderPlus,
-                    theme.text_faint,
-                    1.1,
-                );
-                ui.painter().text(
-                    pos2(rect.left() + sidebar::PAD + 24.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "Add Folder",
-                    theme::ui_font(12.0),
-                    theme.text_dim,
-                );
-                if resp.clicked() {
-                    out.action = Some(FsAction::AddFolder);
                 }
             }
             // Context menu for the empty area below the tree.

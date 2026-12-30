@@ -1,4 +1,4 @@
-//! Headless PNG renders for the full-width chatbox, its header popups and the split chat at
+//! Headless PNG renders for the full-width chatbox at
 //! 1280x720 and 1000x620, with a bounds check that nothing paints outside the
 //! window.
 
@@ -12,7 +12,6 @@ use egui::{pos2, vec2, Context, RawInput, Rect, TextureId};
 
 use oxicode::agent::sessions::SessionStore;
 use oxicode::agent::types::{AgentStatus, Message, SessionInfo};
-use oxicode::config::PromptTemplate;
 use oxicode::theme::{self, DARK};
 use oxicode::ui::agent_panel::{self, AgentData, AgentPrefs, AgentUi};
 
@@ -186,7 +185,6 @@ fn render_full_width_chatbox_at_both_sizes() {
     for (label, size) in sizes() {
         let data = sample_data();
         let mut state = AgentUi::new();
-        state.chats_search = String::new();
         state.stick_bottom = true;
         let name = format!("agent-fullwidth-{label}.png");
         capture(size, &name, |ui| {
@@ -205,55 +203,6 @@ fn render_full_width_chatbox_at_both_sizes() {
 }
 
 #[test]
-fn render_split_chat_at_both_sizes() {
-    for (label, size) in sizes() {
-        let data = sample_data();
-        let mut state = AgentUi::new();
-        state.split = true;
-        state.focused_pane = 0;
-        state.pane_sessions = [Some("ses_a".into()), Some("ses_b".into())];
-        state.stick_bottom = true;
-        let second = state.pane_ui_mut(1);
-        second.stick_bottom = true;
-        second.composer = "Can you add a changelog section?".into();
-        let panel_w = if size.x >= 1200.0 { 880.0 } else { 760.0 };
-        let name = format!("agent-split-{label}.png");
-        capture(size, &name, |ui| {
-            egui::Panel::right("agent-split-render")
-                .resizable(false)
-                .default_size(panel_w)
-                .min_size(panel_w)
-                .max_size(panel_w)
-                .frame(egui::Frame::NONE.fill(DARK.panel))
-                .show(ui, |ui| {
-                    let actions = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
-                    assert!(actions.is_empty(), "no stray actions on render");
-                });
-        });
-    }
-}
-
-#[test]
-fn render_chats_popup_filtered_search() {
-    let size = vec2(1280.0, 720.0);
-    let data = sample_data();
-    let mut state = AgentUi::new();
-    state.chats_popup_open = true;
-    state.chats_search = "tokenizer release".into();
-    capture(size, "agent-chats-popup-search-1280x720.png", |ui| {
-        egui::Panel::right("agent-chats-popup-render")
-            .resizable(false)
-            .default_size(560.0)
-            .min_size(560.0)
-            .max_size(560.0)
-            .frame(egui::Frame::NONE.fill(DARK.panel))
-            .show(ui, |ui| {
-                let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
-            });
-    });
-}
-
-#[test]
 fn render_chatbox_default_look_at_both_sizes() {
     for (label, size) in sizes() {
         let data = sample_data();
@@ -262,81 +211,6 @@ fn render_chatbox_default_look_at_both_sizes() {
         let name = format!("chatbox-default-{label}.png");
         capture(size, &name, |ui| {
             egui::Panel::right("chatbox-default-render")
-                .resizable(false)
-                .default_size(560.0)
-                .min_size(560.0)
-                .max_size(560.0)
-                .frame(egui::Frame::NONE.fill(DARK.panel))
-                .show(ui, |ui| {
-                    let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
-                });
-        });
-    }
-}
-
-#[test]
-fn render_chats_popup_filtered_at_both_sizes() {
-    for (label, size) in sizes() {
-        let data = sample_data();
-        let mut state = AgentUi::new();
-        state.stick_bottom = true;
-        state.chats_popup_open = true;
-        state.chats_search = "tokenizer".into();
-        let name = format!("chatbox-chats-popup-{label}.png");
-        capture(size, &name, |ui| {
-            egui::Panel::right("chatbox-chats-popup-render")
-                .resizable(false)
-                .default_size(560.0)
-                .min_size(560.0)
-                .max_size(560.0)
-                .frame(egui::Frame::NONE.fill(DARK.panel))
-                .show(ui, |ui| {
-                    let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
-                });
-        });
-    }
-}
-
-#[test]
-fn render_templates_popup_at_both_sizes() {
-    for (label, size) in sizes() {
-        let data = sample_data();
-        let mut state = AgentUi::new();
-        state.stick_bottom = true;
-        state.templates = vec![
-            PromptTemplate {
-                name: "Explain selection".into(),
-                prompt: "Explain this code and call out edge cases.".into(),
-            },
-            PromptTemplate {
-                name: "Review diff".into(),
-                prompt: "Review the diff for bugs and missing tests.".into(),
-            },
-            PromptTemplate {
-                name: "Write tests".into(),
-                prompt: "Add unit tests covering the new behavior.".into(),
-            },
-            PromptTemplate {
-                name: "Refactor helper".into(),
-                prompt: "Extract a helper and simplify this function.".into(),
-            },
-            PromptTemplate {
-                name: "Document module".into(),
-                prompt: "Add doc comments to the public items.".into(),
-            },
-            PromptTemplate {
-                name: "Find bug".into(),
-                prompt: "Find the bug in this snippet and explain it.".into(),
-            },
-            PromptTemplate {
-                name: "Upgrade notes".into(),
-                prompt: "Draft upgrade notes for the release.".into(),
-            },
-        ];
-        state.templates_popup_open = true;
-        let name = format!("chatbox-templates-popup-{label}.png");
-        capture(size, &name, |ui| {
-            egui::Panel::right("chatbox-templates-popup-render")
                 .resizable(false)
                 .default_size(560.0)
                 .min_size(560.0)
@@ -490,57 +364,116 @@ fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, Rect)>) {
 #[test]
 fn usage_strip_is_not_painted_at_rest_both_sizes() {
     for (label, size) in sizes() {
-        for split in [false, true] {
-            let ctx = context();
-            let data = sample_data();
-            let mut state = AgentUi::new();
-            state.split = split;
-            state.stick_bottom = true;
-            if split {
-                state.focused_pane = 0;
-                state.pane_sessions = [Some("ses_a".into()), Some("ses_b".into())];
-                state.pane_ui_mut(1).stick_bottom = true;
-            }
-            let panel_w = if !split {
-                560.0
-            } else if size.x >= 1200.0 {
-                880.0
-            } else {
-                760.0
+        let ctx = context();
+        let data = sample_data();
+        let mut state = AgentUi::new();
+        state.stick_bottom = true;
+        let panel_w = 560.0;
+        let mut last: Vec<(String, Rect)> = Vec::new();
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+                focused: true,
+                ..Default::default()
             };
-            let mut last: Vec<(String, Rect)> = Vec::new();
-            for _ in 0..3 {
-                let input = RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
-                    focused: true,
-                    ..Default::default()
-                };
-                let mut out = ctx.run_ui(input, |ui| {
-                    egui::Panel::right("usage-strip-render")
-                        .resizable(false)
-                        .default_size(panel_w)
-                        .min_size(panel_w)
-                        .max_size(panel_w)
-                        .frame(egui::Frame::NONE.fill(DARK.panel))
-                        .show(ui, |ui| {
-                            let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
-                        });
-                });
-                out.textures_delta.clear();
-                last.clear();
-                for s in &out.shapes {
-                    collect_texts(&s.shape, &mut last);
-                }
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Panel::right("usage-strip-render")
+                    .resizable(false)
+                    .default_size(panel_w)
+                    .min_size(panel_w)
+                    .max_size(panel_w)
+                    .frame(egui::Frame::NONE.fill(DARK.panel))
+                    .show(ui, |ui| {
+                        let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
+                    });
+            });
+            out.textures_delta.clear();
+            last.clear();
+            for s in &out.shapes {
+                collect_texts(&s.shape, &mut last);
             }
-            let labels: Vec<&str> = last.iter().map(|(t, _)| t.as_str()).collect();
+        }
+        let labels: Vec<&str> = last.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(
+            !labels.iter().any(|t| t.contains(" in / ")),
+            "{label}: usage strip text painted: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|t| t.contains("No token usage recorded")),
+            "{label}: usage placeholder painted: {labels:?}"
+        );
+    }
+}
+
+#[test]
+fn chatbox_starts_with_session_tab_strip_and_no_header() {
+    for (label, size) in sizes() {
+        let data = sample_data();
+        let mut state = AgentUi::new();
+        state.stick_bottom = true;
+        let name = format!("chatbox-tabstrip-first-{label}.png");
+        capture(size, &name, |ui| {
+            egui::Panel::right("chatbox-tabstrip-first-render")
+                .resizable(false)
+                .default_size(560.0)
+                .min_size(560.0)
+                .max_size(560.0)
+                .frame(egui::Frame::NONE.fill(DARK.panel))
+                .show(ui, |ui| {
+                    let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
+                });
+        });
+        let ctx = context();
+        let mut state = AgentUi::new();
+        state.stick_bottom = true;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            focused: true,
+            ..Default::default()
+        };
+        let mut last: Vec<(String, Rect)> = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                egui::Panel::right("chatbox-tabstrip-first-check")
+                    .resizable(false)
+                    .default_size(560.0)
+                    .min_size(560.0)
+                    .max_size(560.0)
+                    .frame(egui::Frame::NONE.fill(DARK.panel))
+                    .show(ui, |ui| {
+                        let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
+                    });
+            });
+            out.textures_delta.clear();
+            last.clear();
+            for s in &out.shapes {
+                collect_texts(&s.shape, &mut last);
+            }
+        }
+        let labels: Vec<&str> = last.iter().map(|(t, _)| t.as_str()).collect();
+        for gone in ["Chats", "Templates", "Split"] {
             assert!(
-                !labels.iter().any(|t| t.contains(" in / ")),
-                "{label} split={split}: usage strip text painted: {labels:?}"
-            );
-            assert!(
-                !labels.iter().any(|t| t.contains("No token usage recorded")),
-                "{label} split={split}: usage placeholder painted: {labels:?}"
+                !labels.iter().any(|t| *t == gone),
+                "{label}: chatbox header control {gone:?} must be gone: {labels:?}"
             );
         }
+        let tab = last
+            .iter()
+            .find(|(t, _)| t == "Fix parser bug")
+            .unwrap_or_else(|| panic!("{label}: session tab painted: {labels:?}"));
+        assert!(
+            tab.1.top() < 16.0,
+            "{label}: session tab sits at the top of the chatbox: top {}",
+            tab.1.top()
+        );
+        let msg = last
+            .iter()
+            .find(|(t, _)| t.contains("Why does the parser choke on tabs?"))
+            .unwrap_or_else(|| panic!("{label}: transcript painted: {labels:?}"));
+        assert!(
+            msg.1.top() < 100.0,
+            "{label}: transcript starts right under the tab strip: top {}",
+            msg.1.top()
+        );
     }
 }

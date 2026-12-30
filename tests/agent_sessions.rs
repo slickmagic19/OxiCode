@@ -8,7 +8,7 @@ use oxicode::agent::sessions::{
     estimate_cost, session_items, SessionRecord, SessionStore, StoredMessage,
 };
 use oxicode::agent::types::{AgentStatus, Message, SessionInfo};
-use oxicode::ui::agent_panel::{AgentData, AgentUi};
+use oxicode::ui::agent_panel::AgentData;
 
 fn message(role: &str, text: &str, input: u64, output: u64, cost: f64) -> Message {
     serde_json::from_value(serde_json::json!({
@@ -171,63 +171,7 @@ fn persistence_round_trip_new_and_old_formats() {
 }
 
 #[test]
-fn two_pane_send_routes_to_own_pane_only() {
-    let mut ui = AgentUi::new();
-    ui.toggle_split(Some("ses_a"), Some("ses_b"));
-    assert!(ui.split);
-    assert_eq!(ui.pane_sessions[0].as_deref(), Some("ses_a"));
-    assert_eq!(ui.pane_sessions[1].as_deref(), Some("ses_b"));
-
-    ui.composer = "question for pane A".into();
-    ui.pane_ui_mut(1).composer = "question for pane B".into();
-    ui.pane_ui_mut(1).attachments = Vec::new();
-    ui.pane_ui_mut(1).stick_bottom = false;
-
-    let sent = ui.take_pane_draft(1).expect("pane B has a draft");
-    assert_eq!(sent.pane, 1);
-    assert_eq!(sent.session.as_deref(), Some("ses_b"));
-    assert_eq!(sent.text, "question for pane B");
-    assert_eq!(ui.pane_ui(1).unwrap().composer, "");
-    assert!(ui.pane_ui(1).unwrap().stick_bottom);
-    // Pane A is completely untouched.
-    assert_eq!(ui.composer, "question for pane A");
-    assert_eq!(ui.pane_sessions[0].as_deref(), Some("ses_a"));
-    assert!(ui.take_pane_draft(1).is_none(), "pane B is now empty");
-
-    let sent_a = ui.take_pane_draft(0).expect("pane A still has its draft");
-    assert_eq!(sent_a.pane, 0);
-    assert_eq!(sent_a.session.as_deref(), Some("ses_a"));
-    assert_eq!(sent_a.text, "question for pane A");
-    assert_eq!(ui.composer, "");
-}
-
-#[test]
-fn pane_selection_and_focus_are_independent() {
-    let mut ui = AgentUi::new();
-    ui.toggle_split(Some("ses_a"), Some("ses_b"));
-    ui.focused_pane = 1;
-    ui.select_in_pane(1, "ses_c");
-    assert_eq!(
-        ui.pane_sessions,
-        [Some("ses_a".into()), Some("ses_c".into())]
-    );
-    let ids = ui.effective_pane_sessions(Some("ses_live"));
-    assert_eq!(ids[0].as_deref(), Some("ses_a"));
-    assert_eq!(ids[1].as_deref(), Some("ses_c"));
-
-    // Without an explicit pane B pick, it falls back to pane A's chat.
-    let bare = AgentUi::new();
-    let ids = bare.effective_pane_sessions(Some("ses_live"));
-    assert_eq!(ids[0].as_deref(), Some("ses_live"));
-    assert_eq!(ids[1].as_deref(), Some("ses_live"));
-
-    ui.toggle_split(None, None);
-    assert!(!ui.split);
-    assert_eq!(ui.focused_pane, 0);
-}
-
-#[test]
-fn pane_data_routes_transcripts_by_session() {
+fn session_data_routes_transcripts_by_session() {
     let data = data_with_two_sessions();
     let live_a = data.for_session(Some("ses_a"));
     assert_eq!(live_a.active.as_deref(), Some("ses_a"));
