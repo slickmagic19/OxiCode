@@ -1,7 +1,6 @@
 //! Integration tests for AI depth: per-session model persistence, @workspace
-//! context, pending-edit overlay bookkeeping and prompt-template management.
+//! context and prompt-template management.
 
-use oxicode::agent::pending::PendingEdits;
 use oxicode::agent::sessions::SessionStore;
 use oxicode::agent::workspace_context::{block, build, has_workspace_mention, DEFAULT_BUDGET};
 use oxicode::config::{
@@ -49,36 +48,6 @@ fn session_model_choice_persists_in_the_store() {
     let legacy = r#"{"sessions":[{"id":"old","title":"Legacy chat"}]}"#;
     let old = SessionStore::parse(legacy);
     assert_eq!(old.find("old").and_then(|r| r.model.clone()), None);
-}
-
-#[test]
-fn pending_edit_overlay_records_stats_and_apply() {
-    let dir = std::env::temp_dir().join(format!("oxicode-aidepth-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("lib.rs");
-    std::fs::write(&file, "fn a() {}\n").unwrap();
-    let mut pending = PendingEdits::new();
-    let id = pending
-        .stage(
-            Some("s1"),
-            file.clone(),
-            "lib.rs".into(),
-            oxicode::checkpoints::PreTurn::Content(b"fn a() {}\n".to_vec()),
-            b"fn a() {}\nfn b() {}\n".to_vec(),
-        )
-        .expect("staged");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn a() {}\n");
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending.edits()[0].added, 1);
-    assert_eq!(pending.edits()[0].removed, 0);
-    let applied = pending.apply(id).unwrap();
-    assert_eq!(applied.rel, "lib.rs");
-    assert_eq!(
-        std::fs::read_to_string(&file).unwrap(),
-        "fn a() {}\nfn b() {}\n"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

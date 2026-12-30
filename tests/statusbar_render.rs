@@ -58,10 +58,9 @@ fn sign_in_chip() -> Item {
         .priority(7)
 }
 
-fn full_model(path: &str, branch: &str, blame: &str) -> Model {
+fn full_model(branch: &str, blame: &str) -> Model {
     Model {
         left: vec![
-            Item::new(path, DARK.text_dim).shrink().priority(9),
             Item::new("", DARK.accent).dot(DARK.accent).priority(9),
             Item::new(blame, DARK.text_faint)
                 .tooltip("Ada Lovelace · 2 days ago")
@@ -142,7 +141,7 @@ fn progress_model() -> Model {
 
 fn render_dir() -> PathBuf {
     let dir = std::env::var("STATUSBAR_RENDER_DIR").unwrap_or_else(|_| {
-        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\W56-3".into()
+        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\W57-1".into()
     });
     fs::create_dir_all(&dir).expect("create render dir");
     PathBuf::from(dir)
@@ -396,27 +395,70 @@ fn check_alignment(out: &Output, expect_left: usize, expect_right: usize) {
 #[test]
 fn statusbar_is_aligned_at_both_window_sizes() {
     for (label, size) in sizes() {
-        let model = full_model(
-            "src/ui/statusbar.rs",
-            "feature/statusbar-polish",
-            "Ada Lovelace · 2 days ago",
-        );
+        let model = full_model("feature/statusbar-polish", "Ada Lovelace · 2 days ago");
         let (out, shapes) = capture(size, &model, Some(&format!("statusbar-full-{label}.png")));
-        check_alignment(&out, 4, 10);
+        check_alignment(&out, 3, 10);
         assert_inside(&shapes, size);
-        // At the default size the path fits in full; when tight it ellipsizes.
-        let path = out
-            .items
-            .iter()
-            .find(|i| i.text == "src/ui/statusbar.rs")
-            .unwrap();
-        if label == "1280x720" {
-            assert_eq!(path.fitted_text, "src/ui/statusbar.rs");
-        } else {
-            assert!(!path.fitted_text.is_empty());
-            assert!(path.fitted_text.ends_with('…') || path.fitted_text == "src/ui/statusbar.rs");
+        // The active-file path is gone from the bar; the first left item is the dirty dot.
+        assert_eq!(out.items.iter().filter(|i| i.side == Side::Left).count(), 3);
+    }
+}
+
+#[test]
+fn statusbar_paints_no_file_path() {
+    for (label, size) in sizes() {
+        let model = full_model(
+            "feature/statusbar-typography-and-vertical-alignment-fix",
+            "Ada Lovelace committed this line two days ago on a long-running branch",
+        );
+        let (out, shapes) = capture(
+            size,
+            &model,
+            Some(&format!("statusbar-no-path-{label}.png")),
+        );
+        assert_inside(&shapes, size);
+        for it in &out.items {
+            assert!(
+                !looks_like_path(&it.text) && !looks_like_path(&it.fitted_text),
+                "status bar painted a file path at {label}: {:?}",
+                it.fitted_text
+            );
+        }
+        for text in painted_texts(&shapes) {
+            assert!(
+                !looks_like_path(&text),
+                "status bar shape painted a file path at {label}: {text:?}"
+            );
         }
     }
+}
+
+fn looks_like_path(text: &str) -> bool {
+    if text.contains(":/") || text.contains(":\\") {
+        return true;
+    }
+    let has_sep = text.contains('/') || text.contains('\\');
+    let last = text.rsplit(['/', '\\']).next().unwrap_or(text);
+    has_sep && last.contains('.')
+}
+
+fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+    fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    walk(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for s in shapes {
+        walk(&s.shape, &mut out);
+    }
+    out
 }
 
 #[test]
@@ -445,50 +487,42 @@ fn statusbar_progress_chip_is_aligned() {
 
 #[test]
 fn statusbar_long_labels_ellipsize_without_overflow() {
-    let long_path =
-        "C:/Users/Superior/projects/oxicode/src/ui/statusbar.rs and a very long file name.rs";
     let long_branch = "feature/statusbar-typography-and-vertical-alignment-fix";
     let long_blame = "Ada Lovelace committed this line two days ago on a long-running branch";
     for (label, size) in sizes() {
-        let model = full_model(long_path, long_branch, long_blame);
+        let model = full_model(long_branch, long_blame);
         let (out, shapes) = capture(size, &model, Some(&format!("statusbar-long-{label}.png")));
-        check_alignment(&out, 4, 10);
+        check_alignment(&out, 3, 10);
         assert_inside(&shapes, size);
-        let path = out.items.iter().find(|i| i.text == long_path).unwrap();
-        assert!(
-            path.fitted_text.ends_with('…'),
-            "long path should ellipsize, got {:?}",
-            path.fitted_text
-        );
-        assert!(
-            path.fitted_text.chars().count() < long_path.chars().count(),
-            "long path was not shortened"
-        );
         let branch = out.items.iter().find(|i| i.text == long_branch).unwrap();
         assert!(
             branch.fitted_text.ends_with('…'),
             "long branch should ellipsize, got {:?}",
             branch.fitted_text
         );
+        assert!(
+            branch.fitted_text.chars().count() < long_branch.chars().count(),
+            "long branch was not shortened"
+        );
+        let blame = out.items.iter().find(|i| i.text == long_blame).unwrap();
         if label == "1000x620" {
-            let blame = out.items.iter().find(|i| i.text == long_blame).unwrap();
             assert!(
                 blame.fitted_text.ends_with('…'),
                 "long blame should ellipsize at 1000px, got {:?}",
                 blame.fitted_text
             );
         }
+        assert!(
+            blame.text_rect.is_some(),
+            "blame should still paint at {label}"
+        );
     }
 }
 
 #[test]
 fn statusbar_reports_narrow_window_without_overflow() {
     // Far narrower than supported: items drop rather than paint past the edge.
-    let model = full_model(
-        "src/ui/statusbar.rs",
-        "feature/statusbar-polish",
-        "Ada Lovelace · 2 days ago",
-    );
+    let model = full_model("feature/statusbar-polish", "Ada Lovelace · 2 days ago");
     let size = vec2(560.0, 400.0);
     let (out, shapes) = capture(size, &model, None);
     let bar = out.bar;
@@ -580,11 +614,7 @@ fn click_bar(model: &Model, target: &str) -> Vec<Action> {
 
 #[test]
 fn statusbar_clickable_items_report_their_actions() {
-    let model = full_model(
-        "src/ui/statusbar.rs",
-        "feature/statusbar-polish",
-        "Ada Lovelace · 2 days ago",
-    );
+    let model = full_model("feature/statusbar-polish", "Ada Lovelace · 2 days ago");
     assert_eq!(
         click_bar(&model, "2 warnings"),
         vec![Action::ToggleProblems]

@@ -5,7 +5,6 @@
 
 mod changes;
 pub mod composer;
-mod pending;
 mod style;
 mod tabs;
 mod templates;
@@ -421,9 +420,6 @@ pub struct AgentUi {
     pub turn_checkpoints: Vec<crate::checkpoints::TurnCheckpointView>,
     /// Checkpoint id awaiting the person's confirm click.
     pub revert_confirm: Option<u64>,
-    /// Agent edits staged and waiting for Apply / Reject in the review strip.
-    pub pending_edits: Vec<crate::agent::pending::PendingEdit>,
-    pub pending_open: bool,
     /// Prompt templates manager window.
     pub templates_open: bool,
     pub templates_draft: ManagerDraft,
@@ -434,7 +430,6 @@ impl AgentUi {
         Self {
             changes_open: true,
             todos_open: true,
-            pending_open: true,
             ..Default::default()
         }
     }
@@ -499,12 +494,6 @@ pub enum AgentAction {
     },
     /// Restore a deleted conversation from the sidebar's undo bar.
     RestoreSession(Box<crate::agent::sessions::SessionRecord>),
-    /// Apply one staged pending edit to disk.
-    ApplyPending(u64),
-    /// Discard one staged pending edit.
-    RejectPending(u64),
-    ApplyAllPending,
-    RejectAllPending,
 }
 
 /// The agent actions offered on a text selection in the editor.
@@ -698,29 +687,6 @@ fn show_pane(
         egui::pos2(avail.right(), bottom),
     );
     bottom -= composer_h;
-
-    // 1.5) Pending edits: changes staged for review before they land on disk.
-    let session_pending: Vec<crate::agent::pending::PendingEdit> = state
-        .pending_edits
-        .iter()
-        .filter(|e| match (e.session.as_deref(), data.active.as_deref()) {
-            (Some(a), Some(b)) => a == b,
-            (Some(_), None) => false,
-            _ => true,
-        })
-        .cloned()
-        .collect();
-    if !session_pending.is_empty() {
-        let h = pending::height(session_pending.len(), state.pending_open);
-        let rect = egui::Rect::from_min_max(
-            egui::pos2(avail.left() + 14.0, bottom - h),
-            egui::pos2(avail.right() - 14.0, bottom),
-        );
-        bottom -= h;
-        let mut child = child_ui(ui, rect);
-        let refs: Vec<&crate::agent::pending::PendingEdit> = session_pending.iter().collect();
-        pending::strip(&mut child, &refs, state, theme, actions);
-    }
 
     // 2) CHANGES: this session's edits with Keep / Reject.
     let session = data.active.clone().unwrap_or_default();

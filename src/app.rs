@@ -116,10 +116,10 @@ pub struct OxiApp {
     agent: AgentData,
     agent_ui: AgentUi,
     agent_cmd: agent::WorkerHandle,
+    /// Last "Full auto approvals" value handed to the agent worker.
+    agent_full_auto: bool,
     /// Per-turn snapshots of files the agent changed, for "Revert this turn".
     checkpoints: crate::checkpoints::Checkpoints,
-    /// Agent edits held until the person applies or rejects them.
-    pending_edits: crate::agent::pending::PendingEdits,
     agent_rx: Receiver<Ev>,
     palette: PaletteState,
     /// Run Task picker: Cargo, npm and Make tasks from the workspace root.
@@ -1140,6 +1140,8 @@ impl OxiApp {
         let (ev_tx, agent_rx) = channel();
         let notifier = crate::notify::Notifier::spawn();
         let agent_cmd = agent::spawn(ev_tx, notifier.sender());
+        let full_auto = settings.full_auto;
+        agent_cmd.send(Cmd::SetFullAuto(full_auto));
         let app_dir = settings.initial_folder().map(|p| p.display().to_string());
         let agent_store = {
             let mut store = crate::agent::sessions::SessionStore::load();
@@ -1224,9 +1226,9 @@ impl OxiApp {
                 ..AgentUi::new()
             },
             agent_cmd,
+            agent_full_auto: full_auto,
             agent_rx,
             checkpoints: crate::checkpoints::Checkpoints::new(),
-            pending_edits: crate::agent::pending::PendingEdits::new(),
             palette: PaletteState::default(),
             task_palette: crate::ui::task_palette::TaskPaletteState::default(),
             trash: crate::ui::trash_view::TrashState::default(),
@@ -2355,6 +2357,16 @@ _Exported from OxiCode_
             error: self.settings.sound_error.clone(),
             alert: self.settings.sound_alert.clone(),
         });
+    }
+
+    /// Keep the agent worker's Full auto flag in step with the live setting,
+    /// whether it was toggled from the command palette or the settings page.
+    fn sync_agent_full_auto(&mut self) {
+        if self.agent_full_auto != self.settings.full_auto {
+            self.agent_full_auto = self.settings.full_auto;
+            self.agent_cmd
+                .send(Cmd::SetFullAuto(self.settings.full_auto));
+        }
     }
 
     /// The volume each notification is played at, or the default 80 %.
@@ -4669,57 +4681,6 @@ _Exported from OxiCode_
                     };
                     self.save_user_settings();
                 }
-                AgentAction::ApplyPending(id) => match self.pending_edits.apply(id) {
-                    Ok(edit) => {
-                        crate::checkpoints::reload_buffers(
-                            &mut self.open,
-                            std::slice::from_ref(&edit.path),
-                        );
-                        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
-                        self.sync_pending_to_panes();
-                        self.toast(format!("Applied {}", edit.rel), false);
-                    }
-                    Err(err) => self.toast(err, true),
-                },
-                AgentAction::RejectPending(id) => match self.pending_edits.reject(id) {
-                    Ok(edit) => {
-                        crate::checkpoints::reload_buffers(
-                            &mut self.open,
-                            std::slice::from_ref(&edit.path),
-                        );
-                        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
-                        self.sync_pending_to_panes();
-                        self.toast(format!("Rejected {}", edit.rel), false);
-                    }
-                    Err(err) => self.toast(err, true),
-                },
-                AgentAction::ApplyAllPending => {
-                    let session = self.agent.active.clone();
-                    let (done, errors) = self.pending_edits.apply_all(session.as_deref());
-                    let paths: Vec<std::path::PathBuf> =
-                        done.iter().map(|e| e.path.clone()).collect();
-                    crate::checkpoints::reload_buffers(&mut self.open, &paths);
-                    self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
-                    self.sync_pending_to_panes();
-                    if !done.is_empty() {
-                        self.toast(format!("Applied {} file(s)", done.len()), false);
-                    }
-                    if let Some(err) = errors.into_iter().next() {
-                        self.toast(err, true);
-                    }
-                }
-                AgentAction::RejectAllPending => {
-                    let session = self.agent.active.clone();
-                    let done = self.pending_edits.reject_all(session.as_deref());
-                    let paths: Vec<std::path::PathBuf> =
-                        done.iter().map(|e| e.path.clone()).collect();
-                    crate::checkpoints::reload_buffers(&mut self.open, &paths);
-                    self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
-                    self.sync_pending_to_panes();
-                    if !done.is_empty() {
-                        self.toast(format!("Rejected {} file(s)", done.len()), false);
-                    }
-                }
                 AgentAction::SetReasoning(variant) => {
                     self.settings.reasoning = variant;
                     self.save_user_settings();
@@ -6648,6 +6609,7 @@ _Exported from OxiCode_
             C::ToggleFullAuto => {
                 self.settings.full_auto = !self.settings.full_auto;
                 self.save_user_settings();
+                self.sync_agent_full_auto();
                 self.toast(
                     format!(
                         "Full auto approvals {}",
@@ -6713,10 +6675,6 @@ _Exported from OxiCode_
 
     fn active_session_model(&self) -> Option<crate::config::ModelChoice> {
         self.model_for_session(self.agent.active.as_deref())
-    }
-
-    fn sync_pending_to_panes(&mut self) {
-        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
     }
 
     /// Draw the prompt-templates manager window and persist its edits.
@@ -8875,15 +8833,6 @@ _Exported from OxiCode_
 
         if let Some(idx) = self.active {
             if let Some(file) = self.open.get(idx) {
-                let rel = file
-                    .buffer
-                    .path
-                    .as_ref()
-                    .map(|p| crate::util::display_path(p, self.workspace.as_deref()))
-                    .unwrap_or_default();
-                model
-                    .left
-                    .push(statusbar::Item::new(rel, t.text_dim).shrink().priority(9));
                 if file.buffer.dirty {
                     model
                         .left
@@ -9169,22 +9118,6 @@ _Exported from OxiCode_
             self.workspace.as_deref(),
         );
         self.agent_ui.turn_checkpoints = self.checkpoints.view_for(self.agent.active.as_deref());
-        let staged = self.pending_edits.observe(
-            self.agent.active.as_deref(),
-            &self.agent.messages,
-            self.workspace.as_deref(),
-            &self.checkpoints,
-        );
-        if staged > 0 {
-            let paths: Vec<std::path::PathBuf> = self
-                .pending_edits
-                .edits()
-                .iter()
-                .map(|e| e.path.clone())
-                .collect();
-            crate::checkpoints::reload_buffers(&mut self.open, &paths);
-        }
-        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
         if self.agent_ui.mention_files.is_empty() {
             if let Some(root) = &self.workspace {
                 self.agent_ui.mention_files = fs_ops::index_files(root, fs_ops::MAX_INDEX_FILES);
@@ -11215,6 +11148,7 @@ _Exported from OxiCode_
                 self.applied_font = self.settings.mono_size;
                 self.applied_scale = self.settings.ui_scale;
                 self.save_user_settings();
+                self.sync_agent_full_auto();
                 self.agent_cmd.send(Cmd::ConfigureOllama {
                     base_url: self.settings.ollama_base_url.clone(),
                 });
@@ -11580,6 +11514,7 @@ impl eframe::App for OxiApp {
         let ctx = ui.ctx().clone();
         self.window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.sync_notifications();
+        self.sync_agent_full_auto();
         if !self.fitted_window {
             if self.settings.maximized {
                 self.fitted_window = true;
