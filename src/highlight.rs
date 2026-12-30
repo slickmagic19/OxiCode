@@ -431,6 +431,8 @@ fn classify_names(scopes: &[&str], text: &str) -> Tok {
             || s.contains("meta.macro")
             || s.contains("support.macro")
             || s.contains("entity.name.macro")
+            || s.contains("doctype")
+            || s.contains("punctuation.section.embedded")
     }) {
         return Tok::Macro;
     }
@@ -447,12 +449,15 @@ fn classify_names(scopes: &[&str], text: &str) -> Tok {
             || s.contains("support.type.property-name")
             || s.contains("meta.property-name")
             || s.contains("variable.other.readwrite.alias")
+            || s.contains("variable.other.php")
+            || s.contains("variable.parameter.php")
+            || s.contains("meta.property.object")
             || (s.contains("entity.other.attribute-name") && !s.ends_with(".css"))
     }) {
         return Tok::Prop;
     }
     if any(&|s| {
-        s.contains("string")
+        (s.starts_with("string") || s.starts_with("meta.string"))
             && (!s.contains("string.unquoted")
                 || s.contains("heredoc")
                 || s.contains("string.unquoted.block"))
@@ -465,7 +470,11 @@ fn classify_names(scopes: &[&str], text: &str) -> Tok {
     if any(&|s| s.contains("support.constant.color")) {
         return Tok::Type;
     }
-    if any(&|s| s.contains("constant.language") || s.contains("constant.other.keywords")) {
+    if any(&|s| {
+        s.contains("constant.language")
+            || s.contains("constant.other.keywords")
+            || s.contains("variable.language")
+    }) {
         return Tok::Keyword;
     }
     if any(&|s| s.contains("constant.character")) {
@@ -1469,5 +1478,55 @@ mod tests {
         assert!(spans.iter().any(|s| s.tok == Tok::Keyword));
         let (spans, _) = h.line("", LexState::Str('"'));
         assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn web_language_scopes_resolve_in_bundled_syntax_set() {
+        for lang in [Lang::Html, Lang::Css, Lang::JavaScript, Lang::Php] {
+            let scope = syntax_scope(lang).expect("web language has a scope");
+            let found = Scope::new(scope)
+                .ok()
+                .and_then(|s| syntaxes().find_syntax_by_scope(s));
+            assert!(
+                found.is_some(),
+                "{:?}: scope {scope} is not in the set",
+                lang
+            );
+            assert!(Highlighter::new(lang).syntax.is_some());
+        }
+    }
+
+    #[test]
+    fn php_variables_builtins_and_tags_are_classified() {
+        let h = Highlighter::new(Lang::Php);
+        let found = words(&h, "<?php echo strlen($s) . 'z' . $x; ?>");
+        assert!(found.iter().any(|(t, w)| *t == Tok::Macro && w == "<?php"));
+        assert!(found.iter().any(|(t, w)| *t == Tok::Macro && w == "?>"));
+        assert!(found.iter().any(|(t, w)| *t == Tok::Func && w == "strlen"));
+        assert!(found.iter().any(|(t, w)| *t == Tok::Prop && w == "$s"));
+        assert!(found.iter().any(|(t, w)| *t == Tok::Prop && w == "$x"));
+        assert!(found.iter().any(|(t, w)| *t == Tok::Punct && w == "."));
+        assert!(found.iter().any(|(t, w)| *t == Tok::Str && w == "'z'"));
+    }
+
+    #[test]
+    fn javascript_language_keywords_and_members_are_classified() {
+        let h = Highlighter::new(Lang::JavaScript);
+        let found = words(&h, "class C extends B { m() { super(); this.y = 1; } }");
+        assert!(found
+            .iter()
+            .any(|(t, w)| *t == Tok::Keyword && w == "super"));
+        assert!(found.iter().any(|(t, w)| *t == Tok::Keyword && w == "this"));
+        assert!(found.iter().any(|(t, w)| *t == Tok::Prop && w == "y"));
+        assert!(found.iter().any(|(t, w)| *t == Tok::Type && w == "C"));
+    }
+
+    #[test]
+    fn html_doctype_has_its_own_token() {
+        let h = Highlighter::new(Lang::Html);
+        let found = words(&h, "<!DOCTYPE html>");
+        assert!(found
+            .iter()
+            .any(|(t, w)| *t == Tok::Macro && w.contains("DOCTYPE")));
     }
 }
