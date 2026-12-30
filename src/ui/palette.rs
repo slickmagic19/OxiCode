@@ -22,6 +22,7 @@ pub enum PaletteMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     OpenFolder,
+    AddFolderToWorkspace,
     Save,
     SaveAll,
     ReopenTab,
@@ -156,6 +157,11 @@ pub fn theme_choices() -> Vec<(String, ThemeChoice)> {
 pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
     vec![
         ("Open Folder…", Command::OpenFolder, "Ctrl+O"),
+        (
+            "Add Folder to Workspace…",
+            Command::AddFolderToWorkspace,
+            "Ctrl+Alt+Shift+O",
+        ),
         ("Open Recent Workspace…", Command::OpenRecentWorkspace, ""),
         ("Save File", Command::Save, "Ctrl+S"),
         ("Save All Files", Command::SaveAll, "Ctrl+Alt+S"),

@@ -177,6 +177,13 @@ pub const ACTIONS: &[Action] = &[
         default: "Ctrl+O",
     },
     Action {
+        id: "add_folder",
+        title: "Add Folder to Workspace",
+        desc: "Add another root folder to the current workspace.",
+        category: "Files",
+        default: "Ctrl+Alt+Shift+O",
+    },
+    Action {
         id: "open_trash",
         title: "Open Trash",
         desc: "Browse deleted files and restore them.",
@@ -651,6 +658,7 @@ pub fn action_id_for_command(cmd: crate::ui::palette::Command) -> &'static str {
     use crate::ui::palette::Command as C;
     match cmd {
         C::OpenFolder => "open_folder",
+        C::AddFolderToWorkspace => "add_folder",
         C::OpenRecentWorkspace => "open_recent",
         C::Save => "save",
         C::SaveAll => "save_all",

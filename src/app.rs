@@ -246,7 +246,6 @@ pub struct OxiApp {
     /// First frame a buffer was seen dirty, for Auto Save.
     autosave_at: Option<Instant>,
     /// The split pane a New Chat request belongs to.
-    pending_new_pane: usize,
     /// The session store changed and should be flushed to disk.
     agent_store_dirty: bool,
     agent_store_saved_at: Instant,
@@ -853,11 +852,7 @@ fn toast_text_color(toast: &Toast, theme: &theme::Theme) -> Color32 {
 /// Paints the toast stack in the bottom-right corner, updates hover/pause
 /// state, applies clicks (link or close button, plus Esc for the newest), and
 /// removes toasts that were closed or ran out of time.
-pub fn show_toast_layer(
-    ctx: &egui::Context,
-    toasts: &mut Vec<Toast>,
-    esc: bool,
-) -> ToastLayer {
+pub fn show_toast_layer(ctx: &egui::Context, toasts: &mut Vec<Toast>, esc: bool) -> ToastLayer {
     let mut layer = ToastLayer::default();
     if toasts.is_empty() {
         return layer;
@@ -957,11 +952,7 @@ pub fn show_toast_layer(
                         rect.bottom() - 1.0,
                     ),
                 );
-                let bar_color = if toast.error {
-                    theme.red
-                } else {
-                    theme.accent
-                };
+                let bar_color = if toast.error { theme.red } else { theme.accent };
                 painter.rect_filled(bar_rect, CornerRadius::same(1), bar_color);
                 if let Some(url) = &toast.url {
                     let text_rect = egui::Rect::from_min_max(
@@ -971,11 +962,8 @@ pub fn show_toast_layer(
                             rect.bottom(),
                         ),
                     );
-                    let link = ui.interact(
-                        text_rect,
-                        Id::unique(("toast-link", i)),
-                        Sense::click(),
-                    );
+                    let link =
+                        ui.interact(text_rect, Id::unique(("toast-link", i)), Sense::click());
                     if link.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -990,8 +978,7 @@ pub fn show_toast_layer(
                     ),
                     Vec2::splat(TOAST_CLOSE),
                 );
-                let close =
-                    ui.interact(close_rect, Id::unique(("toast-close", i)), Sense::click());
+                let close = ui.interact(close_rect, Id::unique(("toast-close", i)), Sense::click());
                 let close_color = if close.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     ui.painter().rect_filled(
@@ -1165,7 +1152,6 @@ impl OxiApp {
             fullscreen: false,
             want_fullscreen: None,
             autosave_at: None,
-            pending_new_pane: 0,
             agent_store_dirty: false,
             agent_store_saved_at: Instant::now(),
             applied_font: settings.mono_size,
@@ -3806,7 +3792,10 @@ _Exported from OxiCode_
             Ok(None) => self.open_pr_dialog(),
             Ok(Some(info)) => {
                 self.toast_link(
-                    format!("Pull request #{} is already open: {}", info.number, info.url),
+                    format!(
+                        "Pull request #{} is already open: {}",
+                        info.number, info.url
+                    ),
                     info.url.clone(),
                 );
             }
@@ -3814,7 +3803,10 @@ _Exported from OxiCode_
                 if err == crate::git::GH_MISSING_HELP {
                     self.toast(err, true);
                 } else {
-                    self.toast(format!("Pushed, but could not check pull requests: {err}"), true);
+                    self.toast(
+                        format!("Pushed, but could not check pull requests: {err}"),
+                        true,
+                    );
                 }
             }
         }
@@ -3865,9 +3857,8 @@ _Exported from OxiCode_
         };
         let status = crate::git::status(&root);
         if !status.repo {
-            self.git.commit_ai = crate::ui::git_view::AiState::Error(
-                "This folder is not a git repository.".into(),
-            );
+            self.git.commit_ai =
+                crate::ui::git_view::AiState::Error("This folder is not a git repository.".into());
             return;
         }
         match crate::git::commit_diff_text(&root) {
@@ -3879,11 +3870,10 @@ _Exported from OxiCode_
                     .collect();
                 let prompt = crate::git::build_commit_prompt(&status.branch, &files, &diff);
                 let model = self.settings.model.clone();
-                self.git
-                    .start_commit_message(
-                        std::sync::Arc::new(crate::ui::git_view::KiloAssistant { model }),
-                        prompt,
-                    );
+                self.git.start_commit_message(
+                    std::sync::Arc::new(crate::ui::git_view::KiloAssistant { model }),
+                    prompt,
+                );
             }
             Err(err) => {
                 self.git.commit_ai = crate::ui::git_view::AiState::Error(err);
@@ -3927,11 +3917,10 @@ _Exported from OxiCode_
         let diff = crate::git::branch_diff_text(&root, &base).unwrap_or_default();
         let prompt = crate::git::build_pr_prompt(&branch, &base, &commits, &diff);
         let model = self.settings.model.clone();
-        self.git
-            .start_pr_draft(
-                std::sync::Arc::new(crate::ui::git_view::KiloAssistant { model }),
-                prompt,
-            );
+        self.git.start_pr_draft(
+            std::sync::Arc::new(crate::ui::git_view::KiloAssistant { model }),
+            prompt,
+        );
     }
 
     /// Run `gh pr create` off the UI thread for the dialog's draft.
@@ -4192,22 +4181,16 @@ _Exported from OxiCode_
                     }
                 }
                 Ev::SessionCreated(id) => {
-                    let pane = self.pending_new_pane.min(1);
-                    self.pending_new_pane = 0;
                     self.agent.active = Some(id.clone());
                     self.agent.store.ensure_record(&id, now_ms());
                     self.agent_store_dirty = true;
-                    self.agent_ui.pane_sessions[pane] = Some(id.clone());
-                    if pane == 0 && !self.agent_ui.split {
-                        self.agent_ui.pane_sessions[0] = Some(id.clone());
-                    }
                     self.agent.messages.clear();
                     self.agent.todos.clear();
                     self.agent.run_error = None;
                     self.agent.run = crate::agent::RunStatus::Idle;
                     self.agent.messages_loading = true;
                     self.agent_cmd.send(Cmd::SelectSession(id));
-                    self.pending_session_focus = pane == 0;
+                    self.pending_session_focus = true;
                     self.remember_session();
                 }
                 Ev::SessionGone(id) => {
@@ -4307,28 +4290,12 @@ _Exported from OxiCode_
         }
     }
 
-    /// Send the draft from one split pane to that pane's conversation without
-    /// touching the other pane's draft, transcript or session.
-    fn submit_pane_send(&mut self, pane: usize) {
-        let pane = if self.agent_ui.split { pane.min(1) } else { 0 };
-        let target = if self.agent_ui.split {
-            self.agent_ui.pane_sessions[pane]
-                .clone()
-                .or_else(|| (pane == 0).then(|| self.agent.active.clone()).flatten())
-        } else {
-            self.agent.active.clone()
-        };
+    /// Send the composer draft to the active conversation.
+    fn submit_send(&mut self) {
+        let target = self.agent.active.clone();
         let (mut text, mut atts) = {
-            let ui_state = if pane == 0 {
-                &mut self.agent_ui
-            } else {
-                match self.agent_ui.second.as_deref_mut() {
-                    Some(second) => second,
-                    None => return,
-                }
-            };
-            let text = ui_state.composer.trim().to_string();
-            let atts = std::mem::take(&mut ui_state.attachments);
+            let text = self.agent_ui.composer.trim().to_string();
+            let atts = std::mem::take(&mut self.agent_ui.attachments);
             (text, atts)
         };
         let (mention_atts, mention_notices) =
@@ -4366,23 +4333,18 @@ _Exported from OxiCode_
             ));
         }
         if !atts.is_empty() {
-            let ui_state = if pane == 0 {
-                &mut self.agent_ui
-            } else {
-                self.agent_ui.second.as_deref_mut().unwrap()
-            };
-            ui_state.next_att_id += 1;
-            let id = format!("a{}", ui_state.next_att_id);
+            self.agent_ui.next_att_id += 1;
+            let id = format!("a{}", self.agent_ui.next_att_id);
             text.push_str(&format!("\n[[oxi:att:{id}]]"));
-            ui_state.sent.push((id, atts));
-            if ui_state.sent.len() > 24 {
-                ui_state.sent.remove(0);
+            self.agent_ui.sent.push((id, atts));
+            if self.agent_ui.sent.len() > 24 {
+                self.agent_ui.sent.remove(0);
             }
         }
         if text.is_empty() {
             return;
         }
-        // Route the worker to this pane's conversation before sending.
+        // Route the worker to the active conversation before sending.
         if let Some(session) = &target {
             if self.agent.active.as_deref() != Some(session.as_str()) {
                 self.agent_cmd.send(Cmd::SelectSession(session.clone()));
@@ -4408,16 +4370,9 @@ _Exported from OxiCode_
             &open_paths,
             message_count,
         );
-        {
-            let ui_state = if pane == 0 {
-                &mut self.agent_ui
-            } else {
-                self.agent_ui.second.as_deref_mut().unwrap()
-            };
-            ui_state.revert_confirm = None;
-            ui_state.composer.clear();
-            ui_state.stick_bottom = true;
-        }
+        self.agent_ui.revert_confirm = None;
+        self.agent_ui.composer.clear();
+        self.agent_ui.stick_bottom = true;
         self.agent.error = None;
         self.agent.run_error = None;
         let model = self.model_for_session(target.as_deref());
@@ -4430,55 +4385,6 @@ _Exported from OxiCode_
         });
     }
 
-    /// Route an action that came from split pane B. Sends and session picks
-    /// stay inside that pane; everything else falls through to the shared
-    /// handler.
-    fn handle_pane_action(&mut self, pane: usize, action: AgentAction) {
-        if pane == 0 {
-            self.handle_agent_actions(vec![action]);
-            return;
-        }
-        match action {
-            AgentAction::Send => self.submit_pane_send(1),
-            AgentAction::SelectSession(id) => {
-                self.handle_agent_actions(vec![AgentAction::SelectInPane { pane: 1, id }]);
-            }
-            AgentAction::NewSession => {
-                self.agent_ui.focused_pane = 1;
-                self.pending_new_pane = 1;
-                self.agent_cmd.send(Cmd::NewSession);
-            }
-            AgentAction::Suggest(text) => {
-                if let Some(second) = self.agent_ui.second.as_deref_mut() {
-                    second.composer = text;
-                    second.focus_composer = true;
-                }
-            }
-            AgentAction::EditPrompt(idx) => {
-                let id = self.agent_ui.pane_sessions[1].clone();
-                let msg = id.as_deref().and_then(|id| {
-                    self.agent
-                        .store
-                        .messages_for(id)
-                        .into_iter()
-                        .nth(idx)
-                        .or_else(|| {
-                            (self.agent.active.as_deref() == Some(id))
-                                .then(|| self.agent.messages.get(idx).cloned())
-                                .flatten()
-                        })
-                });
-                if let Some(msg) = msg {
-                    if let Some(second) = self.agent_ui.second.as_deref_mut() {
-                        second.composer = msg.plain_text();
-                        second.focus_composer = true;
-                    }
-                }
-            }
-            other => self.handle_agent_actions(vec![other]),
-        }
-    }
-
     fn save_agent_store(&mut self) {
         self.agent.store.save();
         self.agent_store_dirty = false;
@@ -4489,15 +4395,9 @@ _Exported from OxiCode_
         for action in actions {
             match action {
                 AgentAction::NewSession => {
-                    if self.agent_ui.split && self.agent_ui.focused_pane == 1 {
-                        self.pending_new_pane = 1;
-                    } else {
-                        self.pending_new_pane = 0;
-                    }
                     self.agent_cmd.send(Cmd::NewSession);
                 }
                 AgentAction::SelectSession(id) => {
-                    self.agent_ui.pane_sessions[0] = Some(id.clone());
                     if self.agent.active.as_deref() != Some(id.as_str()) {
                         self.agent.messages.clear();
                         self.agent.todos.clear();
@@ -4513,36 +4413,8 @@ _Exported from OxiCode_
                     if let Some(rec) = self.agent.store.remove(&id) {
                         let _ = rec;
                     }
-                    if self.agent_ui.pane_sessions[0].as_deref() == Some(id.as_str()) {
-                        self.agent_ui.pane_sessions[0] = None;
-                    }
-                    if self.agent_ui.pane_sessions[1].as_deref() == Some(id.as_str()) {
-                        self.agent_ui.pane_sessions[1] = None;
-                    }
                     self.save_agent_store();
                     self.agent_cmd.send(Cmd::DeleteSession(id));
-                }
-                AgentAction::ToggleSplit => {
-                    if !self.agent_ui.split {
-                        let active = self.agent.active.clone();
-                        let other = self
-                            .agent
-                            .store
-                            .filtered("")
-                            .iter()
-                            .map(|r| r.id.clone())
-                            .find(|id| Some(id) != active.as_ref());
-                        let templates = self.agent_ui.templates.clone();
-                        let mention_files = self.agent_ui.mention_files.clone();
-                        self.agent_ui
-                            .toggle_split(active.as_deref(), other.as_deref());
-                        if let Some(second) = self.agent_ui.second.as_deref_mut() {
-                            second.templates = templates;
-                            second.mention_files = mention_files;
-                        }
-                    } else {
-                        self.agent_ui.toggle_split(None, None);
-                    }
                 }
                 AgentAction::RenameSessionTo { id, title } => {
                     self.agent.store.rename(&id, &title);
@@ -4557,23 +4429,6 @@ _Exported from OxiCode_
                     self.agent.store.restore(*record);
                     self.save_agent_store();
                     self.agent_cmd.send(Cmd::Refresh);
-                }
-                AgentAction::SelectInPane { pane, id } => {
-                    let pane = pane.min(1);
-                    self.agent_ui.select_in_pane(pane, &id);
-                    if self.agent.active.as_deref() != Some(id.as_str()) {
-                        self.agent.messages.clear();
-                        self.agent.todos.clear();
-                        self.agent.messages_loading = true;
-                        self.agent.run_error = None;
-                    }
-                    self.agent.active = Some(id.clone());
-                    self.agent.run = crate::agent::RunStatus::Idle;
-                    self.agent_cmd.send(Cmd::SelectSession(id));
-                    self.remember_session();
-                }
-                AgentAction::Pane { pane, action } => {
-                    self.handle_pane_action(pane, *action);
                 }
                 AgentAction::Refresh => self.agent_cmd.send(Cmd::Refresh),
                 AgentAction::Restart => {
@@ -4639,7 +4494,7 @@ _Exported from OxiCode_
                         self.agent_ui.attachments.remove(idx);
                     }
                 }
-                AgentAction::Send => self.submit_pane_send(0),
+                AgentAction::Send => self.submit_send(),
                 AgentAction::KeepChange { path, fp } => {
                     let session = self.agent.active.clone().unwrap_or_default();
                     self.agent_ui
@@ -5389,6 +5244,9 @@ _Exported from OxiCode_
         }
         if hit("open_folder") {
             self.choose_folder();
+        }
+        if hit("add_folder") {
+            self.choose_add_folder();
         }
         if hit("save_as") {
             self.save_as_active();
@@ -6617,6 +6475,7 @@ _Exported from OxiCode_
         use palette::Command as C;
         match cmd {
             C::OpenFolder => self.choose_folder(),
+            C::AddFolderToWorkspace => self.choose_add_folder(),
             C::OpenRecentWorkspace => self.open_palette(PaletteMode::Recent),
             C::RunTestAtCursor | C::RunAllTests => {}
             C::Save => self.save_active(),
@@ -6835,11 +6694,7 @@ _Exported from OxiCode_
     }
 
     fn sync_pending_to_panes(&mut self) {
-        let edits = self.pending_edits.edits().to_vec();
-        self.agent_ui.pending_edits = edits.clone();
-        if let Some(second) = self.agent_ui.second.as_deref_mut() {
-            second.pending_edits = edits;
-        }
+        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
     }
 
     /// Draw the prompt-templates manager window and persist its edits.
@@ -9424,9 +9279,6 @@ _Exported from OxiCode_
             crate::checkpoints::reload_buffers(&mut self.open, &paths);
         }
         self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
-        if let Some(second) = self.agent_ui.second.as_deref_mut() {
-            second.pending_edits = self.pending_edits.edits().to_vec();
-        }
         if self.agent_ui.mention_files.is_empty() {
             if let Some(root) = &self.workspace {
                 self.agent_ui.mention_files = fs_ops::index_files(root, fs_ops::MAX_INDEX_FILES);
@@ -9493,7 +9345,8 @@ _Exported from OxiCode_
             if form.ollama || form.provider.trim().eq_ignore_ascii_case("ollama") {
                 let model_id = form.model_id.trim().to_string();
                 if model_id.is_empty() {
-                    form.error = Some("Enter an Ollama model name, for example qwen2.5-coder:7b.".into());
+                    form.error =
+                        Some("Enter an Ollama model name, for example qwen2.5-coder:7b.".into());
                     form.submit = false;
                     self.add_model = Some(form);
                     return;
@@ -12244,15 +12097,7 @@ impl eframe::App for OxiApp {
         }
 
         if self.agent_open {
-            // Split chat needs room for two transcripts and the sidebar; widen
-            // the panel for the split view without changing the saved width.
-            let panel_w = if self.agent_ui.split {
-                let avail = ui.available_width();
-                let want = (avail * 0.72).clamp(self.agent_width, 880.0);
-                want.min((avail - 220.0).max(self.agent_width))
-            } else {
-                self.agent_width
-            };
+            let panel_w = self.agent_width;
             let panel = egui::Panel::right("agent")
                 .resizable(false)
                 .default_size(panel_w)

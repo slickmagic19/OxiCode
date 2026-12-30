@@ -236,7 +236,6 @@ fn templates_chip_is_gone_from_the_composer_footer() {
             name: "Review diff".into(),
             prompt: "Review the diff and list risks".into(),
         }];
-        state.templates_popup_open = true;
         for _ in 0..2 {
             run(&ctx, size, panel, Vec::new(), &mut state);
         }

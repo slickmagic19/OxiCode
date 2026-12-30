@@ -12,6 +12,7 @@ use oxicode::fs_ops;
 use oxicode::lang::{self, Lang};
 use oxicode::theme::{self, DARK};
 use oxicode::ui::explorer::{self, EditorRef, TreeState, TreeStyle};
+use oxicode::ui::palette::{self, Command};
 
 fn scratch(tag: &str) -> PathBuf {
     let stamp = std::time::SystemTime::now()
@@ -353,9 +354,29 @@ fn multi_root_explorer_renders_headless() {
             texts.iter().any(|t| t.eq_ignore_ascii_case("beta")),
             "{texts:?}"
         );
-        assert!(texts.iter().any(|t| t == "Add Folder"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t == "Add Folder"),
+            "explorer paints no Add Folder row: {texts:?}"
+        );
         assert!(texts.iter().any(|t| t == "src"), "{texts:?}");
         assert!(texts.iter().any(|t| t == "pkg"), "{texts:?}");
     }
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn palette_keeps_add_folder_and_template_manager_commands() {
+    let cmds = palette::commands();
+    assert!(
+        cmds.iter()
+            .any(|(label, cmd, _)| *label == "Add Folder to Workspace…"
+                && *cmd == Command::AddFolderToWorkspace),
+        "palette offers Add Folder to Workspace…"
+    );
+    assert!(
+        cmds.iter()
+            .any(|(label, cmd, _)| *label == "Manage Prompt Templates…"
+                && *cmd == Command::ManagePromptTemplates),
+        "palette offers Manage Prompt Templates…"
+    );
 }
