@@ -40,6 +40,7 @@ fn ready_data() -> AgentData {
             cli: "kilo".into(),
         },
         connected: true,
+        account_known: true,
         ..AgentData::default()
     }
 }
@@ -324,6 +325,44 @@ fn render_signin_idle_card_at_both_sizes() {
         assert!(
             texts.iter().any(|t| t.contains("without a terminal")),
             "calm description: {texts:?}"
+        );
+    }
+}
+
+#[test]
+fn render_loading_agent_hides_signin_invite_at_both_sizes() {
+    for (label, size) in sizes() {
+        let mut starting = ready_data();
+        starting.status = AgentStatus::Starting;
+        starting.account_known = false;
+        let texts = render_agent_card(
+            size,
+            &format!("signin-loading-starting-{label}.png"),
+            &starting,
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Sign in to Kilo Code")),
+            "{label}: invite must not flash while starting: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Sign in"),
+            "{label}: no sign-in button while starting: {texts:?}"
+        );
+
+        let mut unknown = ready_data();
+        unknown.account_known = false;
+        let texts = render_agent_card(
+            size,
+            &format!("signin-loading-unknown-{label}.png"),
+            &unknown,
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Sign in to Kilo Code")),
+            "{label}: invite must wait for the account answer: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "Sign in"),
+            "{label}: no sign-in button before the account answer: {texts:?}"
         );
     }
 }
