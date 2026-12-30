@@ -943,11 +943,13 @@ fn row(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     content(&mut child);
-    ui.interact(
-        rect,
-        ui.scope_id()
-            .with(("snippet-row", rect.min.x.to_bits(), rect.min.y.to_bits())),
-        Sense::click(),
+    crate::ui::pointer(
+        ui.interact(
+            rect,
+            ui.scope_id()
+                .with(("snippet-row", rect.min.x.to_bits(), rect.min.y.to_bits())),
+            Sense::click(),
+        ),
     )
 }
 

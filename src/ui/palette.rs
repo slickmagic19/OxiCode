@@ -1927,11 +1927,13 @@ fn row(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     content(&mut child);
-    ui.interact(
-        rect,
-        ui.scope_id()
-            .with(("palette-row", rect.min.x.to_bits(), rect.min.y.to_bits())),
-        Sense::click(),
+    crate::ui::pointer(
+        ui.interact(
+            rect,
+            ui.scope_id()
+                .with(("palette-row", rect.min.x.to_bits(), rect.min.y.to_bits())),
+            Sense::click(),
+        ),
     )
 }
 
@@ -2319,6 +2321,11 @@ pub fn breadcrumb_bar(
             Sense::hover()
         };
         let resp = ui.interact(item, ui.make_persistent_id(("crumb-bar", i)), sense);
+        let resp = if target.is_some() {
+            crate::ui::pointer(resp)
+        } else {
+            resp
+        };
         let color = match target {
             Some(_) if resp.hovered() => theme.text,
             Some(_) => theme.text_dim,

@@ -31,6 +31,12 @@ use egui::{vec2, Color32, CornerRadius, Order, Response, RichText, Sense, Stroke
 /// Width every dropdown row shares, so shortcuts line up in a column.
 pub const MENU_W: f32 = 250.0;
 
+/// Pointing-hand cursor for a clickable widget or painted region. Disabled
+/// widgets are never hovered, so they keep the default cursor.
+pub fn pointer(resp: Response) -> Response {
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// One row of a dropdown menu: label left, shortcut right, dimmed when the
 /// action is not available here.
 pub fn menu_item(ui: &mut Ui, theme: &Theme, label: &str, shortcut: &str, enabled: bool) -> bool {
@@ -61,9 +67,7 @@ pub fn menu_item(ui: &mut Ui, theme: &Theme, label: &str, shortcut: &str, enable
             theme.text_faint,
         );
     }
-    if enabled && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    let resp = if enabled { pointer(resp) } else { resp };
     enabled && resp.clicked()
 }
 
@@ -216,6 +220,7 @@ pub fn hscroll(_ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug) -> egui
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, tip: &str, theme: &Theme) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let resp = pointer(resp);
     let (fill, color) = if resp.is_pointer_button_down_on() {
         (Color32::from_white_alpha(14), theme.text)
     } else if resp.hovered() {
@@ -433,6 +438,7 @@ fn button(
     )
     .max(vec2(0.0, min_h));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = pointer(resp);
     let painter = ui.painter();
     match kind {
         ButtonKind::Primary => {

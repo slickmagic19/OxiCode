@@ -504,6 +504,7 @@ fn draw_left(
             for bp in view.breakpoints {
                 let (row, resp) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                let resp = crate::ui::pointer(resp);
                 if resp.hovered() {
                     ui.painter()
                         .rect_filled(row, CornerRadius::same(3), theme.wash(10));
@@ -512,11 +513,11 @@ fn draw_left(
                     pos2(row.left() + 10.0, row.center().y),
                     vec2(16.0, 16.0),
                 );
-                let dot_hit = ui.interact(
+                let dot_hit = crate::ui::pointer(ui.interact(
                     dot_rect,
                     ui.scope_id().with(("bp-dot", bp.path.clone(), bp.line)),
                     Sense::click(),
-                );
+                ));
                 let center = dot_rect.center();
                 match (bp.enabled, bp.verified) {
                     (true, Some(false)) => {
@@ -789,6 +790,7 @@ fn draw_scope_row(
     let reference = scope.variables_reference;
     let open = state.expanded.contains(&reference);
     let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), Sense::click());
+    let resp = crate::ui::pointer(resp);
     if resp.hovered() {
         ui.painter()
             .rect_filled(row, CornerRadius::same(3), theme.wash(10));
@@ -843,6 +845,7 @@ fn draw_variable_list(
         let reference = var.variables_reference;
         let open = reference != 0 && state.expanded.contains(&reference);
         let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
+        let resp = crate::ui::pointer(resp);
         if resp.hovered() {
             ui.painter()
                 .rect_filled(row, CornerRadius::same(3), theme.wash(8));
@@ -932,11 +935,11 @@ fn draw_console(
     );
     let clear =
         Rect::from_center_size(pos2(head.right() - 14.0, head.center().y), vec2(20.0, 18.0));
-    let clear_hit = ui.interact(
+    let clear_hit = crate::ui::pointer(ui.interact(
         clear,
         ui.scope_id().with("debug-console-clear"),
         Sense::click(),
-    );
+    ));
     if clear_hit.hovered() {
         ui.painter()
             .rect_filled(clear, CornerRadius::same(3), theme.wash(14));
