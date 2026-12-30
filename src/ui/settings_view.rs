@@ -778,7 +778,12 @@ fn diagnostics(ui: &mut Ui, theme: &Theme, rows: &mut Rows<'_>) {
         "Diagnostics: Logs & Export",
         "Log file location, the last 40 log lines, open the logs folder and export a diagnostics bundle (API keys and tokens are never included).",
     ) {
+        let top = ui.cursor().top();
         crate::ui::diagnostics_view::show(ui, theme);
+        let bottom = ui.cursor().top();
+        let full = ui.max_rect();
+        let rect = egui::Rect::from_min_max(pos2(full.left(), top), pos2(full.right(), bottom));
+        audit_block("Diagnostics: Logs & Export", rect, rect);
         ui.add_space(16.0);
     }
 }
@@ -1072,6 +1077,7 @@ fn toc_item(
 fn section_header(ui: &mut Ui, theme: &Theme, title: &str) {
     ui.add_space(20.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    audit_block(title, rect, rect);
     ui.painter().text(
         pos2(rect.left() + PAD, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -1940,15 +1946,20 @@ fn features(
             |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if two_rows {
-                    ui.horizontal(|ui| {
-                        if fitted_button(ui, theme, "Add Model…", false).clicked() {
-                            action.add_model = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if fitted_button(ui, theme, "Add Provider…", false).clicked() {
-                            action.add_provider = true;
-                        }
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if fitted_button(ui, theme, "Add Model…", false).clicked() {
+                                action.add_model = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if fitted_button(ui, theme, "Add Provider…", false).clicked() {
+                                action.add_provider = true;
+                            }
+                        });
                     });
                 } else {
                     if fitted_button(ui, theme, "Add Model…", false).clicked() {
@@ -2752,6 +2763,7 @@ fn application(
         "Application: About",
         "Pure Rust · egui · Kilo Code agents. The kernel ships with OxiCode.",
     ) {
+        let block_top = ui.cursor().top();
         ui.add_space(10.0);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
         icons::logo(
@@ -2770,6 +2782,16 @@ fn application(
             theme.text_faint,
         );
         ui.add_space(6.0);
+        let block_bottom = ui.cursor().top();
+        let full = ui.max_rect();
+        audit_block(
+            "Application: About",
+            egui::Rect::from_min_max(
+                pos2(full.left(), block_top),
+                pos2(full.right(), block_bottom),
+            ),
+            rect,
+        );
     }
 }
 
@@ -2888,6 +2910,7 @@ fn usage_bar(ui: &mut Ui, theme: &Theme, usage: Usage) {
 fn category_heading(ui: &mut Ui, theme: &Theme, title: &str) {
     ui.add_space(12.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    audit_block(title, rect, rect);
     ui.painter().text(
         pos2(rect.left() + PAD, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -3310,6 +3333,7 @@ fn list_row(ui: &mut Ui, height: f32, build: impl FnOnce(&mut Ui)) {
     );
     row_ui.spacing_mut().item_spacing.x = 8.0;
     build(&mut row_ui);
+    audit_block("list-row", rect, row_ui.min_rect());
 }
 
 /// Runs `build` in the remaining space, aligned to the row's right edge.
@@ -3385,6 +3409,56 @@ struct RowOut {
     reset: bool,
 }
 
+/// One row's allocated geometry, recorded when an audit is running so tests
+/// can prove that text and controls stay inside their row and that
+/// consecutive rows never overlap.
+#[derive(Clone, Debug)]
+pub struct RowAudit {
+    pub title: String,
+    pub row: egui::Rect,
+    /// Title and description galley rects.
+    pub text: Vec<egui::Rect>,
+    /// The control zone the row declared, when it has a control.
+    pub control: Option<egui::Rect>,
+    /// The union of everything the control (or block) actually allocated.
+    pub child: egui::Rect,
+    pub stacked: bool,
+}
+
+thread_local! {
+    static ROW_AUDIT: std::cell::RefCell<Option<Vec<RowAudit>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Start recording row geometry for the next frame.
+pub fn audit_begin() {
+    ROW_AUDIT.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+}
+
+/// Stop recording and return the rows recorded since [`audit_begin`].
+pub fn audit_take() -> Vec<RowAudit> {
+    ROW_AUDIT.with(|cell| cell.borrow_mut().take().unwrap_or_default())
+}
+
+fn audit_push(entry: RowAudit) {
+    ROW_AUDIT.with(|cell| {
+        if let Some(rows) = cell.borrow_mut().as_mut() {
+            rows.push(entry);
+        }
+    });
+}
+
+fn audit_block(title: &str, rect: egui::Rect, child: egui::Rect) {
+    audit_push(RowAudit {
+        title: title.to_string(),
+        row: rect,
+        text: Vec::new(),
+        control: None,
+        child,
+        stacked: false,
+    });
+}
+
 /// One setting row: name, description under it, control on the right, and a
 /// hairline under the whole thing.
 ///
@@ -3422,22 +3496,69 @@ fn setting(
         theme.text_faint,
         text_w,
     );
-    let text_h = title_galley.size().y + 3.0 + desc_galley.size().y;
-    let row_h = if stacked {
-        text_h + control_h + 34.0
-    } else {
-        (text_h + 24.0).max(control_h + 24.0).max(52.0)
-    };
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+    let title_size = title_galley.size();
+    let desc_size = desc_galley.size();
+    let text_h = title_size.y + 3.0 + desc_size.y;
+    let row_top = ui.cursor().top();
+    let left = ui.cursor().left();
+    let top = row_top + 12.0;
 
-    let top = rect.top() + 12.0;
-    ui.painter().galley(
-        pos2(rect.left() + PAD, top),
-        title_galley.clone(),
-        theme.text,
+    // Lay the control out first so the row can reserve exactly the height the
+    // control really takes: rounded buttons are a couple of pixels taller than
+    // fields, and multi-chip controls grow with their chips, so a fixed guess
+    // would paint past the row's bottom edge and over the next row.
+    let (zone_left, zone_w, control_top, layout) = if stacked {
+        (
+            left + PAD,
+            gutter_w,
+            top + text_h + 10.0,
+            Layout::left_to_right(egui::Align::Min),
+        )
+    } else {
+        let zone_w = control_w.clamp(34.0, column_w.max(34.0));
+        (
+            left + width - EDGE - zone_w,
+            zone_w,
+            top,
+            Layout::right_to_left(egui::Align::Min),
+        )
+    };
+    let zone_rect = egui::Rect::from_min_size(
+        pos2(zone_left, control_top),
+        vec2(zone_w, control_h.max(1.0)),
     );
+    let mut zone_ui = ui.new_child(egui::UiBuilder::new().max_rect(zone_rect).layout(layout));
+    zone_ui.set_clip_rect(ui.clip_rect());
+    zone_ui.spacing_mut().item_spacing.x = 6.0;
+    let mut out = RowOut {
+        changed: false,
+        reset: false,
+    };
+    out.changed = control(&mut zone_ui);
+    let child = zone_ui.min_rect();
+    // Reserve the union of what the control painted, so a widget taller than
+    // its declared height pushes the row's bottom edge down instead of spilling
+    // into the next row.
+    let child_bottom = if child.is_positive() {
+        (child.bottom() - row_top).max(0.0)
+    } else {
+        0.0
+    };
+    let row_h = if stacked {
+        child_bottom.max(12.0 + text_h + 10.0) + 12.0
+    } else {
+        (12.0 + text_h + 12.0).max(child_bottom + 12.0).max(52.0)
+    };
+    let (_, rect) = ui.allocate_space(vec2(width, row_h));
+    let hovered = ui.rect_contains_pointer(rect);
+    let top = rect.top() + 12.0;
+    let title_rect = egui::Rect::from_min_size(pos2(rect.left() + PAD, top), title_size);
+    let desc_rect =
+        egui::Rect::from_min_size(pos2(rect.left() + PAD, top + title_size.y + 3.0), desc_size);
+    ui.painter()
+        .galley(pos2(rect.left() + PAD, top), title_galley, theme.text);
     ui.painter().galley(
-        pos2(rect.left() + PAD, top + title_galley.size().y + 3.0),
+        pos2(rect.left() + PAD, top + title_size.y + 3.0),
         desc_galley,
         theme.text_faint,
     );
@@ -3449,10 +3570,6 @@ fn setting(
         );
     }
 
-    let mut out = RowOut {
-        changed: false,
-        reset: false,
-    };
     // The arrow owns the pointer once it is under it, so the row's own hover
     // flag cannot decide whether it exists: check the arrow's rect too.
     let hit = egui::Rect::from_center_size(
@@ -3462,7 +3579,7 @@ fn setting(
         ),
         Vec2::splat(18.0),
     );
-    if modified && (resp.hovered() || ui.rect_contains_pointer(hit)) {
+    if modified && (hovered || ui.rect_contains_pointer(hit)) {
         let reset = ui.interact(
             hit,
             ui.scope_id().with(("settings-reset", title)),
@@ -3490,31 +3607,14 @@ fn setting(
         );
     }
 
-    let (control_rect, layout) = if stacked {
-        (
-            egui::Rect::from_min_size(
-                pos2(rect.left() + PAD, top + text_h + 10.0),
-                vec2(gutter_w, control_h),
-            ),
-            Layout::left_to_right(egui::Align::Min),
-        )
-    } else {
-        let zone_w = control_w.clamp(34.0, column_w.max(34.0));
-        (
-            egui::Rect::from_min_size(
-                pos2(
-                    rect.right() - EDGE - zone_w,
-                    rect.top() + ((row_h - control_h) * 0.5).max(0.0),
-                ),
-                vec2(zone_w, control_h),
-            ),
-            Layout::right_to_left(egui::Align::Min),
-        )
-    };
-    let mut zone_ui = ui.new_child(egui::UiBuilder::new().max_rect(control_rect).layout(layout));
-    zone_ui.set_clip_rect(control_rect.intersect(ui.clip_rect()));
-    zone_ui.spacing_mut().item_spacing.x = 6.0;
-    out.changed = control(&mut zone_ui);
+    audit_push(RowAudit {
+        title: title.to_string(),
+        row: rect,
+        text: vec![title_rect, desc_rect],
+        control: Some(zone_rect),
+        child,
+        stacked,
+    });
 
     ui.painter().line_segment(
         [

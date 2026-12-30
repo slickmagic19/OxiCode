@@ -206,6 +206,15 @@ const SIZE_SET: [(f32, f32); 4] = [
     (640.0, 620.0),
 ];
 
+/// Sizes for the row audit: the four standard panes plus a ~500px narrow pane.
+const AUDIT_SIZES: [(f32, f32); 5] = [
+    (1280.0, 720.0),
+    (1000.0, 620.0),
+    (720.0, 620.0),
+    (640.0, 620.0),
+    (500.0, 620.0),
+];
+
 const CATEGORIES: [&str; 10] = [
     "Editor & Fonts",
     "Text Editor",
@@ -227,6 +236,53 @@ fn rail_width_for(width: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Collect every glyph run that a clip rect cuts horizontally.
+fn clipped_text_failures(out: &egui::FullOutput, size: egui::Vec2, label: &str) -> Vec<String> {
+    let bounds = Rect::from_min_size(pos2(0.0, 0.0), size);
+    let mut failures = Vec::new();
+    for (text, rect, clip) in visible_text_shapes(out, size) {
+        let shown = rect.intersect(clip);
+        let horizontal_clip = rect.left() < shown.left() - 1.0
+            || rect.right() > shown.right() + 1.0
+            || rect.left() < clip.left() - 1.0
+            || rect.right() > clip.right() + 1.0;
+        let shown_h = rect.intersect(clip).intersect(bounds);
+        let out_of_bounds =
+            rect.left() < shown_h.left() - 1.0 || rect.right() > shown_h.right() + 1.0;
+        if horizontal_clip || out_of_bounds {
+            failures.push(format!(
+                "{label}: `{text}` is clipped horizontally: text {rect:?} clip {clip:?} bounds {bounds:?}"
+            ));
+        }
+    }
+    failures
+}
+
+/// Every page paints its labels unclipped at every pane width from 420px up,
+/// including the widths between the standard sizes.
+#[test]
+fn no_page_clips_text_across_pane_widths() {
+    let mut failures: Vec<String> = Vec::new();
+    for page in PAGES {
+        for w in (380..=800).step_by(20) {
+            let size = vec2(w as f32, 620.0);
+            let mut settings = Settings::default();
+            let (_, out) = render_stable(size, &mut settings, page);
+            failures.extend(clipped_text_failures(
+                &out,
+                size,
+                &format!("{}@{w}x620", page_slug(page)),
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "clipped text found ({} issues):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -832,9 +888,276 @@ fn agent_model_value_is_a_field_in_the_row() {
     }
 }
 
+// ---- row geometry audit ----------------------------------------------------
+
+/// Render one page with the row audit running and return the final frame's
+/// recorded rows together with its painted output.
+fn audited_render(
+    size: egui::Vec2,
+    settings: &mut Settings,
+    page: Page,
+) -> (Vec<settings_view::RowAudit>, egui::FullOutput) {
+    let ctx = context();
+    let mut warm = Page::EditorFonts;
+    let _ = draw(&ctx, size, settings, &mut warm);
+    let mut current = page;
+    let mut out = None;
+    for frame in 0..3 {
+        if frame == 2 {
+            settings_view::audit_begin();
+        }
+        out = Some(draw(&ctx, size, settings, &mut current));
+    }
+    (
+        settings_view::audit_take(),
+        out.expect("at least one frame"),
+    )
+}
+
+fn rect_contains(outer: Rect, inner: Rect, tol: f32) -> bool {
+    inner.left() >= outer.left() - tol
+        && inner.right() <= outer.right() + tol
+        && inner.top() >= outer.top() - tol
+        && inner.bottom() <= outer.bottom() + tol
+}
+
+/// Every row on every page, at every audited width, allocates the height its
+/// content paints: text and controls stay inside their row, stacked controls
+/// sit below the description without touching it, wide controls never collide
+/// with the text column, and consecutive rows never overlap.
+fn collect_row_failures(label: &str, rows: &[settings_view::RowAudit]) -> Vec<String> {
+    let mut failures: Vec<String> = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let r = row.row;
+        if r.width() <= 1.0 || r.height() <= 1.0 {
+            failures.push(format!(
+                "{label}: row #{} `{}` has degenerate rect {r:?}",
+                i, row.title
+            ));
+        }
+        for (k, t) in row.text.iter().enumerate() {
+            if !rect_contains(r, *t, 0.6) {
+                failures.push(format!(
+                    "{label}: row #{} `{}` text[{k}] {t:?} escapes row {r:?}",
+                    i, row.title
+                ));
+            }
+        }
+        if let Some(control) = row.control {
+            if !rect_contains(r, control, 0.6) {
+                failures.push(format!(
+                    "{label}: row #{} `{}` control zone {control:?} escapes row {r:?}",
+                    i, row.title
+                ));
+            }
+            if !rect_contains(r, row.child, 0.6) {
+                failures.push(format!(
+                    "{label}: row #{} `{}` control content {:?} escapes row {r:?}",
+                    i, row.title, row.child
+                ));
+            }
+            // The declared zone is a layout hint (buttons are a few pixels
+            // taller than fields); the row itself must contain everything.
+            if !rect_contains(control, row.child, 4.5) {
+                failures.push(format!(
+                    "{label}: row #{} `{}` control content {:?} overflows its declared zone {control:?}",
+                    i,
+                    row.title,
+                    row.child
+                ));
+            }
+            let text_bottom = row
+                .text
+                .iter()
+                .map(|t| t.bottom())
+                .fold(f32::NEG_INFINITY, f32::max);
+            if row.stacked {
+                if control.top() < text_bottom + 2.0 {
+                    failures.push(format!(
+                        "{label}: row #{} `{}` stacked control top {} overlaps text bottom {text_bottom}",
+                        i,
+                        row.title,
+                        control.top()
+                    ));
+                }
+                if row.child.bottom() > r.bottom() - 2.0 {
+                    failures.push(format!(
+                        "{label}: row #{} `{}` stacked control content bottom {} has no bottom padding inside row {}",
+                        i,
+                        row.title,
+                        row.child.bottom(),
+                        r.bottom()
+                    ));
+                }
+            } else {
+                for (k, t) in row.text.iter().enumerate() {
+                    if t.intersect(row.child).width() > 0.5 && t.intersect(row.child).height() > 0.5
+                    {
+                        failures.push(format!(
+                            "{label}: row #{} `{}` text[{k}] {t:?} overlaps control content {:?}",
+                            i, row.title, row.child
+                        ));
+                    }
+                }
+            }
+        } else if !rect_contains(r, row.child, 1.5) {
+            failures.push(format!(
+                "{label}: block #{} `{}` content {:?} escapes its rect {r:?}",
+                i, row.title, row.child
+            ));
+        }
+        if row.text.len() >= 2 {
+            let (title_rect, desc_rect) = (row.text[0], row.text[1]);
+            if desc_rect.top() < title_rect.bottom() - 0.5 {
+                failures.push(format!(
+                    "{label}: row #{} `{}` description overlaps its title",
+                    i, row.title
+                ));
+            }
+            if desc_rect.intersect(title_rect).width() > 0.5
+                && desc_rect.intersect(title_rect).height() > 0.5
+            {
+                failures.push(format!(
+                    "{label}: row #{} `{}` description rect {desc_rect:?} intersects title {title_rect:?}",
+                    i, row.title
+                ));
+            }
+        }
+        if !row.text.is_empty() && row.child.top() < row.text[0].top() - 0.5 && row.stacked {
+            failures.push(format!(
+                "{label}: row #{} `{}` control starts above the title",
+                i, row.title
+            ));
+        }
+        if let Some(next) = rows.get(i + 1) {
+            let overlap = r.intersect(next.row);
+            if overlap.width() > 0.5 && overlap.height() > 0.5 {
+                failures.push(format!(
+                    "{label}: row #{} `{}` {r:?} overlaps next row `{}` {:?} by {:?}",
+                    i, row.title, next.title, next.row, overlap
+                ));
+            }
+        }
+    }
+    failures
+}
+
+#[test]
+fn every_row_contains_its_text_and_controls_without_overlap() {
+    let mut failures: Vec<String> = Vec::new();
+    for page in PAGES {
+        for (w, h) in AUDIT_SIZES {
+            let size = vec2(w, h);
+            let label = format!("{}@{w}x{h}", page_slug(page));
+            let mut settings = Settings::default();
+            let (rows, _out) = audited_render(size, &mut settings, page);
+            assert!(!rows.is_empty(), "no rows audited at {label}");
+            failures.extend(collect_row_failures(&label, &rows));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "row geometry audit failed ({} issues):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Sweep every intermediate pane width, so a layout that only breaks between
+/// the standard sizes (for example right around the stacked/wide switch) is
+/// still caught.
+#[test]
+fn row_geometry_holds_across_a_width_sweep() {
+    let mut failures: Vec<String> = Vec::new();
+    for page in PAGES {
+        for w in (380..=800).step_by(20) {
+            let size = vec2(w as f32, 620.0);
+            let label = format!("{}@{w}x620", page_slug(page));
+            let mut settings = Settings::default();
+            let (rows, out) = audited_render(size, &mut settings, page);
+            assert_inside(&out, size);
+            failures.extend(collect_row_failures(&label, &rows));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "row geometry audit failed across widths ({} issues):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Every painted glyph below the header divider and right of the rail belongs
+/// to exactly one audited row: no text may sit in the gap between rows or
+/// overlap a row other than its own.
+#[test]
+fn every_painted_content_glyph_sits_inside_one_row() {
+    let mut failures: Vec<String> = Vec::new();
+    for page in PAGES {
+        for (w, h) in AUDIT_SIZES {
+            let size = vec2(w, h);
+            let label = format!("{}@{w}x{h}", page_slug(page));
+            let mut settings = Settings::default();
+            let (rows, out) = audited_render(size, &mut settings, page);
+            let divider = header_divider_y(&out, size);
+            let rail_w = rail_width_for(w);
+            for (text, rect, clip) in visible_text_shapes(&out, size) {
+                if is_glyph(&text) || is_header_text(&text) {
+                    continue;
+                }
+                if rect.center().x <= rail_w + 1.0 {
+                    continue;
+                }
+                let visible = rect.intersect(clip);
+                if visible.top() < divider - 1.0 {
+                    continue;
+                }
+                let owning: Vec<&settings_view::RowAudit> = rows
+                    .iter()
+                    .filter(|row| {
+                        row.row.left() - 1.0 <= rect.center().x
+                            && rect.center().x <= row.row.right() + 1.0
+                            && rect.intersect(row.row).width() > 1.0
+                            && rect.intersect(row.row).height() > 1.0
+                    })
+                    .collect();
+                if owning.is_empty() {
+                    failures.push(format!(
+                        "{label}: `{text}` {rect:?} is painted outside any row"
+                    ));
+                    continue;
+                }
+                if owning.len() > 1 {
+                    failures.push(format!(
+                        "{label}: `{text}` {rect:?} overlaps {} rows: {}",
+                        owning.len(),
+                        owning
+                            .iter()
+                            .map(|r| format!("`{}` {:?}", r.title, r.row))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                if !owning.iter().any(|row| rect_contains(row.row, rect, 2.0)) {
+                    failures.push(format!(
+                        "{label}: `{text}` {rect:?} escapes its row {:?}",
+                        owning[0].row
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "painted content outside rows ({} issues):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 fn render_dir() -> PathBuf {
     let dir = std::env::var("SETTINGS_RENDER_DIR").unwrap_or_else(|_| {
-        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\W56-2".into()
+        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\W57-2".into()
     });
     fs::create_dir_all(&dir).expect("create render dir");
     PathBuf::from(dir)
@@ -921,6 +1244,7 @@ fn render_settings_pages() {
         ("1000x620", vec2(1000.0, 620.0)),
         ("720x620", vec2(720.0, 620.0)),
         ("640x620", vec2(640.0, 620.0)),
+        ("500x620", vec2(500.0, 620.0)),
     ];
     for page in PAGES {
         for (label, size) in sizes {
