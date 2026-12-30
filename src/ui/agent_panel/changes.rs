@@ -349,6 +349,7 @@ fn row(
     };
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 27.0), Sense::click());
+    let resp = crate::ui::pointer(resp);
     if resp.hovered() && !reviewed {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(7), super::style::hover_fill());

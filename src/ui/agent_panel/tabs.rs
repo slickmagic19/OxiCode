@@ -208,3 +208,110 @@ fn paint_tab(
         if active { theme.text } else { theme.text_dim },
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::types::SessionInfo;
+
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply_style(&ctx, 12.5, 1.0);
+        ctx
+    }
+
+    fn session(id: &str, title: &str) -> SessionInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "title": title,
+            "time": {"created": 1u64, "updated": 2u64}
+        }))
+        .expect("session json")
+    }
+
+    fn run(
+        ctx: &egui::Context,
+        data: &AgentData,
+        state: &mut AgentUi,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let size = egui::vec2(600.0, 120.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.set_min_size(size);
+            let mut actions = Vec::new();
+            strip(ui, data, state, &crate::theme::DARK, &mut actions);
+        });
+        out.textures_delta.clear();
+        out
+    }
+
+    fn title_pos(out: &egui::FullOutput, needle: &str) -> egui::Pos2 {
+        for shape in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &shape.shape {
+                if t.galley.text().contains(needle) {
+                    return egui::Rect::from_min_size(t.pos, t.galley.size()).center();
+                }
+            }
+        }
+        panic!("session tab title {needle:?} not painted");
+    }
+
+    #[test]
+    fn session_tab_and_action_buttons_show_pointer() {
+        let ctx = context();
+        let mut data = AgentData::default();
+        data.sessions = vec![
+            session("a", "First session"),
+            session("b", "Second session"),
+        ];
+        data.active = Some("a".to_string());
+        let mut state = AgentUi::default();
+
+        let _ = run(&ctx, &data, &mut state, vec![]);
+        let out = run(&ctx, &data, &mut state, vec![]);
+        let tab = title_pos(&out, "First sessi");
+        let out = run(
+            &ctx,
+            &data,
+            &mut state,
+            vec![egui::Event::PointerMoved(tab)],
+        );
+        assert_eq!(
+            out.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand,
+            "session tab must show the pointing hand"
+        );
+
+        let plus = egui::pos2(600.0 - 4.0 - 24.0 - 2.0 - 12.0, TAB_H * 0.5);
+        let out = run(
+            &ctx,
+            &data,
+            &mut state,
+            vec![egui::Event::PointerMoved(plus)],
+        );
+        assert_eq!(
+            out.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand,
+            "new-session + must show the pointing hand"
+        );
+
+        let trash = egui::pos2(600.0 - 4.0 - 12.0, TAB_H * 0.5);
+        let out = run(
+            &ctx,
+            &data,
+            &mut state,
+            vec![egui::Event::PointerMoved(trash)],
+        );
+        assert_eq!(
+            out.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand,
+            "delete-session button must show the pointing hand"
+        );
+    }
+}

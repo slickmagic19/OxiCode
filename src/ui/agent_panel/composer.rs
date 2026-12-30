@@ -846,6 +846,7 @@ fn mention_picker(
                                     egui::vec2(ui.available_width(), 26.0),
                                     Sense::click(),
                                 );
+                                let resp = crate::ui::pointer(resp);
                                 if i == selected || resp.hovered() {
                                     ui.painter().rect_filled(
                                         rect,
