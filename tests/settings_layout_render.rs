@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use egui::epaint::{Mesh, Primitive};
 use egui::{pos2, vec2, Context, RawInput, Rect, TextureId};
 
-use oxicode::agent::types::AgentStatus;
+use oxicode::agent::types::{AgentStatus, Profile};
 use oxicode::config::Settings;
 use oxicode::theme::{self, DARK};
 use oxicode::ui::settings_view::{self, Page, Scope, View};
@@ -36,11 +36,15 @@ fn context() -> Context {
     ctx
 }
 
-fn draw(
+#[allow(clippy::too_many_arguments)]
+fn draw_raw(
     ctx: &Context,
     size: egui::Vec2,
     settings: &mut Settings,
     page: &mut Page,
+    profile: Option<&oxicode::agent::types::Profile>,
+    model: &str,
+    events: Vec<egui::Event>,
 ) -> egui::FullOutput {
     let update = oxicode::update::Updater::new();
     let defaults = Settings::default();
@@ -48,9 +52,10 @@ fn draw(
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
         focused: true,
+        events,
         ..Default::default()
     };
-    let mut out = ctx.run_ui(input, |ui| {
+    let out = ctx.run_ui(input, |ui| {
         let _ = settings_view::show(
             ui,
             settings,
@@ -58,9 +63,9 @@ fn draw(
                 status: &AgentStatus::Offline("Kilo Code CLI not found".into()),
                 has_workspace: false,
                 baseline: &defaults,
-                model_label: "kilo-auto/free",
+                model_label: model,
                 usage: Default::default(),
-                profile: None,
+                profile,
                 update: &update,
             },
             page,
@@ -68,8 +73,38 @@ fn draw(
             &DARK,
         );
     });
+    out
+}
+
+fn draw_with(
+    ctx: &Context,
+    size: egui::Vec2,
+    settings: &mut Settings,
+    page: &mut Page,
+    profile: Option<&oxicode::agent::types::Profile>,
+    model: &str,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    let mut out = draw_raw(ctx, size, settings, page, profile, model, events);
     out.textures_delta.clear();
     out
+}
+
+fn draw(
+    ctx: &Context,
+    size: egui::Vec2,
+    settings: &mut Settings,
+    page: &mut Page,
+) -> egui::FullOutput {
+    draw_with(
+        ctx,
+        size,
+        settings,
+        page,
+        None,
+        "kilo-auto/free",
+        Vec::new(),
+    )
 }
 
 fn render_stable(
@@ -388,9 +423,418 @@ fn keybinding_chords_and_buttons_share_one_column() {
     }
 }
 
+// ---- header, scroll viewport and row layout --------------------------------
+
+/// Icon glyphs are painted as text shapes in the symbol font; they carry no
+/// letters, so the header checks ignore them.
+fn is_glyph(text: &str) -> bool {
+    !text.chars().any(|c| c.is_ascii_alphanumeric())
+}
+
+fn is_header_text(text: &str) -> bool {
+    matches!(text, "User" | "Workspace" | "Settings")
+        || text.contains("Search settings")
+        || text == "Open Settings (JSON)"
+        || text == "Open Workspace Settings (JSON)"
+}
+
+/// Lowest edge of the fixed header's own labels.
+fn header_floor(shapes: &[(String, Rect, Rect)]) -> f32 {
+    let mut floor = f32::NEG_INFINITY;
+    for (text, rect, _) in shapes {
+        if is_header_text(text) {
+            floor = floor.max(rect.bottom());
+        }
+    }
+    floor
+}
+
+fn rendered_with_profile(
+    size: egui::Vec2,
+    page: Page,
+    profile: Option<&Profile>,
+    model: &str,
+) -> egui::FullOutput {
+    let ctx = context();
+    let mut settings = Settings::default();
+    let mut warm = Page::EditorFonts;
+    let _ = draw_with(
+        &ctx,
+        size,
+        &mut settings,
+        &mut warm,
+        profile,
+        model,
+        Vec::new(),
+    );
+    let mut current = page;
+    let mut last = None;
+    for _ in 0..4 {
+        last = Some(draw_with(
+            &ctx,
+            size,
+            &mut settings,
+            &mut current,
+            profile,
+            model,
+            Vec::new(),
+        ));
+    }
+    last.expect("at least one frame")
+}
+
+/// The y of the full-width hard divider that closes the fixed header.
+fn header_divider_y(out: &egui::FullOutput, size: egui::Vec2) -> f32 {
+    let mut divider = f32::NEG_INFINITY;
+    for shape in &out.shapes {
+        if let egui::epaint::Shape::LineSegment { points, .. } = &shape.shape {
+            let (a, b) = (points[0], points[1]);
+            if (a.y - b.y).abs() < 0.5 && a.x.min(b.x) <= 1.0 && a.x.max(b.x) >= size.x - 1.0 {
+                divider = divider.max(a.y);
+            }
+        }
+    }
+    divider
+}
+
+fn assert_header_is_clear(out: &egui::FullOutput, size: egui::Vec2, label: &str) {
+    let shapes = visible_text_shapes(out, size);
+    let floor = header_floor(&shapes);
+    assert!(
+        floor > 80.0 && floor < size.y * 0.5,
+        "the fixed header was not painted at {label}: floor {floor}"
+    );
+    let divider = header_divider_y(out, size);
+    assert!(
+        divider > floor && divider < size.y * 0.5,
+        "the header's hard divider is missing at {label}: {divider} (floor {floor})"
+    );
+    let bounds = Rect::from_min_size(pos2(0.0, 0.0), size);
+    let rail_w = rail_width_for(size.x);
+    for (text, rect, clip) in &shapes {
+        if is_header_text(text) || is_glyph(text) {
+            continue;
+        }
+        let visible = rect.intersect(*clip).intersect(bounds);
+        assert!(
+            visible.top() >= divider - 0.5,
+            "`{text}` paints in the header band at {label}: {visible:?} (divider {divider})"
+        );
+        if rect.left() >= rail_w + 1.0 - 0.5 {
+            assert!(
+                clip.top() >= divider - 0.5,
+                "`{text}` scroll viewport starts above the header divider at {label}: clip {clip:?} (divider {divider})"
+            );
+        }
+    }
+}
+
+#[test]
+fn scroll_viewport_starts_below_the_fixed_header() {
+    for (w, h) in SIZE_SET {
+        let size = vec2(w, h);
+        let label = format!("{w}x{h}");
+        for page in [Page::EditorFonts, Page::Application, Page::Keybindings] {
+            let out = rendered_with_profile(size, page, None, "kilo-auto/free");
+            assert_inside(&out, size);
+            assert_header_is_clear(&out, size, &label);
+        }
+    }
+}
+
+#[test]
+fn scrolled_content_never_paints_under_the_header() {
+    for (w, h) in SIZE_SET {
+        let size = vec2(w, h);
+        let label = format!("{w}x{h}");
+        let ctx = context();
+        let mut settings = Settings::default();
+        let mut current = Page::EditorFonts;
+        let _ = draw_with(
+            &ctx,
+            size,
+            &mut settings,
+            &mut current,
+            None,
+            "kilo-auto/free",
+            Vec::new(),
+        );
+        current = Page::Application;
+        for _ in 0..2 {
+            let _ = draw_with(
+                &ctx,
+                size,
+                &mut settings,
+                &mut current,
+                None,
+                "kilo-auto/free",
+                Vec::new(),
+            );
+        }
+        let kernel_y = |out: &egui::FullOutput| -> Option<f32> {
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "Kilo Code: Kernel" => {
+                    Some(t.pos.y)
+                }
+                _ => None,
+            })
+        };
+        let before = kernel_y(&draw_with(
+            &ctx,
+            size,
+            &mut settings,
+            &mut current,
+            None,
+            "kilo-auto/free",
+            Vec::new(),
+        ))
+        .expect("Kernel row is painted before scrolling");
+        let rail_w = rail_width_for(w);
+        let pointer = pos2(rail_w + 1.0 + (w - rail_w - 1.0) * 0.5, h * 0.72);
+        let events = vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -240.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut moved = false;
+        for _ in 0..14 {
+            let out = draw_with(
+                &ctx,
+                size,
+                &mut settings,
+                &mut current,
+                None,
+                "kilo-auto/free",
+                events.clone(),
+            );
+            assert_header_is_clear(&out, size, &label);
+            if let Some(y) = kernel_y(&out) {
+                if y < before - 1.0 {
+                    moved = true;
+                }
+            }
+        }
+        assert!(
+            moved,
+            "the wheel did not scroll the settings list at {label}"
+        );
+    }
+}
+
+#[test]
+fn scrolled_to_bottom_the_last_row_is_fully_inside_the_viewport() {
+    for (w, h) in SIZE_SET {
+        let size = vec2(w, h);
+        let label = format!("{w}x{h}");
+        let ctx = context();
+        let mut settings = Settings::default();
+        let mut current = Page::EditorFonts;
+        let _ = draw_with(
+            &ctx,
+            size,
+            &mut settings,
+            &mut current,
+            None,
+            "kilo-auto/free",
+            Vec::new(),
+        );
+        let rail_w = rail_width_for(w);
+        let pointer = pos2(rail_w + 1.0 + (w - rail_w - 1.0) * 0.5, h * 0.72);
+        let events = vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -1400.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut out = draw_with(
+            &ctx,
+            size,
+            &mut settings,
+            &mut current,
+            None,
+            "kilo-auto/free",
+            Vec::new(),
+        );
+        for _ in 0..24 {
+            out = draw_with(
+                &ctx,
+                size,
+                &mut settings,
+                &mut current,
+                None,
+                "kilo-auto/free",
+                events.clone(),
+            );
+        }
+        let bottom_of = |out: &egui::FullOutput| -> Option<(String, Rect, Rect)> {
+            let mut best: Option<(String, Rect, Rect)> = None;
+            for (text, rect, clip) in visible_text_shapes(out, size) {
+                if is_header_text(&text) || is_glyph(&text) {
+                    continue;
+                }
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, b, _)| rect.bottom() > b.bottom())
+                {
+                    best = Some((text, rect, clip));
+                }
+            }
+            best
+        };
+        let (text, rect, clip) = bottom_of(&out).expect("content painted at the bottom");
+        let visible = rect.intersect(clip);
+        assert!(
+            (visible.top() - rect.top()).abs() <= 0.75 && (visible.bottom() - rect.bottom()).abs() <= 0.75,
+            "the last row is cut at the viewport edge at {label}: `{text}` rect {rect:?} clip {clip:?}"
+        );
+        assert!(
+            rect.bottom() <= h - 24.0,
+            "the last row is flush with the window edge at {label}: `{text}` bottom {} window {h}",
+            rect.bottom()
+        );
+        assert!(
+            rect.bottom() >= h - 200.0,
+            "did not reach the end of the list at {label}: last text `{text}` at {}",
+            rect.bottom()
+        );
+        // Another wheel step moves nothing: the list is at its end.
+        let after = draw_with(
+            &ctx,
+            size,
+            &mut settings,
+            &mut current,
+            None,
+            "kilo-auto/free",
+            events.clone(),
+        );
+        let (_, rect_after, _) = bottom_of(&after).expect("content still painted");
+        assert!(
+            (rect_after.bottom() - rect.bottom()).abs() <= 0.5,
+            "the list was still moving at the bottom at {label}"
+        );
+        assert_header_is_clear(&out, size, &label);
+    }
+}
+
+#[test]
+fn kilo_account_block_lays_out_cleanly_without_overlap() {
+    let profile = Profile {
+        name: "Achi".into(),
+        email: String::new(),
+    };
+    for (w, h) in SIZE_SET {
+        let size = vec2(w, h);
+        let label = format!("{w}x{h}");
+        let out = rendered_with_profile(size, Page::Application, Some(&profile), "kilo-auto/free");
+        assert_inside(&out, size);
+        assert_header_is_clear(&out, size, &label);
+        let shapes = text_shapes_clipped(&out);
+        let find = |name: &str| -> (Rect, Rect) {
+            shapes
+                .iter()
+                .find(|(t, _, _)| t == name)
+                .map(|(_, r, c)| (*r, *c))
+                .unwrap_or_else(|| panic!("`{name}` was not painted at {label}"))
+        };
+        let (title, title_clip) = find("Kilo Code: Account");
+        let (account, account_clip) = find("Achi");
+        let (again, again_clip) = find("Sign in again");
+        let (out_btn, out_clip) = find("Sign out");
+        let (kernel, _) = find("Kilo Code: Kernel");
+        for (name, rect, clip) in [
+            ("Kilo Code: Account", title, title_clip),
+            ("Achi", account, account_clip),
+            ("Sign in again", again, again_clip),
+            ("Sign out", out_btn, out_clip),
+        ] {
+            let visible = rect.intersect(clip);
+            assert!(
+                (visible.width() - rect.width()).abs() <= 0.5
+                    && (visible.height() - rect.height()).abs() <= 0.5,
+                "`{name}` is clipped at {label}: {rect:?} vs {clip:?}"
+            );
+        }
+        assert!(
+            (again.center().y - out_btn.center().y).abs() <= 1.0,
+            "the two account buttons are not on one line at {label}: {again:?} / {out_btn:?}"
+        );
+        assert!(
+            out_btn.right() <= w - 20.0,
+            "the account buttons run past the content gutter at {label}: {out_btn:?}"
+        );
+        assert!(
+            kernel.top() >= out_btn.bottom() + 6.0,
+            "the account block overlaps the next row at {label}: button bottom {} kernel top {}",
+            out_btn.bottom(),
+            kernel.top()
+        );
+        assert!(
+            account.center().y < again.center().y,
+            "the account name should sit above its buttons at {label}: name {account:?} buttons {again:?}"
+        );
+    }
+}
+
+#[test]
+fn agent_model_value_is_a_field_in_the_row() {
+    for (w, h) in SIZE_SET {
+        let size = vec2(w, h);
+        let label = format!("{w}x{h}");
+        let out = rendered_with_profile(size, Page::Application, None, "deepseek-v4.1-flash-1214");
+        assert_inside(&out, size);
+        assert_header_is_clear(&out, size, &label);
+        let shapes = text_shapes_clipped(&out);
+        let value = shapes
+            .iter()
+            .find(|(t, _, _)| t == "Deepseek-v4.1-flash-1214")
+            .expect("the model value is painted");
+        let title = shapes
+            .iter()
+            .find(|(t, _, _)| t == "Agent: Model")
+            .expect("the Agent: Model row title is painted");
+        let (_, vrect, vclip) = value;
+        let visible = vrect.intersect(*vclip);
+        assert!(
+            (visible.width() - vrect.width()).abs() <= 0.5
+                && (visible.height() - vrect.height()).abs() <= 0.5,
+            "the model value is clipped at {label}: {vrect:?} vs {vclip:?}"
+        );
+        assert!(
+            vrect.right() <= w - 19.0,
+            "the model value runs past the content gutter at {label}: {vrect:?}"
+        );
+        let row_w = w - (rail_width_for(w) + 1.0);
+        if row_w >= 520.0 {
+            let rail = rail_width_for(w);
+            let content_right = (rail + 1.0 + 1040.0).min(w);
+            let column_left = content_right - 20.0 - 230.0;
+            assert!(
+                vrect.left() >= column_left - 24.0 && vrect.right() <= content_right - 19.5,
+                "the model value is not in the right-hand control column at {label}: {vrect:?} column {column_left}..{}",
+                content_right - 20.0
+            );
+        } else {
+            assert!(
+                (vrect.left() - title.1.left() - 10.0).abs() <= 3.0,
+                "the stacked model value should sit under its label at {label}: value {vrect:?} title {:?}",
+                title.1
+            );
+        }
+    }
+}
+
 fn render_dir() -> PathBuf {
     let dir = std::env::var("SETTINGS_RENDER_DIR").unwrap_or_else(|_| {
-        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\W54-2".into()
+        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\W56-2".into()
     });
     fs::create_dir_all(&dir).expect("create render dir");
     PathBuf::from(dir)
@@ -411,7 +855,7 @@ fn page_slug(page: Page) -> &'static str {
     }
 }
 
-fn capture(size: egui::Vec2, name: &str, page: Page) {
+fn capture_with(size: egui::Vec2, name: &str, page: Page, profile: Option<&Profile>, model: &str) {
     let ctx = context();
     let mut settings = Settings::default();
     if page == Page::Keybindings {
@@ -426,32 +870,15 @@ fn capture(size: egui::Vec2, name: &str, page: Page) {
             // The first frame measured the category offsets; jump there now.
             current = page;
         }
-        let update = oxicode::update::Updater::new();
-        let defaults = Settings::default();
-        let mut scope = Scope::User;
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
-            focused: true,
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(input, |ui| {
-            let _ = settings_view::show(
-                ui,
-                &mut settings,
-                View {
-                    status: &AgentStatus::Offline("Kilo Code CLI not found".into()),
-                    has_workspace: false,
-                    baseline: &defaults,
-                    model_label: "kilo-auto/free",
-                    usage: Default::default(),
-                    profile: None,
-                    update: &update,
-                },
-                &mut current,
-                &mut scope,
-                &DARK,
-            );
-        });
+        let mut out = draw_raw(
+            &ctx,
+            size,
+            &mut settings,
+            &mut current,
+            profile,
+            model,
+            Vec::new(),
+        );
         apply_deltas(&mut textures, &out.textures_delta);
         assert_inside(&out, size);
         out.textures_delta.clear();
@@ -480,6 +907,10 @@ fn capture(size: egui::Vec2, name: &str, page: Page) {
     println!("wrote {}", path.display());
 }
 
+fn capture(size: egui::Vec2, name: &str, page: Page) {
+    capture_with(size, name, page, None, "kilo-auto/free");
+}
+
 #[test]
 fn render_settings_pages() {
     if std::env::var("SETTINGS_SKIP_RENDERS").is_ok() {
@@ -502,6 +933,104 @@ fn render_settings_pages() {
         "settings-text-editor-compact-400x620.png",
         Page::TextEditor,
     );
+    let profile = Profile {
+        name: "Achi".into(),
+        email: String::new(),
+    };
+    for (label, size) in sizes {
+        capture_with(
+            size,
+            &format!("settings-application-signed-in-{label}.png"),
+            Page::Application,
+            Some(&profile),
+            "deepseek-v4.1-flash-1214",
+        );
+    }
+    for (label, size) in sizes {
+        capture_scrolled(
+            size,
+            &format!("settings-scrolled-mid-{label}.png"),
+            Page::Application,
+            2,
+        );
+    }
+    for (label, size) in [
+        ("1280x720", vec2(1280.0, 720.0)),
+        ("640x620", vec2(640.0, 620.0)),
+    ] {
+        capture_scrolled(
+            size,
+            &format!("settings-scrolled-bottom-{label}.png"),
+            Page::Application,
+            40,
+        );
+    }
+}
+
+/// Screenshot after scrolling the list: shows the fixed header staying clean
+/// while the rows slide beneath it, and the end of the list with its padding.
+fn capture_scrolled(size: egui::Vec2, name: &str, page: Page, wheels: usize) {
+    let ctx = context();
+    let mut settings = Settings::default();
+    let mut textures = TexMap::new();
+    let mut shapes = Vec::new();
+    let mut current = Page::EditorFonts;
+    let rail_w = rail_width_for(size.x);
+    let pointer = pos2(rail_w + 1.0 + (size.x - rail_w - 1.0) * 0.5, size.y * 0.7);
+    let events = vec![
+        egui::Event::PointerMoved(pointer),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -600.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    for frame in 0..4 + wheels {
+        if frame == 1 {
+            current = page;
+        }
+        let ev = if frame >= 3 {
+            events.clone()
+        } else {
+            Vec::new()
+        };
+        let mut out = draw_raw(
+            &ctx,
+            size,
+            &mut settings,
+            &mut current,
+            None,
+            "kilo-auto/free",
+            ev,
+        );
+        apply_deltas(&mut textures, &out.textures_delta);
+        assert_inside(&out, size);
+        out.textures_delta.clear();
+        shapes = out.shapes;
+    }
+    let prims = ctx.tessellate(shapes, 1.0);
+    let (w, h) = (size.x as usize, size.y as usize);
+    let mut buf = vec![0u8; w * h * 4];
+    for p in buf.chunks_exact_mut(4) {
+        p[0] = DARK.bg.r();
+        p[1] = DARK.bg.g();
+        p[2] = DARK.bg.b();
+        p[3] = 255;
+    }
+    for prim in &prims {
+        let Primitive::Mesh(mesh) = &prim.primitive else {
+            continue;
+        };
+        let Some(tex) = textures.get(&mesh.texture_id) else {
+            continue;
+        };
+        paint_mesh(&mut buf, w, h, mesh, prim.clip_rect, tex);
+    }
+    let path = render_dir().join(name);
+    save_png(&path, w, h, &buf);
+    println!("wrote {}", path.display());
 }
 
 // ---- rasterizer ------------------------------------------------------------
