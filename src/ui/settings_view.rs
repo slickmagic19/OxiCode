@@ -126,10 +126,13 @@ pub struct View<'a> {
 
 /// Title strip of the settings tab.
 const TAB_H: f32 = 35.0;
-/// The row that holds the search field.
-const SEARCH_H: f32 = 40.0;
-/// User / Workspace scope tabs.
-const SCOPE_H: f32 = 30.0;
+/// The fixed header rows: the search field, then the row that holds the
+/// User / Workspace scope tabs with the JSON buttons (the buttons wrap onto
+/// their own row when the pane is too narrow to hold them side by side).
+const SEARCH_H: f32 = 44.0;
+const SCOPE_H: f32 = 34.0;
+/// The note shown when the workspace settings file overrides the user's.
+const NOTE_H: f32 = 20.0;
 /// Width of the category rail.
 const TOC_W: f32 = 190.0;
 /// Slimmer rail for a narrow editor pane, so the rows still have room.
@@ -147,7 +150,6 @@ const EDGE: f32 = 20.0;
 const CONTROL_W: f32 = 300.0;
 const MIN_CONTROL_W: f32 = 200.0;
 const MIN_TEXT_W: f32 = 220.0;
-const STACK_ROW_W: f32 = 520.0;
 
 /// Width of the category rail for a body of `body_w` pixels. Always positive
 /// above the compact threshold; below it the rail becomes a dropdown.
@@ -161,12 +163,43 @@ fn rail_width(body_w: f32) -> f32 {
     }
 }
 
+/// Below this row width the control wraps under its description and spans the
+/// full row, so a narrow pane never leaves an empty right-hand column.
+const STACK_ROW_W: f32 = 520.0;
+
 /// Width of the right-hand control column for a row of `row_w` pixels.
 fn control_column_w(row_w: f32) -> f32 {
     if row_w < STACK_ROW_W {
         (row_w - PAD * 2.0).clamp(140.0, CONTROL_W)
     } else {
         (row_w - PAD * 2.0 - 30.0 - MIN_TEXT_W).clamp(MIN_CONTROL_W, CONTROL_W)
+    }
+}
+
+/// Width of a scope tab painted by `scope_tabs`.
+fn scope_tab_w(ui: &Ui, theme: &Theme, label: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(label.to_owned(), theme::ui_font(13.0), theme.text)
+        .size()
+        .x
+        + 24.0
+}
+
+/// Combined width of the User / Workspace tabs.
+fn scope_tabs_width(ui: &Ui, theme: &Theme) -> f32 {
+    scope_tab_w(ui, theme, "User") + scope_tab_w(ui, theme, "Workspace")
+}
+
+/// The note shown above the settings list when the workspace overrides keys.
+fn override_note(overrides: usize) -> Option<String> {
+    if overrides == 0 {
+        None
+    } else if overrides == 1 {
+        Some("1 setting is overridden by .oxicode/settings.json".to_string())
+    } else {
+        Some(format!(
+            "{overrides} settings are overridden by .oxicode/settings.json"
+        ))
     }
 }
 
@@ -318,34 +351,83 @@ fn show_impl(
 
     let tab_h = if with_tab { TAB_H } else { 0.0 };
     let tab_rect = egui::Rect::from_min_max(full.min, pos2(full.right(), full.top() + tab_h));
-    let search_rect = egui::Rect::from_min_max(
-        pos2(full.left(), tab_rect.bottom()),
-        pos2(full.right(), tab_rect.bottom() + SEARCH_H),
-    );
-    let scope_rect = egui::Rect::from_min_max(
-        pos2(full.left(), search_rect.bottom()),
-        pos2(full.right(), search_rect.bottom() + SCOPE_H),
-    );
-    let body = egui::Rect::from_min_max(pos2(full.left(), scope_rect.bottom()), full.max);
-
     if with_tab {
         settings_tab(ui, tab_rect, theme, &mut action);
     }
+    let rail_w = rail_width(full.width());
+
+    // ── Fixed header: the search field, the scope tabs and the JSON buttons.
+    // It never scrolls; the list below is clipped at the divider so a scrolled
+    // row can never paint under or behind it.
+    let mut y = tab_rect.bottom();
+    let search_rect =
+        egui::Rect::from_min_max(pos2(full.left(), y), pos2(full.right(), y + SEARCH_H));
+    y += SEARCH_H;
+    let inner_w = (full.width() - PAD * 2.0).max(0.0);
+    let tabs_w = scope_tabs_width(ui, theme);
+    let picker_w = if rail_w <= 0.0 {
+        170.0f32.min((inner_w - tabs_w - 16.0).max(60.0))
+    } else {
+        0.0
+    };
+    let scope_line_w = tabs_w + if picker_w > 0.0 { 12.0 + picker_w } else { 0.0 };
+    let buttons_w = button_label_w(ui, theme, "Open Workspace Settings (JSON)")
+        + button_label_w(ui, theme, "Open Settings (JSON)")
+        + 8.0;
+    let buttons_inline = scope_line_w + 16.0 + buttons_w <= inner_w;
+    let scope_rect =
+        egui::Rect::from_min_max(pos2(full.left(), y), pos2(full.right(), y + SCOPE_H));
+    y += SCOPE_H;
+    let mut button_rects: Vec<egui::Rect> = Vec::new();
+    if buttons_inline {
+        button_rects.push(scope_rect);
+    } else {
+        let rows = if buttons_w <= inner_w { 1 } else { 2 };
+        for _ in 0..rows {
+            button_rects.push(egui::Rect::from_min_max(
+                pos2(full.left(), y),
+                pos2(full.right(), y + SCOPE_H),
+            ));
+            y += SCOPE_H;
+        }
+    }
+    let overrides = ctx.data(|d| d.get_temp::<usize>(override_count_id()).unwrap_or(0));
+    let note_text = override_note(overrides);
+    let note_rect = note_text.as_ref().map(|_| {
+        let rect = egui::Rect::from_min_max(pos2(full.left(), y), pos2(full.right(), y + NOTE_H));
+        y += NOTE_H;
+        rect
+    });
+    let header_bottom = y;
+    ui.painter().line_segment(
+        [
+            pos2(full.left(), header_bottom),
+            pos2(full.right(), header_bottom),
+        ],
+        Stroke::new(1.0, theme.border),
+    );
+    let body = egui::Rect::from_min_max(pos2(full.left(), header_bottom + 1.0), full.max);
+
     let query_changed = search_row(ui, search_rect, theme, &mut st, &mut action);
-    let rail_w = rail_width(body.width());
-    let list_left = body.left() + if rail_w > 0.0 { rail_w + 1.0 } else { 0.0 };
     let was = *scope;
-    let tabs_end = scope_tabs(ui, scope_rect, theme, list_left + 4.0, scope, has_workspace);
+    let tabs_end = scope_tabs(
+        ui,
+        scope_rect,
+        theme,
+        full.left() + PAD,
+        scope,
+        has_workspace,
+    );
     if rail_w <= 0.0 {
         // Compact pane: the rail collapses into a page picker on the scope
         // row so every category stays reachable.
         let labels: Vec<&str> = Page::ALL.iter().map(|p| p.label()).collect();
         let index = page.index();
-        let x = (tabs_end + 8.0).max(scope_rect.right() - 8.0 - 170.0);
-        let w = (scope_rect.right() - 8.0 - x).max(60.0);
+        let x = (tabs_end + 8.0).max(scope_rect.right() - PAD - picker_w);
+        let w = (scope_rect.right() - PAD - x).max(60.0);
         let pick = egui::Rect::from_min_size(
-            pos2(x, scope_rect.top() + 3.0),
-            vec2(w, scope_rect.height() - 6.0),
+            pos2(x, scope_rect.top() + 4.0),
+            vec2(w, scope_rect.height() - 8.0),
         );
         let mut pick_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -367,6 +449,31 @@ fn show_impl(
                 st.jump = Some(target);
             }
         }
+    }
+    let settings_button = ("Open Settings (JSON)", false);
+    let workspace_button = ("Open Workspace Settings (JSON)", true);
+    match button_rects.as_slice() {
+        [single] => json_buttons(
+            ui,
+            *single,
+            theme,
+            &[workspace_button, settings_button],
+            &mut action,
+        ),
+        [first, second, ..] => {
+            json_buttons(ui, *first, theme, &[settings_button], &mut action);
+            json_buttons(ui, *second, theme, &[workspace_button], &mut action);
+        }
+        [] => {}
+    }
+    if let (Some(rect), Some(text)) = (note_rect, note_text) {
+        ui.painter().text(
+            pos2(rect.left() + PAD, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            crate::design::ellipsize(&text, rect.width() - PAD * 2.0, 5.6),
+            theme::ui_font(11.5),
+            theme.text_dim,
+        );
     }
     if *scope != was {
         st.offset = 0.0;
@@ -494,7 +601,9 @@ fn show_impl(
         });
     }
 
-    // ── The list itself.
+    // ── The list itself. It starts right below the header divider and the
+    // scroll viewport is clipped to the content rectangle, so scrolled rows
+    // stop at the header edge instead of sliding under it.
     let list_rect = egui::Rect::from_min_max(
         pos2(
             body.left() + if rail_w > 0.0 { rail_w + 1.0 } else { 0.0 },
@@ -502,32 +611,13 @@ fn show_impl(
         ),
         body.max,
     );
-    let bar_inner = (list_rect.width() - PAD * 1.2 - 4.0).max(60.0);
-    let bw_ws = button_label_w(ui, theme, "Open Workspace Settings (JSON)");
-    let bw_user = button_label_w(ui, theme, "Open Settings (JSON)");
-    let bar_h = if bw_ws + bw_user + 8.0 <= bar_inner {
-        30.0
-    } else if bw_ws.max(bw_user) <= bar_inner {
-        58.0
-    } else {
-        84.0
-    };
-    let bar_rect = egui::Rect::from_min_max(
-        list_rect.min,
-        pos2(
-            list_rect.right(),
-            (list_rect.top() + bar_h).min(list_rect.bottom()),
-        ),
-    );
-    let overrides = ctx.data(|d| d.get_temp::<usize>(override_count_id()).unwrap_or(0));
-    settings_bar(ui, bar_rect, theme, overrides, &mut action);
-    let content =
-        egui::Rect::from_min_max(pos2(list_rect.left(), bar_rect.bottom()), list_rect.max);
+    let content = list_rect;
     let mut content_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(content)
             .layout(Layout::top_down(egui::Align::Min)),
     );
+    content_ui.set_clip_rect(content.intersect(ui.clip_rect()));
     content_ui.spacing_mut().item_spacing.y = 0.0;
     if searching {
         content_ui.add_space(12.0);
@@ -552,7 +642,7 @@ fn show_impl(
     let mut rows = Rows::new(&st.query);
     let mut scroll = crate::ui::vscroll(&mut content_ui, "settings-list")
         .auto_shrink([false, false])
-        .max_height(content.height());
+        .max_height(content_ui.available_height());
     if st.query.is_empty() {
         if let Some(target) = st.jump.take() {
             let wanted = st
@@ -640,7 +730,7 @@ fn show_impl(
             heading(ui, Page::Diagnostics);
             diagnostics(ui, theme, &mut rows);
         }
-        ui.add_space(40.0);
+        ui.add_space(56.0);
     });
 
     if searching && st.total == 0 {
@@ -754,82 +844,34 @@ fn settings_tab(ui: &mut Ui, rect: egui::Rect, theme: &Theme, action: &mut Setti
     }
 }
 
-fn settings_bar(
+/// The JSON settings-file buttons, right-aligned inside one header row.
+/// Each entry is `(label, opens the workspace file)`.
+fn json_buttons(
     ui: &mut Ui,
     rect: egui::Rect,
     theme: &Theme,
-    overrides: usize,
+    buttons: &[(&str, bool)],
     action: &mut SettingsAction,
 ) {
-    ui.painter().rect_filled(rect, 0.0, theme.bg);
-    ui.painter().line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, theme.border_soft),
+    let inner = egui::Rect::from_min_max(
+        pos2(rect.left() + PAD, rect.top()),
+        pos2(rect.right() - PAD, rect.bottom()),
     );
-    let note = if overrides == 0 {
-        None
-    } else if overrides == 1 {
-        Some("1 setting is overridden by .oxicode/settings.json".to_string())
-    } else {
-        Some(format!(
-            "{overrides} settings are overridden by .oxicode/settings.json"
-        ))
-    };
-    let inner = rect.shrink2(vec2(PAD * 0.6, 0.0));
-    if rect.height() <= 32.0 {
-        let mut bar = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(inner)
-                .layout(Layout::left_to_right(egui::Align::Center)),
-        );
-        bar.spacing_mut().item_spacing.x = 8.0;
-        if let Some(note) = note {
-            let buttons_w = button_label_w(&bar, theme, "Open Workspace Settings (JSON)")
-                + button_label_w(&bar, theme, "Open Settings (JSON)")
-                + 24.0;
-            let room = (bar.available_width() - buttons_w).max(40.0);
-            bar.label(
-                RichText::new(crate::design::ellipsize(&note, room, 5.6))
-                    .size(11.5)
-                    .color(theme.text_dim),
-            );
-        }
-        bar.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-            if fitted_button(ui, theme, "Open Workspace Settings (JSON)", false).clicked() {
-                action.open_workspace_settings_json = true;
-            }
-            if fitted_button(ui, theme, "Open Settings (JSON)", false).clicked() {
-                action.open_settings_json = true;
-            }
-        });
-        return;
-    }
-    // Narrow bar: notes and the two JSON buttons take their own rows so
-    // nothing gets squeezed off the edge.
     let mut bar = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(PAD * 0.6, 2.0)))
-            .layout(Layout::top_down(egui::Align::Min)),
+            .max_rect(inner)
+            .layout(Layout::right_to_left(egui::Align::Center)),
     );
-    bar.spacing_mut().item_spacing = vec2(4.0, 2.0);
-    if let Some(note) = note {
-        let room = bar.available_width();
-        bar.label(
-            RichText::new(crate::design::ellipsize(&note, room, 5.6))
-                .size(11.5)
-                .color(theme.text_dim),
-        );
+    bar.spacing_mut().item_spacing.x = 8.0;
+    for (label, workspace) in buttons {
+        if fitted_button(&mut bar, theme, label, false).clicked() {
+            if *workspace {
+                action.open_workspace_settings_json = true;
+            } else {
+                action.open_settings_json = true;
+            }
+        }
     }
-    bar.horizontal(|ui| {
-        if fitted_button(ui, theme, "Open Workspace Settings (JSON)", false).clicked() {
-            action.open_workspace_settings_json = true;
-        }
-    });
-    bar.horizontal(|ui| {
-        if fitted_button(ui, theme, "Open Settings (JSON)", false).clicked() {
-            action.open_settings_json = true;
-        }
-    });
 }
 
 fn search_row(
@@ -929,7 +971,7 @@ fn scope_tabs(
             ui.painter()
                 .layout_no_wrap(label.to_owned(), theme::ui_font(13.0), theme.text);
         let w = galley.size().x + 24.0;
-        let tab = egui::Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height()));
+        let tab = egui::Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height() - 2.0));
         let resp = ui.interact(
             tab,
             ui.scope_id().with(("settings-scope", label)),
@@ -976,10 +1018,6 @@ fn scope_tabs(
         }
         x += w;
     }
-    ui.painter().line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, theme.border_soft),
-    );
     x
 }
 
@@ -1032,8 +1070,8 @@ fn toc_item(
 // ── Sections ────────────────────────────────────────────────────────────────
 
 fn section_header(ui: &mut Ui, theme: &Theme, title: &str) {
-    ui.add_space(18.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    ui.add_space(20.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
     ui.painter().text(
         pos2(rect.left() + PAD, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -2201,13 +2239,11 @@ fn features(
     }
 }
 
-/// Round initial badge for the signed-in Kilo account.
-fn account_avatar(ui: &mut Ui, theme: &Theme, name: &str) {
-    let size = 22.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    ui.painter()
-        .circle_filled(rect.center(), size * 0.5, theme.accent_soft);
-    ui.painter().circle_stroke(
+/// Round initial badge for the signed-in Kilo account, painted into `rect`.
+fn paint_account_avatar(painter: &egui::Painter, rect: egui::Rect, theme: &Theme, name: &str) {
+    let size = rect.width().min(rect.height());
+    painter.circle_filled(rect.center(), size * 0.5, theme.accent_soft);
+    painter.circle_stroke(
         rect.center(),
         size * 0.5,
         Stroke::new(1.0, theme.accent_line),
@@ -2217,7 +2253,7 @@ fn account_avatar(ui: &mut Ui, theme: &Theme, name: &str) {
         .find(|c| c.is_alphanumeric())
         .map(|c| c.to_uppercase().collect::<String>())
         .unwrap_or_else(|| "K".to_string());
-    ui.painter().text(
+    painter.text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         initial,
@@ -2294,7 +2330,9 @@ fn application(
 ) {
     let account_desc = "Sign in to Kilo Code so the agent can run without a terminal.";
     if rows.hit("Kilo Code: Account", account_desc) {
-        let control_h = if profile.is_some() { 52.0 } else { 30.0 };
+        // Signed in: a 24px avatar/name line plus a 28px button row with a
+        // 4px gap, so the row reserves exactly the height the block paints.
+        let control_h = if profile.is_some() { 56.0 } else { 28.0 };
         let out = setting(
             ui,
             theme,
@@ -2307,30 +2345,36 @@ fn application(
                 ui.with_layout(Layout::left_to_right(Align::Min), |ui| match profile {
                     Some(profile) => {
                         let name = profile.display().to_string();
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                account_avatar(ui, theme, &name);
-                                let room = (ui.available_width() - 4.0).max(40.0);
-                                ui.label(
-                                    RichText::new(crate::design::ellipsize(&name, room, 6.4))
-                                        .size(12.5)
-                                        .strong()
-                                        .color(theme.text),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                if account_button(ui, "Sign in again", true, theme).clicked() {
-                                    action.sign_in_again = true;
-                                }
-                                if account_button(ui, "Sign out", false, theme).clicked() {
-                                    action.sign_out = true;
-                                }
-                            });
-                        });
+                        let width = ui.available_width();
+                        let (rect, _) = ui.allocate_exact_size(vec2(width, 56.0), Sense::hover());
+                        let avatar = egui::Rect::from_min_size(
+                            pos2(rect.left(), rect.top()),
+                            Vec2::splat(24.0),
+                        );
+                        paint_account_avatar(ui.painter(), avatar, theme, &name);
+                        let name_room = (rect.width() - 34.0).max(20.0);
+                        ui.painter().text(
+                            pos2(rect.left() + 34.0, rect.top() + 12.0),
+                            egui::Align2::LEFT_CENTER,
+                            crate::design::ellipsize(&name, name_room, 6.4),
+                            theme::ui_medium(12.5),
+                            theme.text,
+                        );
+                        let mut buttons = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(egui::Rect::from_min_size(
+                                    pos2(rect.left(), rect.top() + 28.0),
+                                    vec2(rect.width(), 28.0),
+                                ))
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        buttons.spacing_mut().item_spacing.x = 8.0;
+                        if account_button(&mut buttons, "Sign in again", true, theme).clicked() {
+                            action.sign_in_again = true;
+                        }
+                        if account_button(&mut buttons, "Sign out", false, theme).clicked() {
+                            action.sign_out = true;
+                        }
                     }
                     None => {
                         if account_button(ui, "Sign in", true, theme).clicked() {
@@ -2432,16 +2476,7 @@ fn application(
             230.0,
             26.0,
             |ui| {
-                let col_w = ui.available_width().clamp(60.0, CONTROL_W);
-                let (rect, _) = ui.allocate_exact_size(vec2(col_w, 26.0), Sense::hover());
-                let label = crate::design::ellipsize(&title_case(model_label), col_w, 6.6);
-                ui.painter().text(
-                    pos2(rect.right(), rect.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    label,
-                    theme::ui_font(12.5),
-                    theme.text_dim,
-                );
+                value_field(ui, theme, &title_case(model_label), 230.0);
                 false
             },
         );
@@ -3352,6 +3387,12 @@ struct RowOut {
 
 /// One setting row: name, description under it, control on the right, and a
 /// hairline under the whole thing.
+///
+/// Wide rows lay the control out in the shared right-hand column, right
+/// aligned to the row edge and at the width the row asks for (`control_w`, so
+/// number boxes stay small and pickers stay readable). Narrow rows stack: the
+/// title and description span the text gutter and the control sits under them
+/// across the full row width, so a narrow pane has no leftover empty column.
 #[allow(clippy::too_many_arguments)]
 fn setting(
     ui: &mut Ui,
@@ -3359,23 +3400,22 @@ fn setting(
     title: &str,
     desc: &str,
     modified: bool,
-    _control_w: f32,
+    control_w: f32,
     control_h: f32,
     control: impl FnOnce(&mut Ui) -> bool,
 ) -> RowOut {
     let width = ui.available_width();
-    // Wide column: the control sits at the right in one shared column, VS
-    // Code's two-column row. The column shrinks with the pane; a really
-    // narrow one wraps the control under the description instead.
     let stacked = width < STACK_ROW_W;
     let column_w = control_column_w(width);
-    let zone = if stacked { 0.0 } else { column_w + 30.0 };
-    let text_w = (width - PAD * 2.0 - zone).max(96.0);
-    let title_galley = ui.painter().layout_no_wrap(
-        crate::design::ellipsize(title, text_w, 6.6),
-        theme::ui_font(13.0),
-        theme.text,
-    );
+    let gutter_w = (width - PAD - EDGE).max(120.0);
+    let text_w = if stacked {
+        gutter_w
+    } else {
+        (width - PAD - EDGE - column_w - 30.0).max(120.0)
+    };
+    let title_galley =
+        ui.painter()
+            .layout(title.to_owned(), theme::ui_font(13.0), theme.text, text_w);
     let desc_galley = ui.painter().layout(
         desc.to_owned(),
         theme::ui_font(12.0),
@@ -3384,7 +3424,7 @@ fn setting(
     );
     let text_h = title_galley.size().y + 3.0 + desc_galley.size().y;
     let row_h = if stacked {
-        text_h + control_h + 32.0
+        text_h + control_h + 34.0
     } else {
         (text_h + 24.0).max(control_h + 24.0).max(52.0)
     };
@@ -3454,15 +3494,19 @@ fn setting(
         (
             egui::Rect::from_min_size(
                 pos2(rect.left() + PAD, top + text_h + 10.0),
-                vec2(column_w, control_h),
+                vec2(gutter_w, control_h),
             ),
             Layout::left_to_right(egui::Align::Min),
         )
     } else {
+        let zone_w = control_w.clamp(34.0, column_w.max(34.0));
         (
             egui::Rect::from_min_size(
-                pos2(rect.right() - EDGE - column_w, top),
-                vec2(column_w, control_h),
+                pos2(
+                    rect.right() - EDGE - zone_w,
+                    rect.top() + ((row_h - control_h) * 0.5).max(0.0),
+                ),
+                vec2(zone_w, control_h),
             ),
             Layout::right_to_left(egui::Align::Min),
         )
@@ -3483,6 +3527,28 @@ fn setting(
 }
 
 // ── Controls ────────────────────────────────────────────────────────────────
+
+/// A read-only value drawn like one of the row's fields: used where a setting
+/// reports state instead of editing it (the active model), so the value reads
+/// as a control sitting in the row instead of floating text.
+fn value_field(ui: &mut Ui, theme: &Theme, text: &str, max_width: f32) {
+    let w = ui.available_width().min(max_width).max(60.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, crate::ui::FIELD_H), Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(3),
+        theme.surface_hi,
+        Stroke::new(1.0, theme.border),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        pos2(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        crate::design::ellipsize(text, rect.width() - 20.0, 6.4),
+        theme::ui_font(12.5),
+        theme.text_dim,
+    );
+}
 
 /// A button whose label shrinks to an ellipsis rather than painting past the
 /// control column when the column gets narrow.
