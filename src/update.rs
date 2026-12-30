@@ -11,6 +11,11 @@ use std::time::Duration;
 pub const REPO: &str = "slickmagic19/OxiCode";
 const USER_AGENT: &str = concat!("OxiCode/", env!("CARGO_PKG_VERSION"));
 const MAX_DOWNLOAD: u64 = 256 * 1024 * 1024;
+const FEED_ACCEPT: &str = "application/atom+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5";
+const API_ACCEPT: &str = "application/vnd.github+json";
+
+/// Shown instead of a raw HTTP 403 when GitHub's API rate-limits the check.
+pub const RATE_LIMITED: &str = "GitHub rate-limited the request; try again later.";
 
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -18,6 +23,12 @@ pub fn current_version() -> &'static str {
 
 pub fn releases_url(repo: &str) -> String {
     format!("https://api.github.com/repos/{repo}/releases/latest")
+}
+
+/// The public Atom feed of releases: no API rate limit, carries the newest
+/// release tag, date, page link and notes.
+pub fn releases_feed_url(repo: &str) -> String {
+    format!("https://github.com/{repo}/releases.atom")
 }
 
 pub fn releases_page(repo: &str) -> String {
@@ -122,6 +133,341 @@ pub fn parse_release(json: &str) -> Result<Release, String> {
     })
 }
 
+/// Where a release's Windows build is downloaded from. Derived from the tag
+/// because the public Atom feed lists no assets; the file name matches
+/// [`versioned_exe_name`].
+pub fn asset_download_url(repo: &str, tag: &str, version: &str) -> String {
+    format!(
+        "https://github.com/{repo}/releases/download/{tag}/{}",
+        versioned_exe_name(version)
+    )
+}
+
+/// `true` for tags that name a prerelease (`v0.2.0-rc.1`, `v0.2.0+build`).
+fn is_prerelease_tag(tag: &str) -> bool {
+    let core = tag.trim().trim_start_matches(['v', 'V']);
+    core.contains('-') || core.contains('+')
+}
+
+/// Parse the newest stable release out of a GitHub releases Atom feed.
+pub fn parse_atom_feed(xml: &str) -> Result<Release, String> {
+    let entries = atom_entries(xml);
+    if entries.is_empty() {
+        return Err("The release feed has no entries".into());
+    }
+    let mut best: Option<Release> = None;
+    for block in entries {
+        let Some(release) = parse_atom_entry(block) else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .map(|current| is_newer(&release.version, &current.version))
+            .unwrap_or(true)
+        {
+            best = Some(release);
+        }
+    }
+    best.ok_or_else(|| "The release feed has no usable releases".into())
+}
+
+fn atom_entries(xml: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let lower = xml.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find("<entry") {
+        let start = from + pos;
+        let after_name = start + "<entry".len();
+        let next = lower.as_bytes().get(after_name).copied();
+        if !matches!(
+            next,
+            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+        ) {
+            from = after_name;
+            continue;
+        }
+        let Some(gt) = xml[after_name..].find('>') else {
+            break;
+        };
+        if xml[..after_name + gt].ends_with('/') {
+            from = after_name + gt + 1;
+            continue;
+        }
+        let body_start = after_name + gt + 1;
+        let Some(close) = lower[body_start..].find("</entry>") else {
+            break;
+        };
+        entries.push(&xml[body_start..body_start + close]);
+        from = body_start + close + "</entry>".len();
+    }
+    entries
+}
+
+fn parse_atom_entry(block: &str) -> Option<Release> {
+    let link = entry_link(block);
+    let tag = link
+        .as_deref()
+        .and_then(tag_from_link)
+        .or_else(|| entry_text(block, "id").as_deref().and_then(tag_from_id))?;
+    if tag.is_empty() || is_prerelease_tag(&tag) {
+        return None;
+    }
+    let version = tag_version(&tag);
+    if version.is_empty() || version_parts(&version).is_none() {
+        return None;
+    }
+    let notes = entry_text(block, "content")
+        .or_else(|| entry_text(block, "summary"))
+        .map(|raw| html_to_text(&decode_field(&raw)))
+        .unwrap_or_default();
+    let page = link.unwrap_or_else(|| format!("{}/tag/{tag}", releases_page(REPO)));
+    let asset_name = versioned_exe_name(&version);
+    Some(Release {
+        tag: tag.clone(),
+        asset_url: Some(asset_download_url(REPO, &tag, &version)),
+        asset_name: Some(asset_name),
+        asset_size: 0,
+        version,
+        notes,
+        page,
+    })
+}
+
+fn tag_from_link(href: &str) -> Option<String> {
+    let rest = href.split("/releases/tag/").nth(1)?;
+    let tag = rest
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(rest)
+        .trim_matches('/');
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+/// Older feeds carry only `tag:github.com,2008:Repository/<id>/<tag>` in `<id>`.
+fn tag_from_id(id: &str) -> Option<String> {
+    let tag = id.trim().rsplit('/').next()?.trim();
+    (!tag.is_empty() && tag.contains('.')).then(|| tag.to_string())
+}
+
+/// The `<link rel="alternate" href="...">` of an entry, preferring the
+/// release page over any other link the feed carries.
+fn entry_link(block: &str) -> Option<String> {
+    let mut fallback = None;
+    let lower = block.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find("<link") {
+        let start = from + pos;
+        let after_name = start + "<link".len();
+        let next = lower.as_bytes().get(after_name).copied();
+        if !matches!(
+            next,
+            Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+        ) {
+            from = after_name;
+            continue;
+        }
+        let Some(gt) = block[after_name..].find('>') else {
+            break;
+        };
+        let attrs = &block[after_name..after_name + gt];
+        let rel = attr_value(attrs, "rel").map(|v| v.to_ascii_lowercase());
+        if let Some(href) = attr_value(attrs, "href") {
+            if rel.as_deref() == Some("alternate") {
+                return Some(decode_entities(&href));
+            }
+            if fallback.is_none() {
+                fallback = Some(decode_entities(&href));
+            }
+        }
+        from = after_name + gt + 1;
+    }
+    fallback
+}
+
+fn entry_text(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let lower = block.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(&open) {
+        let start = from + pos;
+        let after_name = start + open.len();
+        let next = lower.as_bytes().get(after_name).copied();
+        if !matches!(
+            next,
+            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r')
+        ) {
+            from = after_name;
+            continue;
+        }
+        let gt = block[after_name..].find('>')? + after_name;
+        if block[after_name..gt].trim_end().ends_with('/') {
+            return Some(String::new());
+        }
+        let body_start = gt + 1;
+        let end = lower[body_start..].find(&close)? + body_start;
+        return Some(block[body_start..end].trim().to_string());
+    }
+    None
+}
+
+fn attr_value(attrs: &str, name: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(name) {
+        let idx = from + pos;
+        let before_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
+        let mut cursor = idx + name.len();
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if before_ok && cursor < bytes.len() && bytes[cursor] == b'=' {
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && (bytes[cursor] == b'"' || bytes[cursor] == b'\'') {
+                let quote = bytes[cursor] as char;
+                let value_start = cursor + 1;
+                if let Some(end) = attrs[value_start..].find(quote) {
+                    return Some(attrs[value_start..value_start + end].to_string());
+                }
+            }
+        }
+        from = idx + name.len();
+    }
+    None
+}
+
+/// Atom element text is XML-escaped HTML; CDATA carries the HTML as-is.
+fn decode_field(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("<![CDATA[")
+        .and_then(|rest| rest.strip_suffix("]]>"))
+    {
+        inner.to_string()
+    } else {
+        decode_entities(trimmed)
+    }
+}
+
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            if entity.len() <= 12 {
+                if let Some(ch) = entity_value(entity) {
+                    out.push(ch);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn entity_value(name: &str) -> Option<char> {
+    match name {
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "amp" => Some('&'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some(' '),
+        "mdash" => Some('—'),
+        "ndash" => Some('–'),
+        "hellip" => Some('…'),
+        "rsquo" => Some('’'),
+        "lsquo" => Some('‘'),
+        "rdquo" => Some('”'),
+        "ldquo" => Some('“'),
+        "copy" => Some('©'),
+        "rarr" => Some('→'),
+        "times" => Some('×'),
+        _ => {
+            let hex = name
+                .strip_prefix("#x")
+                .or_else(|| name.strip_prefix("#X"))
+                .and_then(|digits| u32::from_str_radix(digits, 16).ok());
+            let code = hex.or_else(|| {
+                name.strip_prefix('#')
+                    .and_then(|digits| digits.parse::<u32>().ok())
+            })?;
+            char::from_u32(code)
+        }
+    }
+}
+
+/// GitHub's HTML release notes reduced to readable plain text.
+fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&decode_entities(&rest[..lt]));
+        let after = &rest[lt..];
+        let Some(gt) = after.find('>') else {
+            out.push_str(&decode_entities(after));
+            rest = "";
+            break;
+        };
+        let tag = &after[1..gt];
+        let closing = tag.starts_with('/');
+        let name = tag
+            .trim_start_matches('/')
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match name.as_str() {
+            "br" | "hr" => push_newline(&mut out),
+            "li" if !closing => {
+                push_newline(&mut out);
+                out.push_str("- ");
+            }
+            "p" | "div" | "li" | "ul" | "ol" | "tr" | "pre" | "blockquote" | "table" | "h1"
+            | "h2" | "h3" | "h4" | "h5" | "h6" => push_newline(&mut out),
+            _ => {}
+        }
+        rest = &after[gt + 1..];
+    }
+    out.push_str(&decode_entities(rest));
+
+    let mut text = String::new();
+    let mut blank = false;
+    for line in out.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if !text.is_empty() && !blank {
+                text.push('\n');
+            }
+            blank = true;
+            continue;
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(line);
+        blank = false;
+    }
+    text.trim().to_string()
+}
+
+fn push_newline(out: &mut String) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
 fn agent() -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
@@ -134,25 +480,80 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-/// Fetch the latest release from `url`; `Ok(None)` means "already current".
-pub fn check_from(url: &str) -> Result<Option<Release>, String> {
+enum FetchError {
+    Status(u16),
+    Other(String),
+}
+
+fn fetch_text(url: &str, accept: &str) -> Result<String, FetchError> {
     let mut response = agent()
         .get(url)
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", accept)
         .call()
         .map_err(|e| match e {
-            ureq::Error::StatusCode(404) => "No releases published yet".to_string(),
-            other => format!("Could not reach GitHub: {other}"),
+            ureq::Error::StatusCode(code) => FetchError::Status(code),
+            other => FetchError::Other(format!("Could not reach GitHub: {other}")),
         })?;
-    let body = response
+    response
         .body_mut()
         .read_to_string()
-        .map_err(|e| format!("Could not read the release: {e}"))?;
-    let release = parse_release(&body)?;
-    if is_newer(&release.version, current_version()) {
-        Ok(Some(release))
+        .map_err(|e| FetchError::Other(format!("Could not read the release: {e}")))
+}
+
+fn feed_error(err: FetchError) -> String {
+    match err {
+        FetchError::Status(404) => "No releases published yet".to_string(),
+        FetchError::Status(code) => format!("GitHub returned HTTP {code} for the release feed"),
+        FetchError::Other(msg) => msg,
+    }
+}
+
+fn api_error(err: FetchError) -> String {
+    match err {
+        FetchError::Status(404) => "No releases published yet".to_string(),
+        FetchError::Status(403 | 429) => RATE_LIMITED.to_string(),
+        FetchError::Status(code) => format!("GitHub returned HTTP {code} for the release API"),
+        FetchError::Other(msg) => msg,
+    }
+}
+
+fn newer_only(release: Release) -> Option<Release> {
+    is_newer(&release.version, current_version()).then_some(release)
+}
+
+/// Fetch a single feed URL and parse whichever shape it serves: the public
+/// Atom feed (XML) or the GitHub API release payload (JSON).
+/// `Ok(None)` means "already current".
+pub fn check_from(url: &str) -> Result<Option<Release>, String> {
+    let accept = format!("{FEED_ACCEPT}, {API_ACCEPT};q=0.9");
+    let body = fetch_text(url, &accept).map_err(|err| match err {
+        FetchError::Status(403 | 429) => RATE_LIMITED.to_string(),
+        other => feed_error(other),
+    })?;
+    let release = if body.trim_start().starts_with('<') {
+        parse_atom_feed(&body)?
     } else {
-        Ok(None)
+        parse_release(&body)?
+    };
+    Ok(newer_only(release))
+}
+
+/// Check for a newer release: the public releases Atom feed first (not
+/// rate-limited like the API), then the GitHub API as a fallback. A rate-limited
+/// API request is reported as a plain "try again later" message, never a raw
+/// HTTP status.
+pub fn check_endpoints(feed_url: &str, api_url: &str) -> Result<Option<Release>, String> {
+    match fetch_text(feed_url, FEED_ACCEPT) {
+        Ok(body) => match parse_atom_feed(&body) {
+            Ok(release) => return Ok(newer_only(release)),
+            Err(_) => {}
+        },
+        Err(FetchError::Status(404)) => return Err("No releases published yet".into()),
+        Err(_) => {}
+    }
+    match fetch_text(api_url, API_ACCEPT) {
+        Ok(body) => parse_release(&body).map(newer_only),
+        Err(err) => Err(api_error(err)),
     }
 }
 
@@ -162,11 +563,17 @@ pub fn feed_url() -> String {
     std::env::var("OXICODE_UPDATE_FEED")
         .ok()
         .filter(|url| !url.trim().is_empty())
-        .unwrap_or_else(|| releases_url(REPO))
+        .unwrap_or_else(|| releases_feed_url(REPO))
 }
 
 pub fn check() -> Result<Option<Release>, String> {
-    check_from(&feed_url())
+    match std::env::var("OXICODE_UPDATE_FEED")
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+    {
+        Some(url) => check_from(&url),
+        None => check_endpoints(&releases_feed_url(REPO), &releases_url(REPO)),
+    }
 }
 
 /// Download a release asset without progress reporting.
@@ -1082,6 +1489,145 @@ mod tests {
     fn opens_url_with_query_parameters_in_the_default_browser() {
         super::open_url("https://example.com/login?code=ABCD&state=one%20two")
             .expect("Windows shell should open the URL");
+    }
+
+    const ATOM: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/" xml:lang="en-US">
+  <id>tag:github.com,2008:https://github.com/slickmagic19/OxiCode/releases</id>
+  <link type="text/html" rel="alternate" href="https://github.com/slickmagic19/OxiCode/releases"/>
+  <link type="application/atom+xml" rel="self" href="https://github.com/slickmagic19/OxiCode/releases.atom"/>
+  <title>Release notes from OxiCode</title>
+  <updated>2026-12-30T03:02:34Z</updated>
+  <entry>
+    <id>tag:github.com,2008:Repository/1504359016/v0.99.0</id>
+    <updated>2026-12-30T03:07:45Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/slickmagic19/OxiCode/releases/tag/v0.99.0"/>
+    <title>OxiCode 0.99.0</title>
+    <content type="html">&lt;h2&gt;Updater fixes &amp;amp; polish&lt;/h2&gt;
+&lt;p&gt;Read the &lt;a href="https://example.com/docs"&gt;upgrade guide&lt;/a&gt; and run &lt;code&gt;cargo test&lt;/code&gt;.&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;Fixed the 403 &amp;quot;GitHub rate-limit&amp;quot; error.&lt;/li&gt;
+&lt;li&gt;Works offline &amp;mdash; no crash.&lt;/li&gt;
+&lt;/ul&gt;</content>
+    <author><name>slickmagic19</name></author>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1504359016/v0.98.0</id>
+    <updated>2026-12-29T10:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/slickmagic19/OxiCode/releases/tag/v0.98.0"/>
+    <title>OxiCode 0.98.0</title>
+    <content type="html">&lt;p&gt;Older release.&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+
+    #[test]
+    fn parses_the_newest_atom_release_with_notes_and_asset_url() {
+        let release = parse_atom_feed(ATOM).expect("parses the feed");
+        assert_eq!(release.tag, "v0.99.0");
+        assert_eq!(release.version, "0.99.0");
+        assert_eq!(
+            release.page,
+            "https://github.com/slickmagic19/OxiCode/releases/tag/v0.99.0"
+        );
+        assert_eq!(
+            release.asset_name.as_deref(),
+            Some("OxiCode-0.99.0-windows-x64.exe")
+        );
+        assert_eq!(
+            release.asset_url.as_deref(),
+            Some("https://github.com/slickmagic19/OxiCode/releases/download/v0.99.0/OxiCode-0.99.0-windows-x64.exe")
+        );
+        assert_eq!(release.asset_size, 0);
+        assert!(
+            release.notes.contains("Updater fixes & polish"),
+            "{}",
+            release.notes
+        );
+        assert!(release.notes.contains("upgrade guide"), "{}", release.notes);
+        assert!(release.notes.contains("cargo test"), "{}", release.notes);
+        assert!(
+            release
+                .notes
+                .contains("Fixed the 403 \"GitHub rate-limit\" error."),
+            "{}",
+            release.notes
+        );
+        assert!(
+            release.notes.contains("Works offline — no crash."),
+            "{}",
+            release.notes
+        );
+        assert!(
+            release.notes.contains("- "),
+            "list items stay readable: {}",
+            release.notes
+        );
+        assert!(!release.notes.contains("<p>"), "{}", release.notes);
+        assert!(!release.notes.contains("&amp;"), "{}", release.notes);
+        assert!(!release.notes.contains("&lt;"), "{}", release.notes);
+        assert!(
+            !release.notes.contains("Older release"),
+            "{}",
+            release.notes
+        );
+    }
+
+    #[test]
+    fn atom_feed_skips_prereleases_and_falls_back_to_the_entry_id() {
+        let xml = r#"<feed>
+  <entry>
+    <id>tag:github.com,2008:Repository/1504359016/v0.99.0-rc.1</id>
+    <link rel="alternate" type="text/html" href="https://github.com/slickmagic19/OxiCode/releases/tag/v0.99.0-rc.1"/>
+    <title>OxiCode 0.99.0 RC</title>
+    <summary>Release candidate</summary>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1504359016/v0.98.1</id>
+    <link rel="alternate" type="text/html" href="https://github.com/slickmagic19/OxiCode/releases/tag/v0.98.1"/>
+    <title>OxiCode 0.98.1</title>
+    <summary>Patch &amp; fixes <a href="https://example.com/x">here</a></summary>
+  </entry>
+</feed>"#;
+        let release = parse_atom_feed(xml).expect("parses");
+        assert_eq!(release.version, "0.98.1");
+        assert_eq!(release.tag, "v0.98.1");
+        assert_eq!(release.notes, "Patch & fixes here");
+        assert_eq!(
+            release.asset_url.as_deref(),
+            Some("https://github.com/slickmagic19/OxiCode/releases/download/v0.98.1/OxiCode-0.98.1-windows-x64.exe")
+        );
+
+        let id_only = r#"<feed><entry>
+            <id>tag:github.com,2008:Repository/1504359016/v0.97.0</id>
+            <title>OxiCode 0.97.0</title>
+        </entry></feed>"#;
+        let release = parse_atom_feed(id_only).expect("tag comes from the id");
+        assert_eq!(release.tag, "v0.97.0");
+        assert_eq!(
+            release.page,
+            "https://github.com/slickmagic19/OxiCode/releases/tag/v0.97.0"
+        );
+    }
+
+    #[test]
+    fn atom_feed_rejects_empty_or_unusable_payloads() {
+        assert!(parse_atom_feed("<feed></feed>").is_err());
+        assert!(parse_atom_feed("<html>not a feed</html>").is_err());
+        assert!(parse_atom_feed(r#"<feed><entry><title>No tag</title></entry></feed>"#).is_err());
+    }
+
+    #[test]
+    fn asset_url_follows_the_release_tag_and_naming_convention() {
+        assert_eq!(
+            asset_download_url("slickmagic19/OxiCode", "v0.1.33", "0.1.33"),
+            "https://github.com/slickmagic19/OxiCode/releases/download/v0.1.33/OxiCode-0.1.33-windows-x64.exe"
+        );
+        assert_eq!(
+            releases_feed_url("slickmagic19/OxiCode"),
+            "https://github.com/slickmagic19/OxiCode/releases.atom"
+        );
+        assert!(RATE_LIMITED.contains("rate-limited"));
+        assert!(RATE_LIMITED.contains("try again later"));
     }
 
     #[test]

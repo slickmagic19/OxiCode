@@ -11689,6 +11689,14 @@ impl eframe::App for OxiApp {
                         .unwrap_or_default();
                     self.toast(format!("OxiCode {version} is ready to install"), false);
                 }
+                (crate::update::Phase::Checking, crate::update::Phase::Failed) => {
+                    let note = self.updater.note.clone();
+                    let page = crate::update::releases_page(crate::update::REPO);
+                    self.toast_link(
+                        format!("Update check failed: {note} Click to open the releases page"),
+                        page,
+                    );
+                }
                 (crate::update::Phase::Downloading, crate::update::Phase::Ready) => {
                     self.toast("Update downloaded — restart to install", false);
                 }
