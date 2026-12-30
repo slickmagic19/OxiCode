@@ -2789,6 +2789,7 @@ _Exported from OxiCode_
         self.agent.permissions.clear();
         self.agent.active = None;
         self.agent.run = crate::agent::RunStatus::Idle;
+        self.agent.account_known = false;
         self.agent.sessions_loading = true;
         self.agent.messages_loading = true;
         self.agent_ui = AgentUi::new();
@@ -4016,6 +4017,9 @@ _Exported from OxiCode_
             match ev {
                 Ev::Status(status) => {
                     let was_ready = self.agent.ready();
+                    if !matches!(status, crate::agent::AgentStatus::Ready { .. }) {
+                        self.agent.account_known = false;
+                    }
                     self.agent.status = status;
                     if !was_ready && self.agent.ready() {
                         if self.settings.model.is_none() {
@@ -4073,6 +4077,7 @@ _Exported from OxiCode_
                 Ev::Profile(profile) => {
                     let signed_in = profile.is_some();
                     self.agent.profile = profile;
+                    self.agent.account_known = true;
                     if signed_in {
                         self.agent.signout_error = None;
                         self.agent.signout_pending = false;

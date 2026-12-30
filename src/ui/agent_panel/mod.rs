@@ -229,6 +229,10 @@ pub struct AgentData {
     pub installing: bool,
     /// Signed-in Kilo account, when there is one.
     pub profile: Option<crate::agent::types::Profile>,
+    /// The worker has reported the account state since the kernel last
+    /// started. Stays false while the kernel boots so the sign-in invite
+    /// never flashes before the first profile answer arrives.
+    pub account_known: bool,
     pub titles: HashMap<String, String>,
     /// A folder's session list is on its way.
     pub sessions_loading: bool,
@@ -260,6 +264,7 @@ impl Default for AgentData {
             signout_pending: false,
             installing: false,
             profile: None,
+            account_known: false,
             titles: HashMap::new(),
             sessions_loading: false,
             messages_loading: false,
@@ -306,6 +311,19 @@ impl AgentData {
 
     pub fn ready(&self) -> bool {
         matches!(self.status, AgentStatus::Ready { .. })
+    }
+
+    /// The transcript should show the idle "Sign in to Kilo Code" invite.
+    /// Only once the kernel is ready, the account answer arrived, sessions
+    /// finished loading, and no profile or sign-in/sign-out flow owns the card.
+    pub fn show_signin_invite(&self) -> bool {
+        self.ready()
+            && self.account_known
+            && self.profile.is_none()
+            && self.signin.phase == crate::agent::types::SignInPhase::Idle
+            && !self.sessions_loading
+            && self.signout_error.is_none()
+            && !self.signout_pending
     }
 
     pub fn is_busy(&self) -> bool {
@@ -785,9 +803,7 @@ fn show_pane(
         }
         let signin_open = data.signin.is_open()
             || data.signin.is_succeeded()
-            || (data.signin.phase == crate::agent::types::SignInPhase::Idle
-                && data.ready()
-                && data.profile.is_none())
+            || data.show_signin_invite()
             || data.signout_error.is_some()
             || data.signout_pending;
         let out = scroll.show(&mut list_ui, |ui| {
@@ -1236,12 +1252,12 @@ fn ui_state_card(ui: &mut Ui, data: &AgentData, theme: &Theme, actions: &mut Vec
         signin_card(ui, data, theme, width, actions);
         return;
     }
-    // A connected kernel with no account yet: one calm invite with a single
-    // Sign in button instead of discovering the badge in the status bar.
-    if data.signin.phase == crate::agent::types::SignInPhase::Idle && data.ready() {
-        if data.profile.is_none() {
-            signin_card(ui, data, theme, width, actions);
-        }
+    // A connected kernel whose account is confirmed signed out: one calm
+    // invite with a single Sign in button instead of discovering the badge in
+    // the status bar. Hidden while the kernel is loading or the account state
+    // is still unknown.
+    if data.show_signin_invite() {
+        signin_card(ui, data, theme, width, actions);
         return;
     }
     // A starting kernel draws nothing here: the panel is already showing the
@@ -1776,5 +1792,81 @@ mod tests {
     fn tool_names_read_like_sentences() {
         assert_eq!(upper_first("edit"), "Edit");
         assert_eq!(upper_first(""), "");
+    }
+
+    fn ready_agent() -> AgentData {
+        AgentData {
+            status: AgentStatus::Ready {
+                version: "7.10.0".into(),
+                cli: "kilo".into(),
+            },
+            connected: true,
+            ..AgentData::default()
+        }
+    }
+
+    #[test]
+    fn signin_invite_requires_a_known_signed_out_idle_agent() {
+        let mut data = ready_agent();
+        assert!(
+            !data.show_signin_invite(),
+            "unknown account state must not invite sign-in"
+        );
+
+        data.account_known = true;
+        assert!(
+            data.show_signin_invite(),
+            "ready, account checked, signed out, idle: invite shown"
+        );
+
+        data.sessions_loading = true;
+        assert!(
+            !data.show_signin_invite(),
+            "session list still loading hides the invite"
+        );
+        data.sessions_loading = false;
+
+        data.profile = Some(crate::agent::types::Profile {
+            name: "Achi".into(),
+            email: "achi@example.com".into(),
+        });
+        assert!(!data.show_signin_invite(), "signed in");
+
+        let mut starting = ready_agent();
+        starting.account_known = true;
+        starting.status = AgentStatus::Starting;
+        assert!(!starting.show_signin_invite(), "kernel starting");
+
+        let mut offline = ready_agent();
+        offline.account_known = true;
+        offline.status = AgentStatus::Offline("No folder open".into());
+        assert!(!offline.show_signin_invite(), "kernel offline");
+
+        for phase in [
+            crate::agent::types::SignInPhase::Starting,
+            crate::agent::types::SignInPhase::Waiting,
+            crate::agent::types::SignInPhase::Failed,
+            crate::agent::types::SignInPhase::TimedOut,
+            crate::agent::types::SignInPhase::Cancelled,
+            crate::agent::types::SignInPhase::Succeeded,
+        ] {
+            let mut flow = ready_agent();
+            flow.account_known = true;
+            flow.signin.phase = phase;
+            assert!(
+                !flow.show_signin_invite(),
+                "sign-in flow {phase:?} hides the invite"
+            );
+        }
+
+        let mut signing_out = ready_agent();
+        signing_out.account_known = true;
+        signing_out.signout_pending = true;
+        assert!(!signing_out.show_signin_invite(), "sign-out pending");
+
+        let mut signout_failed = ready_agent();
+        signout_failed.account_known = true;
+        signout_failed.signout_error = Some("nope".into());
+        assert!(!signout_failed.show_signin_invite(), "sign-out error");
     }
 }
