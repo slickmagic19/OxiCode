@@ -8875,15 +8875,6 @@ _Exported from OxiCode_
 
         if let Some(idx) = self.active {
             if let Some(file) = self.open.get(idx) {
-                let rel = file
-                    .buffer
-                    .path
-                    .as_ref()
-                    .map(|p| crate::util::display_path(p, self.workspace.as_deref()))
-                    .unwrap_or_default();
-                model
-                    .left
-                    .push(statusbar::Item::new(rel, t.text_dim).shrink().priority(9));
                 if file.buffer.dirty {
                     model
                         .left
