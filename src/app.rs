@@ -118,8 +118,6 @@ pub struct OxiApp {
     agent_cmd: agent::WorkerHandle,
     /// Per-turn snapshots of files the agent changed, for "Revert this turn".
     checkpoints: crate::checkpoints::Checkpoints,
-    /// Agent edits held until the person applies or rejects them.
-    pending_edits: crate::agent::pending::PendingEdits,
     agent_rx: Receiver<Ev>,
     palette: PaletteState,
     /// Run Task picker: Cargo, npm and Make tasks from the workspace root.
@@ -1226,7 +1224,6 @@ impl OxiApp {
             agent_cmd,
             agent_rx,
             checkpoints: crate::checkpoints::Checkpoints::new(),
-            pending_edits: crate::agent::pending::PendingEdits::new(),
             palette: PaletteState::default(),
             task_palette: crate::ui::task_palette::TaskPaletteState::default(),
             trash: crate::ui::trash_view::TrashState::default(),
@@ -4669,57 +4666,6 @@ _Exported from OxiCode_
                     };
                     self.save_user_settings();
                 }
-                AgentAction::ApplyPending(id) => match self.pending_edits.apply(id) {
-                    Ok(edit) => {
-                        crate::checkpoints::reload_buffers(
-                            &mut self.open,
-                            std::slice::from_ref(&edit.path),
-                        );
-                        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
-                        self.sync_pending_to_panes();
-                        self.toast(format!("Applied {}", edit.rel), false);
-                    }
-                    Err(err) => self.toast(err, true),
-                },
-                AgentAction::RejectPending(id) => match self.pending_edits.reject(id) {
-                    Ok(edit) => {
-                        crate::checkpoints::reload_buffers(
-                            &mut self.open,
-                            std::slice::from_ref(&edit.path),
-                        );
-                        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
-                        self.sync_pending_to_panes();
-                        self.toast(format!("Rejected {}", edit.rel), false);
-                    }
-                    Err(err) => self.toast(err, true),
-                },
-                AgentAction::ApplyAllPending => {
-                    let session = self.agent.active.clone();
-                    let (done, errors) = self.pending_edits.apply_all(session.as_deref());
-                    let paths: Vec<std::path::PathBuf> =
-                        done.iter().map(|e| e.path.clone()).collect();
-                    crate::checkpoints::reload_buffers(&mut self.open, &paths);
-                    self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
-                    self.sync_pending_to_panes();
-                    if !done.is_empty() {
-                        self.toast(format!("Applied {} file(s)", done.len()), false);
-                    }
-                    if let Some(err) = errors.into_iter().next() {
-                        self.toast(err, true);
-                    }
-                }
-                AgentAction::RejectAllPending => {
-                    let session = self.agent.active.clone();
-                    let done = self.pending_edits.reject_all(session.as_deref());
-                    let paths: Vec<std::path::PathBuf> =
-                        done.iter().map(|e| e.path.clone()).collect();
-                    crate::checkpoints::reload_buffers(&mut self.open, &paths);
-                    self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
-                    self.sync_pending_to_panes();
-                    if !done.is_empty() {
-                        self.toast(format!("Rejected {} file(s)", done.len()), false);
-                    }
-                }
                 AgentAction::SetReasoning(variant) => {
                     self.settings.reasoning = variant;
                     self.save_user_settings();
@@ -6713,10 +6659,6 @@ _Exported from OxiCode_
 
     fn active_session_model(&self) -> Option<crate::config::ModelChoice> {
         self.model_for_session(self.agent.active.as_deref())
-    }
-
-    fn sync_pending_to_panes(&mut self) {
-        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
     }
 
     /// Draw the prompt-templates manager window and persist its edits.
@@ -9169,22 +9111,6 @@ _Exported from OxiCode_
             self.workspace.as_deref(),
         );
         self.agent_ui.turn_checkpoints = self.checkpoints.view_for(self.agent.active.as_deref());
-        let staged = self.pending_edits.observe(
-            self.agent.active.as_deref(),
-            &self.agent.messages,
-            self.workspace.as_deref(),
-            &self.checkpoints,
-        );
-        if staged > 0 {
-            let paths: Vec<std::path::PathBuf> = self
-                .pending_edits
-                .edits()
-                .iter()
-                .map(|e| e.path.clone())
-                .collect();
-            crate::checkpoints::reload_buffers(&mut self.open, &paths);
-        }
-        self.agent_ui.pending_edits = self.pending_edits.edits().to_vec();
         if self.agent_ui.mention_files.is_empty() {
             if let Some(root) = &self.workspace {
                 self.agent_ui.mention_files = fs_ops::index_files(root, fs_ops::MAX_INDEX_FILES);

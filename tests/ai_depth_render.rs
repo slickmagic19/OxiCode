@@ -1,6 +1,6 @@
-//! Headless PNG renders for the AI-depth work: the pending-edit review strip,
-//! the header model picker and the prompt templates manager at 1280x720 and
-//! 1000x620.
+//! Headless PNG renders for the AI-depth work: the agent panel with its
+//! CHANGES section (and no pending-edits review strip) and the prompt
+//! templates manager at 1280x720 and 1000x620.
 
 use std::collections::HashMap;
 use std::fs;
@@ -10,9 +10,7 @@ use std::path::{Path, PathBuf};
 use egui::epaint::{Mesh, Primitive};
 use egui::{pos2, vec2, Context, RawInput, Rect, TextureId};
 
-use oxicode::agent::pending::{PendingEdit, PendingEdits};
 use oxicode::agent::types::{AgentStatus, Message, ModelRef, SessionInfo};
-use oxicode::checkpoints::PreTurn;
 use oxicode::config::PromptTemplate;
 use oxicode::theme::{self, DARK};
 use oxicode::ui::agent_panel::{self, AgentData, AgentPrefs, AgentUi, ManagerDraft};
@@ -54,40 +52,6 @@ fn message(role: &str, text: &str) -> Message {
     .expect("message json")
 }
 
-fn sample_pending() -> Vec<PendingEdit> {
-    let mut pending = PendingEdits::new();
-    let dir = std::env::temp_dir().join(format!("oxicode-aidepth-render-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("src")).unwrap();
-    let a = dir.join("src").join("main.rs");
-    fs::write(&a, "fn main() {}\n").unwrap();
-    let b = dir.join("src").join("lib.rs");
-    fs::write(&b, "pub fn run() {}\n").unwrap();
-    pending.stage(
-        Some("ses_a"),
-        a,
-        "src/main.rs".into(),
-        PreTurn::Content(b"fn main() {}\n".to_vec()),
-        b"fn main() {\n    greet();\n}\n".to_vec(),
-    );
-    pending.stage(
-        Some("ses_a"),
-        b,
-        "src/lib.rs".into(),
-        PreTurn::Content(b"pub fn run() {}\n".to_vec()),
-        b"pub fn run() { println!(\"hi\"); }\npub fn stop() {}\n".to_vec(),
-    );
-    let c = dir.join("src").join("new_file.rs");
-    pending.stage(
-        Some("ses_a"),
-        c,
-        "src/new_file.rs".into(),
-        PreTurn::Absent,
-        b"pub struct Widget;\n".to_vec(),
-    );
-    pending.edits().to_vec()
-}
-
 fn sample_data() -> AgentData {
     let server: Vec<SessionInfo> = serde_json::from_value(serde_json::json!([
         {"id": "ses_a", "title": "Refactor parser · 2026-12-28T07:00:00", "time": {"created": 1798441000000u64, "updated": 1798444200000u64}},
@@ -117,6 +81,23 @@ fn sample_data() -> AgentData {
                 "assistant",
                 "I updated the tokenizer and added the review helper.",
             ),
+            serde_json::from_value(serde_json::json!({
+                "info": {"role": "assistant"},
+                "parts": [{
+                    "type": "tool",
+                    "tool": "edit",
+                    "callID": "call_review",
+                    "state": {
+                        "status": "completed",
+                        "input": {
+                            "filePath": "src/main.rs",
+                            "oldString": "fn main() {}",
+                            "newString": "fn main() {\n    greet();\n}"
+                        }
+                    }
+                }]
+            }))
+            .unwrap(),
         ],
         ..AgentData::default()
     }
@@ -193,17 +174,14 @@ fn sizes() -> [(&'static str, egui::Vec2); 2] {
 }
 
 #[test]
-fn render_pending_edit_review_strip_at_both_sizes() {
+fn render_agent_panel_changes_without_pending_strip_at_both_sizes() {
     for (label, size) in sizes() {
         let data = sample_data();
-        let pending = sample_pending();
         let mut state = AgentUi::new();
-        state.pending_edits = pending;
-        state.pending_open = true;
         let panel_w = if size.x >= 1200.0 { 560.0 } else { 460.0 };
-        let name = format!("ai-depth-review-strip-{label}.png");
+        let name = format!("ai-depth-agent-panel-{label}.png");
         capture(size, &name, |ui| {
-            egui::Panel::right("ai-depth-strip-render")
+            egui::Panel::right("ai-depth-panel-render")
                 .resizable(false)
                 .default_size(panel_w)
                 .min_size(panel_w)
