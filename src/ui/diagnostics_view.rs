@@ -111,8 +111,9 @@ pub fn show(ui: &mut Ui, theme: &Theme) {
                 .truncate(),
             );
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.y = 6.0;
                 if crate::ui::secondary_button(ui, "Open Logs Folder", theme).clicked() {
                     open_logs = true;
                 }
