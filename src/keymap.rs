@@ -485,6 +485,13 @@ pub const ACTIONS: &[Action] = &[
         default: "Ctrl+K Ctrl+F",
     },
     Action {
+        id: "change_language",
+        title: "Change Language Mode",
+        desc: "Pick the language the active buffer is highlighted as.",
+        category: "Editor",
+        default: "Ctrl+K M",
+    },
+    Action {
         id: "run_lint",
         title: "Lint Workspace",
         desc: "Lint the workspace and show problems.",
@@ -728,6 +735,7 @@ pub fn action_id_for_command(cmd: crate::ui::palette::Command) -> &'static str {
         C::SettingsJson => "settings",
         C::WorkspaceSettingsJson => "settings",
         C::SelectTheme => "select_theme",
+        C::ChangeLanguage => "change_language",
         C::GenerateCommitMessage => "generate_commit_message",
         C::PushOpenPr => "push_open_pr",
         C::OpenPullRequests => "open_pull_requests",

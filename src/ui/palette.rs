@@ -17,6 +17,8 @@ pub enum PaletteMode {
     Recent,
     /// Color themes: Dark, Light and every imported VS Code theme.
     Themes,
+    /// Change Language Mode: every language the highlighter knows.
+    Languages,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +39,7 @@ pub enum Command {
     SignatureHelp,
     FormatDocument,
     FormatSelection,
+    ChangeLanguage,
     RunLint,
     ShowGit,
     ToggleTerminal,
@@ -134,6 +137,8 @@ pub enum PaletteAction {
     GotoInFile(String, usize),
     /// Switch the colour theme from the palette.
     Theme(ThemeChoice),
+    /// Set the active buffer's language by hand.
+    Language(crate::lang::Lang),
 }
 
 /// The themes the palette offers: Dark, Light, then every imported theme.
@@ -179,6 +184,7 @@ pub fn commands() -> Vec<(&'static str, Command, &'static str)> {
         ("Signature Help", Command::SignatureHelp, "Ctrl+Shift+Space"),
         ("Format Document", Command::FormatDocument, "Shift+Alt+F"),
         ("Format Selection", Command::FormatSelection, ""),
+        ("Change Language Mode", Command::ChangeLanguage, ""),
         ("Lint Workspace", Command::RunLint, ""),
         ("Find in File…", Command::FindInFile, "Ctrl+F"),
         ("Replace in File…", Command::ReplaceInFile, "Ctrl+H"),
@@ -1234,7 +1240,19 @@ pub fn show(
     let mut syms: Vec<&OutlineSymbol> = Vec::new();
     let mut ws_syms: Vec<(String, String, usize)> = Vec::new();
     let mut theme_items: Vec<(String, ThemeChoice)> = Vec::new();
-    if state.mode == PaletteMode::Themes {
+    let mut lang_items: Vec<crate::lang::Lang> = Vec::new();
+    if state.mode == PaletteMode::Languages {
+        let q = state.query.trim().to_lowercase();
+        lang_items = crate::lang::Lang::ALL
+            .iter()
+            .copied()
+            .filter(|lang| {
+                q.is_empty()
+                    || lang.label().to_lowercase().contains(&q)
+                    || fuzzy_score(&q, lang.label()).is_some()
+            })
+            .collect();
+    } else if state.mode == PaletteMode::Themes {
         let q = state.query.trim().to_lowercase();
         theme_items = theme_choices()
             .into_iter()
@@ -1293,6 +1311,7 @@ pub fn show(
         PaletteMode::Workspace => ws_syms.len(),
         PaletteMode::Recent => 0,
         PaletteMode::Themes => theme_items.len(),
+        PaletteMode::Languages => lang_items.len(),
     };
     state.selected = state.selected.min(count.saturating_sub(1));
 
@@ -1367,6 +1386,7 @@ pub fn show(
                                         }
                                         PaletteMode::Recent => "Search recent workspaces…",
                                         PaletteMode::Themes => "Pick a color theme…",
+                                        PaletteMode::Languages => "Pick a language mode…",
                                     },
                                 ),
                             );
@@ -1405,6 +1425,9 @@ pub fn show(
                                     PaletteMode::Recent => PaletteAction::GotoLine(0),
                                     PaletteMode::Themes => {
                                         PaletteAction::Theme(theme_items[state.selected].1.clone())
+                                    }
+                                    PaletteMode::Languages => {
+                                        PaletteAction::Language(lang_items[state.selected])
                                     }
                                 });
                                 close = true;
@@ -1583,6 +1606,24 @@ pub fn show(
                                         close = true;
                                     }
                                 }
+                            } else if state.mode == PaletteMode::Languages {
+                                if lang_items.is_empty() {
+                                    empty_hint(ui, "No matching languages", theme);
+                                }
+                                for (idx, lang) in lang_items.iter().enumerate() {
+                                    let selected = idx == state.selected;
+                                    let resp = row(ui, panel_w, selected, theme, |ui| {
+                                        ui.label(
+                                            RichText::new(lang.label())
+                                                .size(12.5)
+                                                .color(theme.text),
+                                        );
+                                    });
+                                    if resp.clicked() {
+                                        action = Some(PaletteAction::Language(*lang));
+                                        close = true;
+                                    }
+                                }
                             } else {
                                 if cmds.is_empty() {
                                     empty_hint(ui, "No matching commands", theme);
@@ -1631,6 +1672,7 @@ pub fn show(
                                 PaletteMode::Workspace => "Ctrl+T  symbols in workspace",
                                 PaletteMode::Recent => "recent workspaces",
                                 PaletteMode::Themes => "color themes",
+                                PaletteMode::Languages => "language modes",
                             })
                             .size(10.0)
                             .color(theme.text_faint),
