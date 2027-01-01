@@ -1391,10 +1391,17 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 },
             );
         });
-    } else if file.view.keyboard && !ui.input(|i| i.pointer.any_pressed()) {
-        // The editor had the keyboard and nothing was clicked away from it, so
-        // take it back: this is what a focus-stealing arrow key does before the
-        // lock above has been registered.
+    } else if file.view.keyboard
+        && !ui.input(|i| i.pointer.any_pressed())
+        && ui.memory(|m| {
+            m.focused_via()
+                .is_some_and(|via| via != egui::FocusDirection::None)
+        })
+    {
+        // The editor had the keyboard and an arrow or Tab key moved it away
+        // before the lock above was registered, so take it back. A field that
+        // asked for focus itself (find bar, dialog, palette, settings) arrives
+        // with `FocusDirection::None` and keeps the keyboard.
         ui.memory_mut(|m| m.request_focus(id));
         focused = true;
     }
