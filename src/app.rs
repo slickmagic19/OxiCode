@@ -5557,28 +5557,22 @@ _Exported from OxiCode_
                     ui.close();
                 }
                 crate::ui::menu_gap(ui);
-                if crate::ui::menu_item(ui, theme, "Cut", "Ctrl+X", editing) {
+                let has_sel = self
+                    .active_buffer()
+                    .is_some_and(|b| b.has_selection() || b.has_box_sel());
+                if crate::ui::menu_item(ui, theme, "Cut", "Ctrl+X", has_sel) {
                     if let Some(b) = self.active_buffer() {
-                        if b.has_selection() {
-                            let text = b.selected_text();
+                        if let Some(text) = editor_view::cut_selection(b) {
                             ui.ctx().copy_text(text);
-                            b.delete_selection();
-                        } else {
-                            let text = format!("{}\n", b.line(b.cursor.line));
-                            ui.ctx().copy_text(text);
-                            b.delete_line();
                         }
                     }
                     ui.close();
                 }
-                if crate::ui::menu_item(ui, theme, "Copy", "Ctrl+C", editing) {
+                if crate::ui::menu_item(ui, theme, "Copy", "Ctrl+C", has_sel) {
                     if let Some(b) = self.active_buffer() {
-                        let text = if b.has_selection() {
-                            b.selected_text()
-                        } else {
-                            format!("{}\n", b.line(b.cursor.line))
-                        };
-                        ui.ctx().copy_text(text);
+                        if let Some(text) = editor_view::copy_selection(b) {
+                            ui.ctx().copy_text(text);
+                        }
                     }
                     ui.close();
                 }

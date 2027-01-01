@@ -4336,6 +4336,19 @@ fn handle_keys(
                 }
                 touched = true;
             }
+            // egui-winit turns Ctrl+C / Ctrl+X into these events and drops the
+            // key press, so the clipboard only reaches the editor here.
+            Event::Copy => {
+                if let Some(text) = copy_selection(buffer) {
+                    ui.ctx().copy_text(text);
+                }
+            }
+            Event::Cut => {
+                if let Some(text) = cut_selection(buffer) {
+                    ui.ctx().copy_text(text);
+                    touched = true;
+                }
+            }
             Event::Key {
                 key,
                 pressed: true,
@@ -4598,36 +4611,15 @@ fn handle_keys(
                         touched = true;
                     }
                     Key::C if cmd => {
-                        let text = if buffer.has_box_sel() {
-                            buffer.box_text()
-                        } else if buffer.has_selection() {
-                            buffer.selected_text()
-                        } else {
-                            format!("{}\n", buffer.line(buffer.cursor.line))
-                        };
-                        if !text.is_empty() {
+                        if let Some(text) = copy_selection(buffer) {
                             ui.ctx().copy_text(text);
                         }
                     }
                     Key::X if cmd => {
-                        if buffer.has_box_sel() {
-                            let text = buffer.box_text();
-                            if !text.is_empty() {
-                                ui.ctx().copy_text(text);
-                            }
-                            buffer.box_delete();
-                        } else if buffer.has_selection() {
-                            let text = buffer.selected_text();
-                            if !text.is_empty() {
-                                ui.ctx().copy_text(text);
-                                buffer.delete_selection();
-                            }
-                        } else {
-                            let text = buffer.line(buffer.cursor.line).to_string();
-                            ui.ctx().copy_text(format!("{text}\n"));
-                            buffer.delete_line();
+                        if let Some(text) = cut_selection(buffer) {
+                            ui.ctx().copy_text(text);
+                            touched = true;
                         }
-                        touched = true;
                     }
                     Key::Z if cmd => {
                         if shift {
@@ -4735,6 +4727,65 @@ fn handle_keys(
     if touched {
         view.last_input = ui.input(|i| i.time);
     }
+}
+
+/// The text a Copy takes: the column selection, every caret's selection (one
+/// per line), or the primary selection. A lone caret has nothing selected and
+/// copies nothing.
+pub fn copy_selection(buffer: &Buffer) -> Option<String> {
+    if buffer.has_box_sel() {
+        let text = buffer.box_text();
+        return (!text.is_empty()).then_some(text);
+    }
+    if buffer.multi() {
+        let parts: Vec<String> = buffer
+            .all_ranges()
+            .iter()
+            .filter(|(start, end)| start != end)
+            .map(|(start, end)| range_text(buffer, *start, *end))
+            .collect();
+        return (!parts.is_empty()).then(|| parts.join("\n"));
+    }
+    if buffer.has_selection() {
+        let text = buffer.selected_text();
+        return (!text.is_empty()).then_some(text);
+    }
+    None
+}
+
+/// Cut: the text Copy would take, then removed from the document in one step.
+pub fn cut_selection(buffer: &mut Buffer) -> Option<String> {
+    let text = copy_selection(buffer)?;
+    if buffer.has_box_sel() {
+        buffer.box_delete();
+    } else if buffer.multi() {
+        buffer.insert_all("");
+    } else {
+        buffer.delete_selection();
+    }
+    Some(text)
+}
+
+/// The document text between two ordered positions. With no selection at all
+/// a lone caret gets nothing, which is what keeps Ctrl+C from silently copying
+/// the line the caret sits on.
+fn range_text(buffer: &Buffer, start: Pos, end: Pos) -> String {
+    if start.line == end.line {
+        return buffer
+            .line(start.line)
+            .chars()
+            .skip(start.col)
+            .take(end.col.saturating_sub(start.col))
+            .collect();
+    }
+    let mut out: String = buffer.line(start.line).chars().skip(start.col).collect();
+    out.push('\n');
+    for line in start.line + 1..end.line {
+        out.push_str(buffer.line(line));
+        out.push('\n');
+    }
+    out.extend(buffer.line(end.line).chars().take(end.col));
+    out
 }
 
 /// The identifier right before the caret, with where it starts on its line.
@@ -6262,6 +6313,17 @@ target column",
         events: Vec<egui::Event>,
         wrap: Option<WrapRows>,
     ) {
+        let _ = clipboard_from_keys(buffer, view, events, wrap);
+    }
+
+    /// Feed events to the editor's key handler and return every text it asked
+    /// the OS clipboard to take, the way egui-winit would have shipped it.
+    fn clipboard_from_keys(
+        buffer: &mut Buffer,
+        view: &mut ViewState,
+        events: Vec<egui::Event>,
+        wrap: Option<WrapRows>,
+    ) -> Vec<String> {
         let ctx = context();
         let mut out = EditorOutput {
             save: false,
@@ -6270,7 +6332,7 @@ target column",
             selection_action: None,
             run_test: None,
             toggle_breakpoint: None,
-                selection_anchor: None,
+            selection_anchor: None,
         };
         let mut frame = ctx.run_ui(raw(events), |ui| {
             handle_keys(
@@ -6286,6 +6348,34 @@ target column",
             );
         });
         frame.textures_delta.clear();
+        copied_texts(&frame)
+    }
+
+    fn copied_texts(frame: &egui::FullOutput) -> Vec<String> {
+        frame
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Draw the real editor widget for one frame and return the clipboard
+    /// writes it made.
+    fn draw_copy(
+        ctx: &egui::Context,
+        file: &mut OpenFile,
+        events: Vec<egui::Event>,
+    ) -> Vec<String> {
+        let theme = crate::theme::DARK;
+        let mut frame = ctx.run_ui(raw(events), |ui| {
+            let _ = show(ui, file, &theme, &style());
+        });
+        frame.textures_delta.clear();
+        copied_texts(&frame)
     }
 
     fn style() -> EditorStyle {
@@ -7671,5 +7761,150 @@ target column",
             assert!(lay.close.right() <= lay.row1.right() + 0.01);
             assert!(lay.field.right() < lay.count.left(), "controls clear the field");
         }
+    }
+
+    fn selected(buffer: &mut Buffer, from: Pos, to: Pos) {
+        buffer.set_cursor(from, false);
+        buffer.set_cursor(to, true);
+    }
+
+    fn cmd_key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                command: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn copy_event_copies_the_selected_text_without_editing() {
+        let mut buffer = Buffer::from_text(Some(std::path::PathBuf::from("a.txt")), "hello world");
+        let mut view = ViewState::default();
+        selected(&mut buffer, Pos::new(0, 6), Pos::new(0, 11));
+        let copied = clipboard_from_keys(&mut buffer, &mut view, vec![egui::Event::Copy], None);
+        assert_eq!(copied, vec!["world".to_string()]);
+        assert_eq!(buffer.text(), "hello world");
+    }
+
+    #[test]
+    fn copy_event_spans_lines() {
+        let mut buffer = Buffer::from_text(Some(std::path::PathBuf::from("a.txt")), "one\ntwo");
+        let mut view = ViewState::default();
+        selected(&mut buffer, Pos::new(0, 1), Pos::new(1, 2));
+        let copied = clipboard_from_keys(&mut buffer, &mut view, vec![egui::Event::Copy], None);
+        assert_eq!(copied, vec!["ne\ntw".to_string()]);
+    }
+
+    #[test]
+    fn a_lone_caret_copies_nothing() {
+        let mut buffer = Buffer::from_text(Some(std::path::PathBuf::from("a.txt")), "one\ntwo");
+        let mut view = ViewState::default();
+        buffer.set_cursor(Pos::new(1, 1), false);
+        let copied = clipboard_from_keys(
+            &mut buffer,
+            &mut view,
+            vec![egui::Event::Copy, cmd_key(Key::C)],
+            None,
+        );
+        assert!(copied.is_empty(), "no selection means no clipboard write");
+        assert_eq!(buffer.text(), "one\ntwo");
+    }
+
+    #[test]
+    fn cut_event_copies_and_removes_the_selection() {
+        let mut buffer = Buffer::from_text(Some(std::path::PathBuf::from("a.txt")), "hello world");
+        let mut view = ViewState::default();
+        selected(&mut buffer, Pos::new(0, 6), Pos::new(0, 11));
+        let copied = clipboard_from_keys(&mut buffer, &mut view, vec![egui::Event::Cut], None);
+        assert_eq!(copied, vec!["world".to_string()]);
+        assert_eq!(buffer.text(), "hello ");
+        assert_eq!(buffer.cursor, Pos::new(0, 6));
+    }
+
+    #[test]
+    fn cutting_with_nothing_selected_keeps_the_line() {
+        let mut buffer = Buffer::from_text(Some(std::path::PathBuf::from("a.txt")), "one\ntwo");
+        let mut view = ViewState::default();
+        buffer.set_cursor(Pos::new(0, 2), false);
+        let copied = clipboard_from_keys(
+            &mut buffer,
+            &mut view,
+            vec![egui::Event::Cut, cmd_key(Key::X)],
+            None,
+        );
+        assert!(copied.is_empty(), "no selection means no clipboard write");
+        assert_eq!(buffer.text(), "one\ntwo");
+    }
+
+    #[test]
+    fn paste_event_replaces_the_selection_and_inserts_at_the_caret() {
+        let mut buffer = Buffer::from_text(Some(std::path::PathBuf::from("a.txt")), "hello world");
+        let mut view = ViewState::default();
+        selected(&mut buffer, Pos::new(0, 6), Pos::new(0, 11));
+        clipboard_from_keys(
+            &mut buffer,
+            &mut view,
+            vec![egui::Event::Paste("there".to_string())],
+            None,
+        );
+        assert_eq!(buffer.text(), "hello there");
+        buffer.set_cursor(Pos::new(0, 11), false);
+        clipboard_from_keys(
+            &mut buffer,
+            &mut view,
+            vec![egui::Event::Paste("!".to_string())],
+            None,
+        );
+        assert_eq!(buffer.text(), "hello there!");
+        assert_eq!(buffer.cursor, Pos::new(0, 12));
+    }
+
+    #[test]
+    fn multi_cursor_copy_takes_every_selection() {
+        let mut buffer =
+            Buffer::from_text(Some(std::path::PathBuf::from("a.rs")), "foo bar\nfoo baz");
+        let mut view = ViewState::default();
+        buffer.set_cursor(Pos::new(0, 0), false);
+        buffer.select_word();
+        assert!(buffer.add_next_occurrence());
+        assert!(buffer.multi());
+        let copied = clipboard_from_keys(&mut buffer, &mut view, vec![egui::Event::Copy], None);
+        assert_eq!(copied, vec!["foo\nfoo".to_string()]);
+        assert_eq!(buffer.text(), "foo bar\nfoo baz");
+    }
+
+    #[test]
+    fn multi_cursor_cut_removes_every_selection() {
+        let mut buffer =
+            Buffer::from_text(Some(std::path::PathBuf::from("a.rs")), "foo bar\nfoo baz");
+        let mut view = ViewState::default();
+        buffer.set_cursor(Pos::new(0, 0), false);
+        buffer.select_word();
+        assert!(buffer.add_next_occurrence());
+        let copied = clipboard_from_keys(&mut buffer, &mut view, vec![egui::Event::Cut], None);
+        assert_eq!(copied, vec!["foo\nfoo".to_string()]);
+        assert_eq!(buffer.text(), " bar\n baz");
+    }
+
+    #[test]
+    fn widget_copy_and_cut_events_reach_the_clipboard() {
+        let ctx = context();
+        let mut file = OpenFile::new(Buffer::from_text(
+            Some(std::path::PathBuf::from("copy.txt")),
+            "hello world",
+        ));
+        selected(&mut file.buffer, Pos::new(0, 6), Pos::new(0, 11));
+        file.view.want_focus = true;
+        draw(&ctx, &mut file, Vec::new());
+        let copied = draw_copy(&ctx, &mut file, vec![egui::Event::Copy]);
+        assert_eq!(copied, vec!["world".to_string()]);
+        let copied = draw_copy(&ctx, &mut file, vec![egui::Event::Cut]);
+        assert_eq!(copied, vec!["world".to_string()]);
+        assert_eq!(file.buffer.text(), "hello ");
     }
 }
