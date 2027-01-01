@@ -41,6 +41,7 @@ pub enum Side {
 pub enum Action {
     ToggleProblems,
     ToggleEol,
+    ChangeLanguage,
     SignIn,
     StartUpdate,
 }

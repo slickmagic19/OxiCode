@@ -110,6 +110,8 @@ pub struct Settings {
     pub breadcrumbs: bool,
     /// Run the language formatter before every save.
     pub format_on_save: bool,
+    /// Drop trailing spaces and tabs from every line as the file is saved.
+    pub trim_trailing_whitespace_on_save: bool,
     /// Colour brackets by nesting depth.
     pub rainbow_brackets: bool,
     /// Insert matching brackets and quotes as you type.
@@ -593,6 +595,7 @@ impl Default for Settings {
             indent_guides: true,
             breadcrumbs: true,
             format_on_save: false,
+            trim_trailing_whitespace_on_save: false,
             rainbow_brackets: true,
             auto_close_brackets: true,
             sticky_scroll: true,

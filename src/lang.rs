@@ -964,6 +964,332 @@ pub fn detect_name(name: &str) -> Lang {
     detect(Path::new(name))
 }
 
+/// How many leading lines the content sniff reads, so a huge buffer costs the
+/// same as a short one while the person types.
+pub const SNIFF_LINES: usize = 120;
+
+/// The language a buffer's text looks like, for a tab with no filename to go
+/// by: a new unsaved file, or a file whose extension says nothing. `Plain`
+/// when the text gives nothing away.
+pub fn detect_language_from_content(text: &str) -> Lang {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let sample: Vec<&str> = body.lines().take(SNIFF_LINES).collect();
+    let trimmed = sample.join("\n");
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return Lang::Plain;
+    }
+    let lower = trimmed.to_lowercase();
+    let first = trimmed.lines().next().unwrap_or("").trim();
+
+    if let Some(shebang) = first.strip_prefix("#!") {
+        let s = shebang.to_lowercase();
+        if s.contains("python") {
+            return Lang::Python;
+        }
+        if s.contains("node") {
+            return Lang::JavaScript;
+        }
+        if s.contains("php") {
+            return Lang::Php;
+        }
+        if s.contains("ruby") {
+            return Lang::Ruby;
+        }
+        if s.contains("perl") {
+            return Lang::Perl;
+        }
+        if s.contains("bash")
+            || s.contains("zsh")
+            || s.contains("fish")
+            || s.ends_with("/sh")
+            || s.ends_with(" sh")
+            || s == "sh"
+        {
+            return Lang::Shell;
+        }
+    }
+    if lower.contains("<?php") {
+        return Lang::Php;
+    }
+    if lower.lines().any(|l| l.trim_start().starts_with("```")) {
+        return Lang::Markdown;
+    }
+    if looks_like_html(&lower) {
+        return Lang::Html;
+    }
+    if looks_like_sql(&lower) {
+        return Lang::Sql;
+    }
+    if looks_like_json(trimmed) {
+        return Lang::Json;
+    }
+    if looks_like_css(&lower) {
+        return Lang::Css;
+    }
+    if looks_like_rust(&lower) {
+        return Lang::Rust;
+    }
+    if looks_like_python(&lower) {
+        return Lang::Python;
+    }
+    if looks_like_go(&lower) {
+        return Lang::Go;
+    }
+    if looks_like_typescript(&lower) {
+        return Lang::TypeScript;
+    }
+    if looks_like_js(&lower) {
+        return Lang::JavaScript;
+    }
+    if looks_like_java(&lower) {
+        return Lang::Java;
+    }
+    if looks_like_markdown(&lower) {
+        return Lang::Markdown;
+    }
+    Lang::Plain
+}
+
+fn looks_like_html(lower: &str) -> bool {
+    const MARKS: &[&str] = &[
+        "<!doctype html",
+        "<html",
+        "<head>",
+        "<head ",
+        "<body",
+        "<div",
+        "<span",
+        "<p>",
+        "<h1>",
+        "<h2>",
+        "<ul>",
+        "<ol>",
+        "<li>",
+        "<table",
+        "<form",
+        "<button",
+        "<section",
+        "<article",
+        "<header",
+        "<footer",
+        "<nav",
+        "<script",
+        "<style",
+        "<meta ",
+        "<link ",
+        "<img ",
+        "<input",
+        "<a href",
+        "</div>",
+        "</p>",
+        "</span>",
+        "</body>",
+        "</html>",
+        "</h1>",
+        "</script>",
+        "</style>",
+    ];
+    MARKS.iter().any(|m| lower.contains(m))
+}
+
+fn looks_like_sql(lower: &str) -> bool {
+    let Some(head) = lower
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("--"))
+    else {
+        return false;
+    };
+    let query = head.starts_with("select ")
+        || head.starts_with("insert into ")
+        || head.starts_with("update ")
+        || head.starts_with("delete from ")
+        || head.starts_with("create table ")
+        || head.starts_with("alter table ");
+    if !query {
+        return false;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.windows(2).any(|pair| {
+        matches!(
+            pair[0],
+            "from" | "into" | "set" | "values" | "table" | "where" | "join"
+        )
+    })
+}
+
+fn looks_like_json(trimmed: &str) -> bool {
+    if trimmed.starts_with('{') && trimmed.contains('"') {
+        if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+            return true;
+        }
+        return trimmed.contains("\":") && !trimmed.contains("=>");
+    }
+    trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+}
+
+fn looks_like_css(lower: &str) -> bool {
+    const AT: &[&str] = &[
+        "@media",
+        "@import",
+        "@keyframes",
+        "@font-face",
+        "@supports",
+        "@charset",
+        "@layer",
+    ];
+    let lines: Vec<&str> = lower.lines().map(str::trim).collect();
+    let at_rule = lines.iter().any(|l| AT.iter().any(|a| l.starts_with(a)));
+    let mut in_block = false;
+    for l in &lines {
+        if !in_block {
+            if let Some(sel) = l.strip_suffix('{') {
+                let sel = sel.trim();
+                let control = sel.starts_with("if ")
+                    || sel.starts_with("if(")
+                    || sel.starts_with("for ")
+                    || sel.starts_with("for(")
+                    || sel.starts_with("while ")
+                    || sel.starts_with("while(")
+                    || sel.starts_with("else")
+                    || sel.starts_with("switch ");
+                // `interface Row {` and `type Row = {` are declarations, not
+                // selectors: a selector only carries whitespace around a
+                // combinator or a comma.
+                let declaration =
+                    sel.contains(char::is_whitespace) && !sel.contains(['>', '+', '~', ',', ':']);
+                if !sel.is_empty()
+                    && !sel.contains('=')
+                    && !sel.contains("=>")
+                    && !sel.contains("return")
+                    && !sel.starts_with("function")
+                    && !control
+                    && !declaration
+                {
+                    in_block = true;
+                }
+            }
+        } else if l.starts_with('}') {
+            in_block = false;
+        } else if l.ends_with(';') && l.contains(':') && !l.starts_with("//") {
+            return true;
+        }
+    }
+    at_rule && lower.contains('{')
+}
+
+fn looks_like_rust(lower: &str) -> bool {
+    let fn_decl = lower.lines().any(|l| {
+        let t = l.trim();
+        (t.starts_with("fn ") || t.starts_with("pub fn ") || t.starts_with("async fn "))
+            && t.contains('(')
+    });
+    fn_decl
+        || lower.contains("use std::")
+        || lower.contains("let mut ")
+        || lower.contains("println!(")
+        || lower.contains("fn main()")
+}
+
+fn looks_like_python(lower: &str) -> bool {
+    let def = lower
+        .lines()
+        .any(|l| l.trim().starts_with("def ") && l.trim().ends_with(':'));
+    let imports = lower.lines().any(|l| {
+        let t = l.trim();
+        (t.starts_with("import ") && !t.contains(" from "))
+            || (t.starts_with("from ") && t.contains(" import "))
+    });
+    def || imports || lower.contains("if __name__") || lower.contains("print(")
+}
+
+fn looks_like_go(lower: &str) -> bool {
+    let package = lower.lines().any(|l| l.trim().starts_with("package "));
+    (package && lower.contains("func ")) || (lower.contains("func ") && lower.contains(":="))
+}
+
+fn looks_like_typescript(lower: &str) -> bool {
+    const ANNOT: &[&str] = &[": string", ": number", ": boolean", ": void", ": unknown"];
+    let js = [
+        "const ",
+        "let ",
+        "function ",
+        "=>",
+        "import ",
+        "export ",
+        "class ",
+    ]
+    .iter()
+    .any(|m| lower.contains(m));
+    let annotated = lower.contains("interface ") && lower.contains('{')
+        || ANNOT.iter().any(|a| lower.contains(a));
+    js && annotated
+}
+
+fn looks_like_js(lower: &str) -> bool {
+    const MARKS: &[&str] = &[
+        "=>",
+        "function ",
+        "console.log",
+        "document.",
+        "window.",
+        "const ",
+        "let ",
+        "var ",
+        "require(",
+        "module.exports",
+        "export default",
+        "export function",
+        "export const",
+        "queryselector",
+        "addeventlistener",
+        "===",
+        "!==",
+    ];
+    MARKS.iter().any(|m| lower.contains(m))
+        || (lower.contains("import ") && lower.contains(" from "))
+}
+
+fn looks_like_java(lower: &str) -> bool {
+    lower.contains("public static void main")
+        || (lower.contains("public class ") && lower.contains('{'))
+}
+
+fn looks_like_markdown(lower: &str) -> bool {
+    let mut headings = 0;
+    let mut lists = 0;
+    let mut fences = 0;
+    let mut quotes = 0;
+    for line in lower.lines() {
+        let t = line.trim_start();
+        let heading = ["# ", "## ", "### ", "#### ", "##### "]
+            .iter()
+            .any(|h| t.starts_with(h));
+        let numbered = t.split_once(". ").is_some_and(|(n, rest)| {
+            !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && !rest.is_empty()
+        });
+        if heading {
+            headings += 1;
+        } else if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") || numbered {
+            lists += 1;
+        } else if t.starts_with("```") {
+            fences += 1;
+        } else if t.starts_with("> ") {
+            quotes += 1;
+        }
+    }
+    fences > 0
+        || (headings > 0 && (lists > 0 || quotes > 0 || headings > 1))
+        || lists >= 2
+        || (quotes > 0 && lists > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -983,5 +1309,189 @@ mod tests {
         assert_eq!(Lang::Rust.line_comment(), "//");
         assert_eq!(Lang::Python.line_comment(), "#");
         assert_eq!(Lang::Json.line_comment(), "");
+    }
+
+    #[test]
+    fn sniffs_html_from_tags_as_they_are_typed() {
+        let html = "<!DOCTYPE html>\n<html>\n<head>\n  <title>Hi</title>\n</head>\n<body>\n  <div class=\"a\">hello</div>\n</body>\n</html>";
+        assert_eq!(detect_language_from_content(html), Lang::Html);
+        assert_eq!(
+            detect_language_from_content("<div class=\"card\">\n  <p>Draft</p>"),
+            Lang::Html
+        );
+    }
+
+    #[test]
+    fn sniffs_php_open_tag() {
+        assert_eq!(
+            detect_language_from_content("<?php\n\necho \"hello\";\n"),
+            Lang::Php
+        );
+        assert_eq!(
+            detect_language_from_content("<!DOCTYPE html>\n<?php echo 1; ?>"),
+            Lang::Php
+        );
+    }
+
+    #[test]
+    fn sniffs_json_objects() {
+        assert_eq!(
+            detect_language_from_content("{\n  \"name\": \"oxicode\",\n  \"version\": 1\n}"),
+            Lang::Json
+        );
+        assert_eq!(detect_language_from_content("[1, 2, 3]"), Lang::Json);
+        assert_eq!(
+            detect_language_from_content("{\n  \"name\": \"oxicode\",\n"),
+            Lang::Json,
+            "an object still being typed is JSON too"
+        );
+        assert_eq!(
+            detect_language_from_content("const x = { a: 1 };"),
+            Lang::JavaScript
+        );
+    }
+
+    #[test]
+    fn sniffs_sql_queries() {
+        assert_eq!(
+            detect_language_from_content("SELECT id, name\nFROM users\nWHERE active = 1;"),
+            Lang::Sql
+        );
+        assert_eq!(
+            detect_language_from_content("INSERT INTO notes (body) VALUES ('hi');"),
+            Lang::Sql
+        );
+        assert_eq!(
+            detect_language_from_content("select * from"),
+            Lang::Plain,
+            "a lone select with nothing after it is not a query yet"
+        );
+    }
+
+    #[test]
+    fn sniffs_shell_shebangs() {
+        assert_eq!(
+            detect_language_from_content("#!/bin/bash\necho hello\n"),
+            Lang::Shell
+        );
+        assert_eq!(
+            detect_language_from_content("#!/usr/bin/env bash\nls -la"),
+            Lang::Shell
+        );
+        assert_eq!(
+            detect_language_from_content("#!/usr/bin/env python3\nprint('hi')"),
+            Lang::Python
+        );
+    }
+
+    #[test]
+    fn sniffs_css_rules_and_at_rules() {
+        assert_eq!(
+            detect_language_from_content("body {\n  color: #fff;\n  margin: 0;\n}"),
+            Lang::Css
+        );
+        assert_eq!(
+            detect_language_from_content(".card {\n  display: flex;\n}"),
+            Lang::Css
+        );
+        assert_eq!(
+            detect_language_from_content(
+                "@media (max-width: 600px) {\n  body {\n    padding: 0;\n  }\n}"
+            ),
+            Lang::Css
+        );
+        assert_eq!(
+            detect_language_from_content("@import url(\"base.css\");"),
+            Lang::Plain,
+            "a bare @import without a block is not enough"
+        );
+    }
+
+    #[test]
+    fn sniffs_javascript_and_typescript() {
+        assert_eq!(
+            detect_language_from_content("function greet(name) {\n  console.log(name);\n}"),
+            Lang::JavaScript
+        );
+        assert_eq!(
+            detect_language_from_content("const add = (a, b) => a + b;\n"),
+            Lang::JavaScript
+        );
+        assert_eq!(
+            detect_language_from_content("console.log('ready');"),
+            Lang::JavaScript
+        );
+        assert_eq!(
+            detect_language_from_content(
+                "import { readFile } from 'node:fs';\ndocument.title = 'x';"
+            ),
+            Lang::JavaScript
+        );
+        assert_eq!(
+            detect_language_from_content(
+                "const total: number = 0;\ninterface Row {\n  id: number;\n}"
+            ),
+            Lang::TypeScript
+        );
+    }
+
+    #[test]
+    fn sniffs_python_rust_and_go() {
+        assert_eq!(
+            detect_language_from_content("def greet(name):\n    print(name)"),
+            Lang::Python
+        );
+        assert_eq!(
+            detect_language_from_content("import os\n\nos.getcwd()"),
+            Lang::Python
+        );
+        assert_eq!(
+            detect_language_from_content(
+                "fn main() {\n    let mut x = 1;\n    println!(\"{x}\");\n}"
+            ),
+            Lang::Rust
+        );
+        assert_eq!(
+            detect_language_from_content("package main\n\nfunc main() {\n\tn := 1\n}\n"),
+            Lang::Go
+        );
+    }
+
+    #[test]
+    fn sniffs_markdown_headings_and_lists() {
+        assert_eq!(
+            detect_language_from_content(
+                "# Release notes\n\n- fixed the editor\n- added formats\n"
+            ),
+            Lang::Markdown
+        );
+        assert_eq!(
+            detect_language_from_content("```rust\nfn main() {}\n```\n"),
+            Lang::Markdown
+        );
+        assert_eq!(
+            detect_language_from_content("# just a shell comment\nset -e\n"),
+            Lang::Plain,
+            "a lone hash line is not a markdown heading"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_plain_when_nothing_is_recognisable() {
+        assert_eq!(detect_language_from_content(""), Lang::Plain);
+        assert_eq!(detect_language_from_content("   \n\n"), Lang::Plain);
+        assert_eq!(
+            detect_language_from_content("just some notes about the day"),
+            Lang::Plain
+        );
+    }
+
+    #[test]
+    fn sniff_reads_only_the_first_lines() {
+        let mut text = String::from("<!DOCTYPE html>\n<body>\n");
+        for _ in 0..SNIFF_LINES * 2 {
+            text.push_str("plain prose line\n");
+        }
+        assert_eq!(detect_language_from_content(&text), Lang::Html);
     }
 }

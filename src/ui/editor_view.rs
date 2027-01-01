@@ -655,6 +655,87 @@ pub struct ViewState {
     pub inline_marks: Vec<crate::git::LineMark>,
     /// Insert matching brackets and quotes as the person types.
     pub auto_close: bool,
+    /// Set once the person picks a language by hand: content sniffing stops
+    /// overriding it until the tab is saved under a real extension.
+    pub lang_manual: bool,
+    /// Buffer revision and input-clock time of the last edit, so content
+    /// detection only runs once typing pauses.
+    lang_rev: u64,
+    lang_edited_at: f64,
+    /// Revision whose content was already sniffed.
+    lang_checked: u64,
+}
+
+/// How long typing has to pause before an unsaved buffer's language follows
+/// its content, so half-typed tags do not flip the highlighter every keystroke.
+const LANG_SNIFF_PAUSE: f64 = 0.35;
+
+impl ViewState {
+    /// Forget what was sniffed or picked by hand, so the language follows the
+    /// file's extension again (after Save As).
+    pub fn lang_reset(&mut self) {
+        self.lang_manual = false;
+        self.lang_rev = u64::MAX;
+        self.lang_checked = u64::MAX;
+        self.lang_edited_at = 0.0;
+    }
+}
+
+/// What one frame of content detection did to a buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sniff {
+    /// Nothing to do: the language comes from the extension or was picked by hand.
+    Idle,
+    /// The text changed and the buffer is waiting for the typing pause to pass.
+    Waiting,
+    /// The buffer's language followed its content.
+    Changed,
+}
+
+/// Sniff the language of a buffer that has no extension to trust (a new
+/// unsaved tab, or a file whose type is unknown) once the person pauses
+/// typing. A language picked by hand is never overridden.
+pub fn sniff_language(tab: &mut OpenFile, now: f64) -> Sniff {
+    let sniffable = match tab.buffer.path.as_deref() {
+        None => true,
+        Some(path) => crate::lang::detect(path) == crate::lang::Lang::Plain,
+    };
+    if !sniffable || tab.view.lang_manual {
+        return Sniff::Idle;
+    }
+    let rev = tab.buffer.rev;
+    if tab.view.lang_rev != rev {
+        tab.view.lang_rev = rev;
+        tab.view.lang_edited_at = now;
+        return Sniff::Waiting;
+    }
+    if tab.view.lang_checked == rev {
+        return Sniff::Idle;
+    }
+    if now - tab.view.lang_edited_at < LANG_SNIFF_PAUSE {
+        return Sniff::Waiting;
+    }
+    tab.view.lang_checked = rev;
+    let sample: Vec<&str> = tab
+        .buffer
+        .lines
+        .iter()
+        .take(crate::lang::SNIFF_LINES)
+        .map(|l| l.as_str())
+        .collect();
+    let detected = crate::lang::detect_language_from_content(&sample.join("\n"));
+    if detected == tab.buffer.lang {
+        return Sniff::Idle;
+    }
+    tab.buffer.lang = detected;
+    Sniff::Changed
+}
+
+/// Change Language Mode: the person's pick sticks, and content sniffing leaves
+/// the buffer alone from then on.
+pub fn set_language(tab: &mut OpenFile, lang: crate::lang::Lang) {
+    tab.buffer.lang = lang;
+    tab.view.lang_manual = true;
 }
 
 impl Default for ViewState {
@@ -707,6 +788,10 @@ impl Default for ViewState {
             minimap_hover: None,
             inline_marks: Vec::new(),
             auto_close: true,
+            lang_manual: false,
+            lang_rev: u64::MAX,
+            lang_edited_at: 0.0,
+            lang_checked: u64::MAX,
         }
     }
 }
@@ -1192,6 +1277,10 @@ pub enum EditorCommand {
     RevertChange(usize),
     /// Open the inline "Edit with AI…" instruction box for the selection.
     EditWithAi,
+    /// Format Document from the editor menu.
+    FormatDocument,
+    /// Format Selection from the editor menu.
+    FormatSelection,
 }
 
 /// Which line the context-menu pointer is over, or `None` when the menu was
@@ -1878,6 +1967,15 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             crate::ui::menu_gap(ui);
             if crate::ui::menu_item(ui, theme, "Toggle Comment", "Ctrl+/", true) {
                 buffer.toggle_comment();
+                ui.close();
+            }
+            crate::ui::menu_gap(ui);
+            if crate::ui::menu_item(ui, theme, "Format Document", "Shift+Alt+F", true) {
+                out.command = Some(EditorCommand::FormatDocument);
+                ui.close();
+            }
+            if has_sel && crate::ui::menu_item(ui, theme, "Format Selection", "", true) {
+                out.command = Some(EditorCommand::FormatSelection);
                 ui.close();
             }
             if crate::ui::menu_item(ui, theme, "Duplicate Line", "Shift+Alt+Down", true) {
