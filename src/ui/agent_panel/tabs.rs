@@ -1,19 +1,30 @@
-//! Full-bleed session tab strip: one tab per chat session, plus new/delete.
+//! Full-bleed session tab strip: one closable tab per open chat session, plus
+//! new-chat and the searchable history dropdown.
 //!
 //! Chrome, not a card: the strip spans the panel edge to edge, tabs fill it
 //! edge to edge in the editor's tab language (hairline separators, brand top
 //! line on the active tab) and the action lane on the right is fixed so a
 //! clipped tab can never run under the buttons. Scrolling is done by hand so
 //! the band never grows a scrollbar and the brand line sits exactly on the
-//! strip's top edge.
+//! strip's top edge. Closing a tab only hides it from the strip — the saved
+//! conversation stays in history, where the dropdown can reopen, rename or
+//! (after a confirm) delete it.
 
-use super::style::{hover_fill, icon_button, shimmer, STRIP_H, TAB_H};
-use super::{session_label, AgentAction, AgentData, AgentUi};
+use super::style::{hover_fill, icon_button, shimmer, tint, STRIP_H, TAB_H};
+use super::{open_sessions, session_label, AgentAction, AgentData, AgentUi};
+use crate::agent::sessions::{timestamp_label, SessionRecord};
 use crate::icons::Icon;
 use crate::theme::Theme;
-use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, CornerRadius, Margin, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 const ACTIONS_W: f32 = 64.0;
+/// Room a tab keeps on its right edge for its close button.
+const CLOSE_W: f32 = 20.0;
+/// History dropdown geometry.
+const HISTORY_W: f32 = 340.0;
+const HISTORY_H: f32 = 400.0;
+const SEARCH_H: f32 = 38.0;
+const ROW_H: f32 = 44.0;
 
 pub fn strip(
     ui: &mut Ui,
@@ -60,18 +71,22 @@ pub fn strip(
         ui.ctx().request_repaint();
     }
 
-    let tabs: Vec<(String, bool)> = data
-        .sessions
-        .iter()
+    // Only open chats get a tab; closed ones live on in the history dropdown.
+    let tabs: Vec<(String, String, bool)> = open_sessions(data)
+        .into_iter()
         .map(|sess| {
             let title = data
                 .title_for(&sess.id)
                 .map(session_label)
                 .unwrap_or_else(|| "New session".to_string());
-            (title, data.active.as_deref() == Some(sess.id.as_str()))
+            (
+                sess.id.clone(),
+                title,
+                data.active.as_deref() == Some(sess.id.as_str()),
+            )
         })
         .collect();
-    let widths: Vec<f32> = tabs.iter().map(|(t, _)| tab_width(ui, t)).collect();
+    let widths: Vec<f32> = tabs.iter().map(|(_, t, _)| tab_width(ui, t)).collect();
     let content_w: f32 = widths.iter().sum();
 
     // Wheel over the strip walks the tabs sideways; the offset lives in the
@@ -102,7 +117,7 @@ pub fn strip(
     let clip = Rect::from_min_size(rect.left_top(), egui::vec2(tabs_w, TAB_H));
     let painter = ui.painter().with_clip_rect(clip);
     let mut x = rect.left() - offset;
-    for (i, ((title, active), w)) in tabs.iter().zip(widths.iter()).enumerate() {
+    for (i, ((id, title, active), w)) in tabs.iter().zip(widths.iter()).enumerate() {
         let tab = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(*w, TAB_H));
         let hit = ui.interact(
             tab.intersect(clip),
@@ -112,11 +127,27 @@ pub fn strip(
         if hit.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        paint_tab(&painter, tab, title, *active, hit.hovered(), theme);
-        if hit.clicked() {
-            if let Some(sess) = data.sessions.get(i) {
-                actions.push(AgentAction::SelectSession(sess.id.clone()));
-            }
+        let close_hit = ui.interact(
+            tab_close_rect(tab).intersect(clip),
+            ui.scope_id().with(("session-tab-close", i)),
+            Sense::click(),
+        );
+        if close_hit.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        paint_tab(
+            &painter,
+            tab,
+            title,
+            *active,
+            hit.hovered(),
+            close_hit.hovered(),
+            theme,
+        );
+        if close_hit.clicked() {
+            actions.push(AgentAction::CloseSession(id.clone()));
+        } else if hit.clicked() {
+            actions.push(AgentAction::SelectSession(id.clone()));
         }
         x += w;
     }
@@ -140,7 +171,7 @@ pub fn strip(
         ui.painter().add(mesh);
     }
 
-    // Action lane, pinned to the panel's right edge.
+    // Action lane, pinned to the panel's right edge: history then new chat.
     let lane = Rect::from_min_max(
         Pos2::new(rect.right() - ACTIONS_W, rect.top()),
         Pos2::new(rect.right(), rect.top() + TAB_H),
@@ -152,15 +183,22 @@ pub fn strip(
     );
     row.spacing_mut().item_spacing.x = 2.0;
     row.add_space(4.0);
-    if icon_button(&mut row, Icon::Trash, 24.0, "Delete session", theme).clicked() {
-        if let Some(id) = data.active.clone() {
-            actions.push(AgentAction::DeleteSession(id));
-        }
+    let history = icon_button(&mut row, Icon::History, 24.0, "Chat history", theme);
+    if history.clicked() {
+        let open = !state.history_open;
+        state.history_open = open;
+        state.history_focus = open;
+        state.history_query.clear();
+        state.history_confirm = None;
+        state.history_rename = None;
+        state.history_rename_draft.clear();
     }
     if icon_button(&mut row, Icon::Plus, 24.0, "New session", theme).clicked() {
         actions.push(AgentAction::NewSession);
     }
-    let _ = state;
+    if state.history_open {
+        history_popup(ui.ctx(), history.rect, data, state, theme, actions);
+    }
 }
 
 fn tab_width(ui: &Ui, title: &str) -> f32 {
@@ -169,7 +207,15 @@ fn tab_width(ui: &Ui, title: &str) -> f32 {
         crate::theme::ui_font(12.5),
         Color32::WHITE,
     );
-    (galley.size().x + 24.0).clamp(48.0, 190.0)
+    (galley.size().x + 24.0 + CLOSE_W).clamp(64.0, 200.0)
+}
+
+/// The square a tab reserves on its right edge for its close button.
+fn tab_close_rect(tab: Rect) -> Rect {
+    Rect::from_center_size(
+        Pos2::new(tab.right() - CLOSE_W * 0.5 - 4.0, tab.center().y),
+        Vec2::splat(18.0),
+    )
 }
 
 fn paint_tab(
@@ -178,6 +224,7 @@ fn paint_tab(
     title: &str,
     active: bool,
     hovered: bool,
+    close_hovered: bool,
     theme: &Theme,
 ) {
     if !active && hovered {
@@ -203,10 +250,450 @@ fn paint_tab(
     painter.text(
         egui::pos2(rect.left() + 12.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        crate::design::ellipsize(title, rect.width() - 22.0, 6.2),
+        crate::design::ellipsize(title, (rect.width() - 40.0).max(12.0), 6.2),
         crate::theme::ui_font(12.5),
         if active { theme.text } else { theme.text_dim },
     );
+    let close = tab_close_rect(rect);
+    if close_hovered {
+        painter.rect_filled(close, CornerRadius::same(4), hover_fill());
+    }
+    crate::icons::paint(
+        painter,
+        Rect::from_center_size(close.center(), Vec2::splat(11.0)),
+        Icon::Close,
+        if close_hovered {
+            theme.text
+        } else if active {
+            theme.text_dim
+        } else {
+            theme.text_faint
+        },
+        1.1,
+    );
+}
+
+/// Custom dropdown under the history button: a search field over every saved
+/// conversation, newest first, each with rename and a confirmed delete.
+fn history_popup(
+    ctx: &egui::Context,
+    anchor: Rect,
+    data: &AgentData,
+    state: &mut AgentUi,
+    theme: &Theme,
+    actions: &mut Vec<AgentAction>,
+) {
+    let mut close = false;
+    let mut popup_rect = Rect::NOTHING;
+    // Keep the popup's shadow clear of the window edge.
+    let screen_right = ctx.content_rect().right();
+    let right = anchor.right().min(screen_right - 28.0);
+    egui::Area::new(egui::Id::unique("agent-history-popup"))
+        .order(crate::ui::MODAL_ORDER)
+        .fixed_pos(egui::pos2(right, anchor.bottom() + 4.0))
+        .pivot(egui::Align2::RIGHT_TOP)
+        // A search dropdown opens instantly: no fade hiding the list.
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let shown = egui::Frame::new()
+                .fill(theme.surface_hi)
+                .stroke(Stroke::new(1.0, theme.border_strong))
+                .corner_radius(CornerRadius::same(10))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 10],
+                    blur: 26,
+                    spread: 0,
+                    color: Color32::from_black_alpha(90),
+                })
+                .inner_margin(Margin::same(0))
+                .show(ui, |ui| {
+                    ui.set_width(HISTORY_W);
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+
+                    // Search field: icon on the left, auto-focused on open.
+                    let (bar, _) =
+                        ui.allocate_exact_size(egui::vec2(HISTORY_W, SEARCH_H), Sense::hover());
+                    let edit_rect = Rect::from_min_max(
+                        egui::pos2(bar.left() + 32.0, bar.top() + 6.0),
+                        egui::pos2(bar.right() - 8.0, bar.bottom() - 6.0),
+                    );
+                    let search = crate::ui::input(
+                        ui,
+                        edit_rect,
+                        &mut state.history_query,
+                        crate::ui::Field::new("agent-history-search", 12.5, theme)
+                            .hint("Search chats…"),
+                    );
+                    if state.history_focus {
+                        search.request_focus();
+                        state.history_focus = false;
+                    }
+                    crate::icons::paint(
+                        ui.painter(),
+                        Rect::from_min_size(
+                            egui::pos2(bar.left() + 12.0, bar.top() + 12.0),
+                            Vec2::splat(14.0),
+                        ),
+                        Icon::Search,
+                        if search.has_focus() {
+                            theme.text_dim
+                        } else {
+                            theme.text_faint
+                        },
+                        1.1,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(bar.left(), bar.bottom() - 0.5),
+                            egui::pos2(bar.right(), bar.bottom() - 0.5),
+                        ],
+                        Stroke::new(1.0, theme.border),
+                    );
+
+                    let entries: Vec<&SessionRecord> = data.store.filtered(&state.history_query);
+                    if entries.is_empty() {
+                        let msg = if state.history_query.trim().is_empty() {
+                            "No saved chats yet"
+                        } else {
+                            "No chats match your search"
+                        };
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(HISTORY_W, 64.0), Sense::hover());
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            msg,
+                            crate::theme::ui_font(12.0),
+                            theme.text_faint,
+                        );
+                        return;
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("agent-history-list")
+                        .max_height(HISTORY_H - SEARCH_H - 2.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                            for rec in entries {
+                                if history_row(ui, rec, data, state, theme, actions) {
+                                    close = true;
+                                }
+                            }
+                        });
+                });
+            popup_rect = shown.response.rect;
+        });
+
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.any_click()
+            && i.pointer
+                .interact_pos()
+                .map(|p| !anchor.expand(4.0).contains(p) && !popup_rect.expand(4.0).contains(p))
+                .unwrap_or(false)
+    });
+    let escape = state.history_rename.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if clicked_outside || escape {
+        close = true;
+    }
+    if close {
+        state.history_open = false;
+        state.history_query.clear();
+        state.history_confirm = None;
+        state.history_rename = None;
+        state.history_rename_draft.clear();
+    }
+}
+
+/// One saved conversation in the history dropdown. Returns true when the popup
+/// should close because a chat was opened or deleted.
+fn history_row(
+    ui: &mut Ui,
+    rec: &SessionRecord,
+    data: &AgentData,
+    state: &mut AgentUi,
+    theme: &Theme,
+    actions: &mut Vec<AgentAction>,
+) -> bool {
+    let w = ui.available_width();
+    let title = data
+        .title_for(&rec.id)
+        .map(session_label)
+        .unwrap_or_else(|| rec.display_title());
+
+    if state.history_confirm.as_deref() == Some(rec.id.as_str()) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, ROW_H), Sense::hover());
+        let bg = Rect::from_min_max(
+            egui::pos2(rect.left() + 6.0, rect.top() + 2.0),
+            egui::pos2(rect.right() - 6.0, rect.bottom() - 2.0),
+        );
+        ui.painter().rect(
+            bg,
+            CornerRadius::same(6),
+            tint(theme.surface_hi, theme.red, 0.10),
+            Stroke::new(1.0, tint(theme.border, theme.red, 0.35)),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            egui::pos2(rect.left() + 14.0, rect.top() + 14.0),
+            egui::Align2::LEFT_CENTER,
+            "Delete chat?",
+            crate::theme::ui_font(12.0),
+            theme.text,
+        );
+        ui.painter().text(
+            egui::pos2(rect.left() + 14.0, rect.top() + 31.0),
+            egui::Align2::LEFT_CENTER,
+            crate::design::ellipsize(&title, (w - 24.0 - 122.0).max(24.0), 6.0),
+            crate::theme::ui_font(11.0),
+            theme.text_faint,
+        );
+        let cancel_rect = Rect::from_center_size(
+            egui::pos2(rect.right() - 104.0, rect.center().y),
+            egui::vec2(52.0, 24.0),
+        );
+        let delete_rect = Rect::from_center_size(
+            egui::pos2(rect.right() - 42.0, rect.center().y),
+            egui::vec2(60.0, 24.0),
+        );
+        let cancel = chip(ui, cancel_rect, "Cancel", theme, false);
+        let delete = chip(ui, delete_rect, "Delete", theme, true);
+        if cancel.clicked() {
+            state.history_confirm = None;
+        } else if delete.clicked() {
+            state.history_confirm = None;
+            actions.push(AgentAction::DeleteSession(rec.id.clone()));
+            return true;
+        }
+        return false;
+    }
+
+    if state.history_rename.as_deref() == Some(rec.id.as_str()) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, ROW_H), Sense::hover());
+        let field_rect = Rect::from_min_max(
+            egui::pos2(rect.left() + 10.0, rect.top() + 9.0),
+            egui::pos2(rect.right() - 34.0, rect.bottom() - 9.0),
+        );
+        ui.painter().rect(
+            field_rect,
+            CornerRadius::same(5),
+            theme.surface,
+            Stroke::new(1.0, theme.border_strong),
+            egui::StrokeKind::Inside,
+        );
+        let resp = crate::ui::input(
+            ui,
+            field_rect.shrink2(egui::vec2(5.0, 0.0)),
+            &mut state.history_rename_draft,
+            crate::ui::Field::new("agent-history-rename", 12.0, theme),
+        );
+        if !resp.has_focus() {
+            resp.request_focus();
+        }
+        let ok_rect = Rect::from_center_size(
+            egui::pos2(rect.right() - 18.0, rect.center().y),
+            Vec2::splat(24.0),
+        );
+        let ok = ui
+            .interact(
+                ok_rect,
+                ui.scope_id().with(("history-rename-ok", rec.id.as_str())),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if ok.hovered() {
+            ui.painter()
+                .rect_filled(ok_rect, CornerRadius::same(5), hover_fill());
+        }
+        crate::icons::paint(
+            ui.painter(),
+            Rect::from_center_size(ok_rect.center(), Vec2::splat(13.0)),
+            Icon::Check,
+            if ok.hovered() {
+                theme.text
+            } else {
+                theme.text_dim
+            },
+            1.1,
+        );
+        let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if enter || ok.clicked() {
+            let title = state.history_rename_draft.trim().to_string();
+            if !title.is_empty() {
+                actions.push(AgentAction::RenameSessionTo {
+                    id: rec.id.clone(),
+                    title,
+                });
+            }
+            state.history_rename = None;
+            state.history_rename_draft.clear();
+        } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.history_rename = None;
+            state.history_rename_draft.clear();
+        }
+        return false;
+    }
+
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, ROW_H), Sense::click());
+    let row_resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = row_resp.hovered();
+    let active = data.active.as_deref() == Some(rec.id.as_str());
+    if hovered || active {
+        let bg = Rect::from_min_max(
+            egui::pos2(rect.left() + 6.0, rect.top() + 2.0),
+            egui::pos2(rect.right() - 6.0, rect.bottom() - 2.0),
+        );
+        ui.painter().rect_filled(
+            bg,
+            CornerRadius::same(6),
+            if active {
+                tint(theme.surface_hi, theme.accent, 0.10)
+            } else {
+                hover_fill()
+            },
+        );
+    }
+    let title_w = (w - 28.0 - 52.0).max(40.0);
+    ui.painter().text(
+        egui::pos2(rect.left() + 14.0, rect.top() + 14.0),
+        egui::Align2::LEFT_CENTER,
+        crate::design::ellipsize(&title, title_w, 6.2),
+        crate::theme::ui_font(12.5),
+        if active { theme.text } else { theme.text_dim },
+    );
+    let date = timestamp_label(rec.updated_at);
+    let usage = rec.usage_label();
+    let sub = match (date.is_empty(), usage.is_empty()) {
+        (_, true) => date,
+        (true, false) => usage,
+        (false, false) => format!("{date} · {usage}"),
+    };
+    ui.painter().text(
+        egui::pos2(rect.left() + 14.0, rect.top() + 31.0),
+        egui::Align2::LEFT_CENTER,
+        crate::design::ellipsize(&sub, title_w, 6.0),
+        crate::theme::ui_font(11.0),
+        theme.text_faint,
+    );
+
+    let mut open = row_resp.clicked();
+    if hovered {
+        let rename_rect = Rect::from_center_size(
+            egui::pos2(rect.right() - 42.0, rect.center().y),
+            Vec2::splat(22.0),
+        );
+        let delete_rect = Rect::from_center_size(
+            egui::pos2(rect.right() - 20.0, rect.center().y),
+            Vec2::splat(22.0),
+        );
+        let rename = ui
+            .interact(
+                rename_rect,
+                ui.scope_id().with(("history-rename", rec.id.as_str())),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let delete = ui
+            .interact(
+                delete_rect,
+                ui.scope_id().with(("history-delete", rec.id.as_str())),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if rename.hovered() {
+            ui.painter()
+                .rect_filled(rename_rect, CornerRadius::same(5), hover_fill());
+        }
+        if delete.hovered() {
+            ui.painter()
+                .rect_filled(delete_rect, CornerRadius::same(5), hover_fill());
+        }
+        crate::icons::paint(
+            ui.painter(),
+            Rect::from_center_size(rename_rect.center(), Vec2::splat(12.0)),
+            Icon::Pencil,
+            if rename.hovered() {
+                theme.text
+            } else {
+                theme.text_faint
+            },
+            1.1,
+        );
+        crate::icons::paint(
+            ui.painter(),
+            Rect::from_center_size(delete_rect.center(), Vec2::splat(12.0)),
+            Icon::Trash,
+            if delete.hovered() {
+                theme.red
+            } else {
+                theme.text_faint
+            },
+            1.1,
+        );
+        if rename.clicked() {
+            state.history_rename = Some(rec.id.clone());
+            state.history_rename_draft = title.clone();
+            state.history_confirm = None;
+            open = false;
+        }
+        if delete.clicked() {
+            state.history_confirm = Some(rec.id.clone());
+            open = false;
+        }
+    }
+    if open {
+        actions.push(AgentAction::SelectSession(rec.id.clone()));
+        return true;
+    }
+    false
+}
+
+/// Tiny rounded text button used by the dropdown's delete confirmation.
+fn chip(ui: &mut Ui, rect: Rect, label: &str, theme: &Theme, danger: bool) -> egui::Response {
+    let resp = ui
+        .interact(
+            rect,
+            ui.scope_id()
+                .with(("history-chip", label, rect.min.x as i32)),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    let (fill, edge, fg) = if danger {
+        (
+            tint(
+                theme.surface_hi,
+                theme.red,
+                if hovered { 0.28 } else { 0.16 },
+            ),
+            tint(theme.border, theme.red, 0.55),
+            if hovered { theme.text } else { theme.red },
+        )
+    } else {
+        (
+            if hovered {
+                hover_fill()
+            } else {
+                Color32::TRANSPARENT
+            },
+            theme.border,
+            if hovered { theme.text } else { theme.text_dim },
+        )
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(5),
+        fill,
+        Stroke::new(1.0, edge),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        crate::theme::ui_font(11.0),
+        fg,
+    );
+    resp
 }
 
 #[cfg(test)]
@@ -230,25 +717,68 @@ mod tests {
         .expect("session json")
     }
 
+    fn sample() -> AgentData {
+        let mut data = AgentData::default();
+        data.sessions = vec![
+            session("a", "First session"),
+            session("b", "Second session"),
+        ];
+        data.store
+            .upsert_server(&data.sessions, "C:/work/app", 1000);
+        data.active = Some("a".to_string());
+        data
+    }
+
+    fn click(at: Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
     fn run(
         ctx: &egui::Context,
         data: &AgentData,
         state: &mut AgentUi,
         events: Vec<egui::Event>,
-    ) -> egui::FullOutput {
+    ) -> (egui::FullOutput, Vec<AgentAction>) {
         let size = egui::vec2(600.0, 120.0);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             events,
             ..Default::default()
         };
+        let mut actions = Vec::new();
         let mut out = ctx.run_ui(input, |ui| {
             ui.set_min_size(size);
-            let mut actions = Vec::new();
             strip(ui, data, state, &crate::theme::DARK, &mut actions);
         });
         out.textures_delta.clear();
-        out
+        (out, actions)
+    }
+
+    fn texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        let mut found = Vec::new();
+        for shape in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &shape.shape {
+                found.push((
+                    t.galley.text().to_string(),
+                    egui::Rect::from_min_size(t.pos, t.galley.size()),
+                ));
+            }
+        }
+        found
     }
 
     fn title_pos(out: &egui::FullOutput, needle: &str) -> egui::Pos2 {
@@ -262,21 +792,36 @@ mod tests {
         panic!("session tab title {needle:?} not painted");
     }
 
+    fn text_center(out: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        texts(out)
+            .into_iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("text {label:?} not painted"))
+            .1
+            .center()
+    }
+
+    /// Centre of the first tab's painted close glyph (the X on tab 0).
+    fn close_pos(out: &egui::FullOutput) -> egui::Pos2 {
+        let glyph = Icon::Close.glyph();
+        for (t, rect) in texts(out) {
+            if t == glyph {
+                return rect.center();
+            }
+        }
+        panic!("tab close glyph not painted");
+    }
+
     #[test]
     fn session_tab_and_action_buttons_show_pointer() {
         let ctx = context();
-        let mut data = AgentData::default();
-        data.sessions = vec![
-            session("a", "First session"),
-            session("b", "Second session"),
-        ];
-        data.active = Some("a".to_string());
+        let data = sample();
         let mut state = AgentUi::default();
 
         let _ = run(&ctx, &data, &mut state, vec![]);
-        let out = run(&ctx, &data, &mut state, vec![]);
+        let (out, _) = run(&ctx, &data, &mut state, vec![]);
         let tab = title_pos(&out, "First sessi");
-        let out = run(
+        let (out, _) = run(
             &ctx,
             &data,
             &mut state,
@@ -288,8 +833,21 @@ mod tests {
             "session tab must show the pointing hand"
         );
 
+        let close = close_pos(&out);
+        let (out, _) = run(
+            &ctx,
+            &data,
+            &mut state,
+            vec![egui::Event::PointerMoved(close)],
+        );
+        assert_eq!(
+            out.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand,
+            "tab close button must show the pointing hand"
+        );
+
         let plus = egui::pos2(600.0 - 4.0 - 24.0 - 2.0 - 12.0, TAB_H * 0.5);
-        let out = run(
+        let (out, _) = run(
             &ctx,
             &data,
             &mut state,
@@ -301,17 +859,182 @@ mod tests {
             "new-session + must show the pointing hand"
         );
 
-        let trash = egui::pos2(600.0 - 4.0 - 12.0, TAB_H * 0.5);
-        let out = run(
+        let history = egui::pos2(600.0 - 4.0 - 12.0, TAB_H * 0.5);
+        let (out, _) = run(
             &ctx,
             &data,
             &mut state,
-            vec![egui::Event::PointerMoved(trash)],
+            vec![egui::Event::PointerMoved(history)],
         );
         assert_eq!(
             out.platform_output.cursor_icon,
             egui::CursorIcon::PointingHand,
-            "delete-session button must show the pointing hand"
+            "history button must show the pointing hand"
+        );
+    }
+
+    #[test]
+    fn close_button_closes_the_chat_without_deleting_it() {
+        let ctx = context();
+        let mut data = sample();
+        let mut state = AgentUi::default();
+        let _ = run(&ctx, &data, &mut state, vec![]);
+        let (out, _) = run(&ctx, &data, &mut state, vec![]);
+        let close = close_pos(&out);
+        let (_, actions) = run(&ctx, &data, &mut state, click(close));
+        assert_eq!(actions.len(), 1, "one action per click");
+        assert!(
+            matches!(&actions[0], AgentAction::CloseSession(id) if id == "a"),
+            "the tab close button closes chat a: {actions:?}"
+        );
+
+        // The state transition keeps the saved conversation in the store and
+        // moves the active slot to the neighbour.
+        let active = super::super::close_session_tab(&mut data, "a");
+        assert_eq!(active.as_deref(), Some("b"));
+        assert_eq!(data.active.as_deref(), Some("b"));
+        assert!(
+            data.store.find("a").is_some(),
+            "closing a chat never deletes its record"
+        );
+        let open: Vec<String> = super::super::open_sessions(&data)
+            .into_iter()
+            .map(|s| s.id.clone())
+            .collect();
+        assert_eq!(open, vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn clicking_a_tab_selects_that_chat() {
+        let ctx = context();
+        let data = sample();
+        let mut state = AgentUi::default();
+        let _ = run(&ctx, &data, &mut state, vec![]);
+        let (out, _) = run(&ctx, &data, &mut state, vec![]);
+        let tab = title_pos(&out, "Second sessi");
+        let (_, actions) = run(&ctx, &data, &mut state, click(tab));
+        assert!(
+            matches!(&actions[..], [AgentAction::SelectSession(id)] if id == "b"),
+            "clicking a tab selects it: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn history_dropdown_filters_by_title_and_content_and_opens_a_chat() {
+        let ctx = context();
+        let data = sample();
+        let mut state = AgentUi::default();
+        state.history_open = true;
+        state.history_query = "first".to_string();
+        let (_, _) = run(&ctx, &data, &mut state, vec![]);
+        let (out, _) = run(&ctx, &data, &mut state, vec![]);
+        let painted = texts(&out);
+        // The tab strips its title short; the dropdown row carries the full one.
+        let rows = painted.iter().filter(|(t, _)| t == "First session").count();
+        let second = painted
+            .iter()
+            .filter(|(t, _)| t == "Second session")
+            .count();
+        assert_eq!(
+            rows, 1,
+            "matching chat gets a dropdown row under its tab: {painted:?}"
+        );
+        assert_eq!(
+            second, 1,
+            "non-matching chat keeps only its tab, no row: {painted:?}"
+        );
+        assert!(
+            painted.iter().any(|(t, _)| t.starts_with("First sessi")),
+            "the matching chat keeps its tab too: {painted:?}"
+        );
+
+        // Clicking the dropdown row opens that chat.
+        let row = text_center(&out, "First session");
+        let (_, actions) = run(&ctx, &data, &mut state, click(row));
+        assert!(
+            matches!(&actions[..], [AgentAction::SelectSession(id)] if id == "a"),
+            "clicking a history row opens the chat: {actions:?}"
+        );
+        assert!(
+            !state.history_open,
+            "the popup closes once a chat is chosen"
+        );
+    }
+
+    #[test]
+    fn history_search_matches_message_content() {
+        let ctx = context();
+        let mut data = sample();
+        let mut store = data.store.clone();
+        let msg = |role: &str, text: &str| -> crate::agent::types::Message {
+            serde_json::from_value(serde_json::json!({
+                "info": {"role": role},
+                "parts": [{"type": "text", "text": text}]
+            }))
+            .unwrap()
+        };
+        store.sync_messages(
+            "b",
+            &[msg("user", "Please explain the tokenizer quirk in detail")],
+            None,
+            2000,
+        );
+        data.store = store;
+        let mut state = AgentUi::default();
+        state.history_open = true;
+        state.history_query = "tokenizer quirk".to_string();
+        let (_, _) = run(&ctx, &data, &mut state, vec![]);
+        let (out, _) = run(&ctx, &data, &mut state, vec![]);
+        let painted = texts(&out);
+        let second = painted
+            .iter()
+            .filter(|(t, _)| t == "Second session")
+            .count();
+        let first = painted.iter().filter(|(t, _)| t == "First session").count();
+        let stamped = painted.iter().filter(|(t, _)| t == "Jan 1, 00:00").count();
+        assert_eq!(
+            second, 2,
+            "content match shows the row under its tab: {painted:?}"
+        );
+        assert_eq!(
+            stamped, 1,
+            "exactly one dropdown row is painted: {painted:?}"
+        );
+        assert_eq!(
+            first, 0,
+            "title-only chat gets no dropdown row: {painted:?}"
+        );
+    }
+
+    #[test]
+    fn history_delete_waits_for_confirmation() {
+        let ctx = context();
+        let mut data = sample();
+        data.store.rename("a", "Fix parser bug");
+        let mut state = AgentUi::default();
+        state.history_open = true;
+        state.history_confirm = Some("a".to_string());
+        let (_, _) = run(&ctx, &data, &mut state, vec![]);
+        let (out, _) = run(&ctx, &data, &mut state, vec![]);
+        let labels: Vec<String> = texts(&out).into_iter().map(|(t, _)| t).collect();
+        assert!(
+            labels.iter().any(|t| t == "Delete chat?"),
+            "confirm row painted: {labels:?}"
+        );
+
+        let cancel = text_center(&out, "Cancel");
+        let (_, actions) = run(&ctx, &data, &mut state, click(cancel));
+        assert!(actions.is_empty(), "Cancel deletes nothing: {actions:?}");
+        assert_eq!(state.history_confirm, None);
+
+        state.history_confirm = Some("a".to_string());
+        let (_, _) = run(&ctx, &data, &mut state, vec![]);
+        let (out, _) = run(&ctx, &data, &mut state, vec![]);
+        let delete = text_center(&out, "Delete");
+        let (_, actions) = run(&ctx, &data, &mut state, click(delete));
+        assert!(
+            matches!(&actions[..], [AgentAction::DeleteSession(id)] if id == "a"),
+            "confirmed Delete removes the record: {actions:?}"
         );
     }
 }

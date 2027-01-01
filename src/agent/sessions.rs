@@ -221,6 +221,10 @@ pub struct SessionStore {
     pub version: u32,
     #[serde(default)]
     pub sessions: Vec<SessionRecord>,
+    /// Conversations whose session tab the person closed. Closing never
+    /// deletes: the record stays in history and only the tab goes away.
+    #[serde(default)]
+    pub closed_tabs: Vec<String>,
 }
 
 impl SessionStore {
@@ -228,7 +232,31 @@ impl SessionStore {
         Self {
             version: STORE_VERSION,
             sessions: Vec::new(),
+            closed_tabs: Vec::new(),
         }
+    }
+
+    /// Whether this conversation's tab was closed (it stays in history).
+    pub fn is_closed(&self, id: &str) -> bool {
+        self.closed_tabs.iter().any(|c| c == id)
+    }
+
+    /// Close a conversation's tab without touching its saved record.
+    /// Returns true when the closed state changed.
+    pub fn close_tab(&mut self, id: &str) -> bool {
+        if id.is_empty() || self.is_closed(id) {
+            return false;
+        }
+        self.closed_tabs.push(id.to_string());
+        true
+    }
+
+    /// Reopen a closed conversation's tab; a no-op when it is already open.
+    /// Returns true when the closed state changed.
+    pub fn open_tab(&mut self, id: &str) -> bool {
+        let before = self.closed_tabs.len();
+        self.closed_tabs.retain(|c| c != id);
+        self.closed_tabs.len() != before
     }
 
     pub fn find(&self, id: &str) -> Option<&SessionRecord> {
@@ -422,6 +450,7 @@ impl SessionStore {
     }
 
     pub fn remove(&mut self, id: &str) -> Option<SessionRecord> {
+        self.closed_tabs.retain(|c| c != id);
         let pos = self.sessions.iter().position(|s| s.id == id)?;
         Some(self.sessions.remove(pos))
     }
@@ -508,6 +537,16 @@ impl SessionStore {
                         .unwrap_or(STORE_VERSION as u64) as u32;
                     let mut s = Self::from_items(items);
                     s.version = version;
+                    s.closed_tabs = map
+                        .get("closed_tabs")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     s
                 } else if let Some(titles) = map.get("session_titles").and_then(Value::as_object) {
                     Self::from_legacy_settings(&map, titles)

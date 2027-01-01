@@ -477,3 +477,99 @@ fn chatbox_starts_with_session_tab_strip_and_no_header() {
         );
     }
 }
+
+#[test]
+fn tab_strip_close_buttons_and_history_dropdown_at_both_sizes() {
+    for (label, size) in sizes() {
+        // 1) Tab strip with a close button on every tab.
+        let data = sample_data();
+        let mut state = AgentUi::new();
+        state.stick_bottom = true;
+        let name = format!("chatbox-tabs-close-{label}.png");
+        capture(size, &name, |ui| {
+            egui::Panel::right("chatbox-tabs-close-render")
+                .resizable(false)
+                .default_size(560.0)
+                .min_size(560.0)
+                .max_size(560.0)
+                .frame(egui::Frame::NONE.fill(DARK.panel))
+                .show(ui, |ui| {
+                    let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
+                });
+        });
+
+        // 2) Open history dropdown filtered by a search term.
+        let data = sample_data();
+        let mut state = AgentUi::new();
+        state.stick_bottom = true;
+        state.history_open = true;
+        state.history_query = "parser".to_string();
+        let name = format!("chatbox-history-search-{label}.png");
+        capture(size, &name, |ui| {
+            egui::Panel::right("chatbox-history-search-render")
+                .resizable(false)
+                .default_size(560.0)
+                .min_size(560.0)
+                .max_size(560.0)
+                .frame(egui::Frame::NONE.fill(DARK.panel))
+                .show(ui, |ui| {
+                    let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
+                });
+        });
+
+        // The dropdown list is filtered to the matching conversation only.
+        let ctx = context();
+        let mut state = AgentUi::new();
+        state.stick_bottom = true;
+        state.history_open = true;
+        state.history_query = "parser".to_string();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            focused: true,
+            ..Default::default()
+        };
+        let mut texts: Vec<(String, Rect)> = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                egui::Panel::right("chatbox-history-search-check")
+                    .resizable(false)
+                    .default_size(560.0)
+                    .min_size(560.0)
+                    .max_size(560.0)
+                    .frame(egui::Frame::NONE.fill(DARK.panel))
+                    .show(ui, |ui| {
+                        let _ = agent_panel::show(ui, &data, &mut state, &DARK, prefs());
+                    });
+            });
+            out.textures_delta.clear();
+            texts.clear();
+            for s in &out.shapes {
+                collect_texts(&s.shape, &mut texts);
+            }
+        }
+        let labels: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+        let parser_hits = labels.iter().filter(|t| **t == "Fix parser bug").count();
+        assert!(
+            parser_hits >= 2,
+            "{label}: matching history row painted alongside its tab: {labels:?}"
+        );
+        let rows: Vec<&str> = labels
+            .iter()
+            .copied()
+            .filter(|t| t.contains(" in / "))
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "{label}: only the matching chat gets a dropdown row: {rows:?}"
+        );
+        assert!(
+            rows[0].contains("3.0k in"),
+            "{label}: the matching row carries its token summary: {rows:?}"
+        );
+        assert!(
+            labels.iter().any(|t| *t == "parser"),
+            "{label}: search term painted in the dropdown input: {labels:?}"
+        );
+    }
+}

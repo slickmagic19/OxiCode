@@ -4222,15 +4222,25 @@ _Exported from OxiCode_
                         .store
                         .upsert_server(&self.agent.sessions, &folder, now_ms());
                     self.agent_store_dirty = true;
+                    // The remembered chat only stays active when its tab is
+                    // still open; a closed chat never owns an invisible tab.
                     let keep = self
                         .agent
                         .active
                         .as_ref()
-                        .map(|a| self.agent.sessions.iter().any(|s| &s.id == a))
+                        .map(|a| {
+                            self.agent.sessions.iter().any(|s| &s.id == a)
+                                && !self.agent.store.is_closed(a)
+                        })
                         .unwrap_or(false);
                     if !keep {
-                        if let Some(first) = self.agent.sessions.first() {
-                            let id = first.id.clone();
+                        let first = self
+                            .agent
+                            .sessions
+                            .iter()
+                            .find(|s| !self.agent.store.is_closed(&s.id))
+                            .map(|s| s.id.clone());
+                        if let Some(id) = first {
                             self.agent.active = Some(id.clone());
                             self.agent.messages.clear();
                             self.agent.todos.clear();
@@ -4295,6 +4305,7 @@ _Exported from OxiCode_
                     self.remember_session();
                 }
                 Ev::SessionGone(id) => {
+                    self.agent.store.closed_tabs.retain(|c| c != &id);
                     if self.agent.active.as_deref() == Some(id.as_str()) {
                         self.agent.active = None;
                         self.agent.messages.clear();
@@ -4492,6 +4503,15 @@ _Exported from OxiCode_
         self.agent_store_saved_at = Instant::now();
     }
 
+    /// Point the panel and the worker at `id`; callers clear the old
+    /// transcript first when they switch away from a different chat.
+    fn activate_session(&mut self, id: String) {
+        self.agent.active = Some(id.clone());
+        self.agent.run = crate::agent::RunStatus::Idle;
+        self.agent_cmd.send(Cmd::SelectSession(id));
+        self.remember_session();
+    }
+
     fn handle_agent_actions(&mut self, actions: Vec<AgentAction>) {
         for action in actions {
             match action {
@@ -4505,17 +4525,45 @@ _Exported from OxiCode_
                         self.agent.messages_loading = true;
                         self.agent.run_error = None;
                     }
-                    self.agent.active = Some(id.clone());
-                    self.agent.run = crate::agent::RunStatus::Idle;
-                    self.agent_cmd.send(Cmd::SelectSession(id));
-                    self.remember_session();
+                    // Choosing a closed chat from history reopens its tab; an
+                    // already-open chat just becomes active (never duplicated).
+                    if crate::ui::agent_panel::reopen_session_tab(&mut self.agent, &id) {
+                        self.save_agent_store();
+                    }
+                    self.activate_session(id);
+                }
+                AgentAction::CloseSession(id) => {
+                    let was_active = self.agent.active.as_deref() == Some(id.as_str());
+                    let next = crate::ui::agent_panel::close_session_tab(&mut self.agent, &id);
+                    self.save_agent_store();
+                    if was_active {
+                        if let Some(next) = next {
+                            self.agent.messages.clear();
+                            self.agent.todos.clear();
+                            self.agent.messages_loading = true;
+                            self.agent.run_error = None;
+                            self.activate_session(next);
+                        } else {
+                            self.agent.messages_loading = false;
+                        }
+                    }
                 }
                 AgentAction::DeleteSession(id) => {
-                    if let Some(rec) = self.agent.store.remove(&id) {
-                        let _ = rec;
-                    }
+                    let was_active = self.agent.active.as_deref() == Some(id.as_str());
+                    let _ = crate::ui::agent_panel::delete_session_record(&mut self.agent, &id);
                     self.save_agent_store();
                     self.agent_cmd.send(Cmd::DeleteSession(id));
+                    if was_active {
+                        if let Some(next) = self.agent.active.clone() {
+                            self.agent.messages.clear();
+                            self.agent.todos.clear();
+                            self.agent.messages_loading = true;
+                            self.agent.run_error = None;
+                            self.activate_session(next);
+                        } else {
+                            self.agent.messages_loading = false;
+                        }
+                    }
                 }
                 AgentAction::RenameSessionTo { id, title } => {
                     self.agent.store.rename(&id, &title);
