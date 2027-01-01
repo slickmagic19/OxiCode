@@ -1709,26 +1709,6 @@ fn text_editor(
         }
         action.edited |= out.changed;
     }
-    if rows.hit(
-        "Editor: Minimap",
-        "Show a right-side minimap for files under 200 KB.",
-    ) {
-        let out = setting(
-            ui,
-            theme,
-            "Editor: Minimap",
-            "Show a right-side minimap for files under 200 KB.",
-            s.minimap != d.minimap,
-            34.0,
-            18.0,
-            |ui| toggle(ui, theme, &mut s.minimap),
-        );
-        if out.reset {
-            s.minimap = d.minimap;
-            action.edited = true;
-        }
-        action.edited |= out.changed;
-    }
 }
 
 fn workbench(

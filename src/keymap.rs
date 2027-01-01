@@ -213,13 +213,6 @@ pub const ACTIONS: &[Action] = &[
         default: "Alt+Z",
     },
     Action {
-        id: "toggle_minimap",
-        title: "Toggle Minimap",
-        desc: "Show or hide the right-side minimap.",
-        category: "Editing",
-        default: "Ctrl+Alt+Shift+M",
-    },
-    Action {
         id: "format_document",
         title: "Format Document",
         desc: "Run the language formatter on the active file.",
@@ -698,7 +691,6 @@ pub fn action_id_for_command(cmd: crate::ui::palette::Command) -> &'static str {
         C::ShowGit => "git_view",
         C::ToggleTerminal => "toggle_terminal",
         C::ToggleWrap => "word_wrap",
-        C::ToggleMinimap => "toggle_minimap",
         C::MarkdownPreview => "markdown_preview",
         C::ToggleSidebar => "toggle_sidebar",
         C::ToggleAgent => "toggle_agent",

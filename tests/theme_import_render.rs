@@ -64,7 +64,6 @@ fn editor_style() -> EditorStyle {
         sticky: 2,
         whitespace: oxicode::config::WhitespaceMode::All,
         ruler: 60,
-        minimap: true,
         indent: None,
         problems: Vec::new(),
         breakpoints: Vec::new(),

@@ -1,5 +1,5 @@
 //! Headless renders for OXIC-59: sticky scroll headers, whitespace glyphs and
-//! ruler, and the right-side minimap with click/drag-to-scroll.
+//! the column ruler.
 
 use std::collections::HashMap;
 use std::fs;
@@ -7,10 +7,7 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 use egui::epaint::{ClippedPrimitive, Mesh, Primitive};
-use egui::{
-    pos2, vec2, Color32, Context, Event, PointerButton, Pos2, RawInput, Rect, Shape, TextureId,
-    Vec2,
-};
+use egui::{pos2, vec2, Color32, Context, Pos2, RawInput, Rect, Shape, TextureId, Vec2};
 
 use oxicode::config::WhitespaceMode;
 use oxicode::editor::{Buffer, Pos};
@@ -34,7 +31,6 @@ fn style(wrap: bool) -> EditorStyle {
         sticky: 2,
         whitespace: WhitespaceMode::All,
         ruler: 60,
-        minimap: true,
         indent: None,
         problems: Vec::new(),
         breakpoints: Vec::new(),
@@ -259,45 +255,6 @@ fn capture(
     output
 }
 
-fn run_frame(
-    ctx: &Context,
-    size: Vec2,
-    file: &mut OpenFile,
-    style: &EditorStyle,
-    events: Vec<Event>,
-) -> egui::FullOutput {
-    let input = RawInput {
-        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
-        events,
-        ..Default::default()
-    };
-    let mut out = ctx.run_ui(input, |ui| {
-        egui::CentralPanel::default().show(ui, |ui| {
-            let _ = editor_view::show(ui, file, &DARK, style);
-        });
-    });
-    out.textures_delta.clear();
-    out
-}
-
-fn click_events(at: Pos2) -> Vec<Event> {
-    vec![
-        Event::PointerMoved(at),
-        Event::PointerButton {
-            pos: at,
-            button: PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        },
-        Event::PointerButton {
-            pos: at,
-            button: PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        },
-    ]
-}
-
 fn text_shapes(output: &egui::FullOutput) -> Vec<(String, Pos2)> {
     let mut out = Vec::new();
     for shape in &output.shapes {
@@ -330,9 +287,6 @@ struct Overlays {
     sticky_texts: Vec<(String, Pos2)>,
     sticky_band: Option<Rect>,
     ruler: Option<Rect>,
-    minimap_canvas: Option<Rect>,
-    minimap_marks: usize,
-    minimap_indicator: Option<Rect>,
     dots: usize,
 }
 
@@ -354,38 +308,10 @@ fn find_overlays(output: &egui::FullOutput, size: Vec2) -> Overlays {
         .iter()
         .find(|(r, _)| r.width() <= 1.6 && r.height() > 120.0 && r.right() < size.x - 100.0)
         .map(|(r, _)| *r);
-    let minimap_canvas = rects
-        .iter()
-        .find(|(r, f)| {
-            *f == oxicode::ui::minimap::canvas_color(&DARK)
-                && (r.width() - oxicode::ui::minimap::WIDTH).abs() < 1.0
-                && r.left() > size.x - 150.0
-        })
-        .map(|(r, _)| *r);
-    let canvas = minimap_canvas.unwrap_or(Rect::NOTHING);
-    let bar_alpha = (255.0 * oxicode::ui::minimap::BAR_ALPHA + 0.5) as u8;
-    let minimap_marks = rects
-        .iter()
-        .filter(|(r, f)| {
-            f.a() == bar_alpha
-                && r.left() >= canvas.left()
-                && r.right() <= canvas.right() + 1.0
-                && r.top() >= canvas.top() - 1.0
-                && r.bottom() <= canvas.bottom() + 1.0
-                && r.height() <= oxicode::ui::minimap::BAR_HEIGHT + 0.1
-        })
-        .count();
-    let minimap_indicator = rects
-        .iter()
-        .find(|(r, f)| *f == DARK.wash(20) && canvas.contains_rect(*r))
-        .map(|(r, _)| *r);
     Overlays {
         sticky_texts,
         sticky_band,
         ruler,
-        minimap_canvas,
-        minimap_marks,
-        minimap_indicator,
         dots: circle_count(output),
     }
 }
@@ -454,78 +380,12 @@ fn editor_overlays_render_at_both_window_sizes() {
                 expected
             );
         }
-        let canvas = found.minimap_canvas.expect("minimap canvas painted");
-        assert!(
-            (canvas.width() - oxicode::ui::minimap::WIDTH).abs() < 1.0,
-            "minimap canvas is {}pt wide",
-            oxicode::ui::minimap::WIDTH
-        );
-        assert!(
-            oxicode::ui::minimap::WIDTH <= 60.0 && canvas.width() <= 61.0,
-            "minimap stays a 60pt sliver, got {}",
-            canvas.width()
-        );
-        assert!(
-            oxicode::ui::minimap::BAR_HEIGHT <= 1.0 && oxicode::ui::minimap::MAX_PITCH <= 2.0,
-            "minimap bars stay thin with a 2pt pitch cap"
-        );
-        assert!(
-            found.minimap_marks > 20,
-            "minimap line bars painted: {} marks",
-            found.minimap_marks
-        );
-        let indicator = found.minimap_indicator.expect("viewport indicator painted");
-        assert!(indicator.height() < canvas.height());
         assert!(found.dots > 50, "whitespace dots painted: {}", found.dots);
-
-        // Click the middle of the minimap: the view scrolls to centre there.
-        let mut file = scrolled_file(row_h);
-        let _ = run_frame(&ctx, size, &mut file, &style, Vec::new());
-        let _ = run_frame(&ctx, size, &mut file, &style, Vec::new());
-        let before = file.view.scroll_y;
-        // Click the track below the slider thumb (clicking the thumb itself
-        // keeps the scroll where it is, like VS Code's slider).
-        let mid = pos2(canvas.center().x, canvas.top() + canvas.height() * 0.85);
-        let _ = run_frame(&ctx, size, &mut file, &style, click_events(mid));
-        let clicked = file.view.scroll_y;
-        assert!(
-            (clicked - before).abs() > 30.0,
-            "minimap click scrolls the view: {before} -> {clicked}"
-        );
-        assert!(
-            clicked > 100.0 && clicked < 4000.0,
-            "click lands inside the document: {clicked}"
-        );
-
-        // Drag from the middle toward the top: scroll follows the pointer.
-        let down = vec![
-            Event::PointerMoved(mid),
-            Event::PointerButton {
-                pos: mid,
-                button: PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ];
-        let _ = run_frame(&ctx, size, &mut file, &style, down);
-        let near_top = pos2(mid.x, canvas.top() + 2.0);
-        let _ = run_frame(
-            &ctx,
-            size,
-            &mut file,
-            &style,
-            vec![Event::PointerMoved(near_top)],
-        );
-        assert!(
-            file.view.scroll_y < 60.0,
-            "dragging to the minimap top scrolls to the start: {}",
-            file.view.scroll_y
-        );
     }
 }
 
 #[test]
-fn wrapped_editor_keeps_sticky_headers_ruler_and_minimap() {
+fn wrapped_editor_keeps_sticky_headers_and_ruler() {
     let ctx = context();
     let size = vec2(1000.0, 620.0);
     let style = style(true);
@@ -547,7 +407,6 @@ fn wrapped_editor_keeps_sticky_headers_ruler_and_minimap() {
         found.sticky_texts
     );
     assert!(found.ruler.is_some(), "wrapped editor draws the ruler");
-    assert!(found.minimap_marks > 20, "wrapped editor draws the minimap");
 }
 
 #[test]
@@ -558,7 +417,6 @@ fn overlays_disappear_when_switched_off() {
     plain.sticky = 0;
     plain.whitespace = WhitespaceMode::Off;
     plain.ruler = 0;
-    plain.minimap = false;
     let font = theme::mono_font(plain.font_size);
     let row_h = ctx.fonts_mut(|f| f.row_height(&font)).max(10.0);
     let mut file = scrolled_file(row_h);
@@ -571,6 +429,5 @@ fn overlays_disappear_when_switched_off() {
     assert!(found.sticky_texts.is_empty(), "no pinned headers when off");
     assert!(found.sticky_band.is_none());
     assert!(found.ruler.is_none(), "no ruler at column 0");
-    assert!(found.minimap_canvas.is_none(), "no minimap when disabled");
     assert_eq!(found.dots, 0, "no whitespace marks when off");
 }
