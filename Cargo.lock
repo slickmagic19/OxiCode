@@ -1826,7 +1826,7 @@ dependencies = [
 
 [[package]]
 name = "oxicode"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "eframe",
  "egui",
