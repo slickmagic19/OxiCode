@@ -138,11 +138,11 @@ fn card_and_footer(panel: Rect, state: &AgentUi, ctx: &Context) -> (Rect, Rect) 
     let text = agent_panel::composer::text_area(ctx, state, panel, card_top);
     assert!(card.contains_rect(text), "text area sits inside the card");
     assert!(
-        (text.bottom() - (card.bottom() - 44.0)).abs() < 0.01,
+        (text.bottom() - (card.bottom() - 50.0)).abs() < 0.01,
         "the footer lane starts right below the text area"
     );
     let footer = Rect::from_min_max(
-        pos2(text.left(), card.bottom() - 44.0),
+        pos2(text.left(), card.bottom() - 50.0),
         pos2(text.right(), card.bottom()),
     );
     (card, footer)
@@ -214,8 +214,8 @@ fn long_prompt_is_capped_and_clipped_to_its_text_area() {
 
         // The send control is painted in the footer and nothing covers it.
         let row = Rect::from_min_max(
-            pos2(text_rect.left(), card.bottom() - 38.0),
-            pos2(text_rect.right(), card.bottom() - 8.0),
+            pos2(text_rect.left(), card.bottom() - 44.0),
+            pos2(text_rect.right(), card.bottom() - 12.0),
         );
         let send =
             Rect::from_center_size(pos2(row.right() - 16.0, row.center().y), vec2(32.0, 32.0));
@@ -267,7 +267,7 @@ fn short_prompt_keeps_the_two_row_card() {
     shapes_inside(&frame.output, size);
 
     let (card, _) = card_and_footer(panel, &state, &ctx);
-    assert!((card.height() - (8.0 + 2.0 * 19.5 + 44.0)).abs() < 0.01);
+    assert!((card.height() - (12.0 + 2.0 * 19.5 + 50.0)).abs() < 0.01);
     let text_rect = agent_panel::composer::text_area(&ctx, &state, panel, panel.top() + 6.0);
     let (full, _) = prompt_galley(&frame.output).expect("short prompt painted");
     assert!(

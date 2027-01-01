@@ -14,8 +14,8 @@ use crate::ui::palette::{self, PaletteAction, PaletteMode, PaletteState};
 use crate::ui::settings_view;
 use crate::ui::statusbar;
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Order, RichText,
-    Sense, Stroke, Ui, Vec2, ViewportCommand,
+    pos2, vec2, Align, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, RichText, Sense,
+    Stroke, Ui, Vec2, ViewportCommand,
 };
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -891,35 +891,90 @@ const TOAST_MAX_WIDTH: f32 = 420.0;
 const TOAST_MIN_WIDTH: f32 = 240.0;
 const TOAST_PAD: f32 = 12.0;
 const TOAST_CLOSE: f32 = 20.0;
+const TOAST_CLOSE_INSET: f32 = 8.0;
 const TOAST_GAP: f32 = 8.0;
 const TOAST_BAR: f32 = 2.0;
+const TOAST_RADIUS: u8 = 10;
+const TOAST_DOT: f32 = 7.0;
+const TOAST_DOT_GAP: f32 = 9.0;
+const TOAST_TEXT_LEFT: f32 = TOAST_PAD + TOAST_DOT + TOAST_DOT_GAP;
+const TOAST_TEXT_RIGHT: f32 = TOAST_CLOSE_INSET + TOAST_CLOSE + 6.0;
+const TOAST_MIN_HEIGHT: f32 = 44.0;
 
-fn toast_galley(ui: &Ui, toast: &Toast, color: Color32, wrap: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::single_section(
-        toast.text.clone(),
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        lerp(a.r(), b.r()),
+        lerp(a.g(), b.g()),
+        lerp(a.b(), b.b()),
+        lerp(a.a(), b.a()),
+    )
+}
+
+/// Leading status dot: accent for info and links, red for errors.
+fn toast_accent(toast: &Toast, theme: &theme::Theme) -> Color32 {
+    if toast.error {
+        theme.red
+    } else {
+        theme.accent
+    }
+}
+
+/// Link text takes the accent, everything else reads in the body colour.
+fn toast_title_color(toast: &Toast, theme: &theme::Theme) -> Color32 {
+    if toast.url.is_some() {
+        theme.accent
+    } else {
+        theme.text
+    }
+}
+
+/// A toast message with an optional second line (`title\ndetail`): the first
+/// line is the emphasised title, the rest is muted supporting copy.
+fn toast_job(toast: &Toast, theme: &theme::Theme, wrap: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let (title, detail) = match toast.text.split_once('\n') {
+        Some((title, detail)) => (title, detail.trim_start_matches('\n')),
+        None => (toast.text.as_str(), ""),
+    };
+    let body = crate::theme::ui_font(12.5);
+    job.append(
+        title,
+        0.0,
         egui::TextFormat {
-            font_id: FontId::proportional(12.0),
-            color,
+            font_id: crate::theme::ui_medium(12.5),
+            color: toast_title_color(toast, theme),
             ..Default::default()
         },
     );
+    if !detail.is_empty() {
+        job.append(
+            "\n",
+            0.0,
+            egui::TextFormat {
+                font_id: body.clone(),
+                color: theme.text_dim,
+                ..Default::default()
+            },
+        );
+        job.append(
+            detail,
+            0.0,
+            egui::TextFormat {
+                font_id: body,
+                color: theme.text_dim,
+                ..Default::default()
+            },
+        );
+    }
     job.wrap = egui::text::TextWrapping {
         max_width: wrap.max(8.0),
         max_rows: 3,
         break_anywhere: false,
         overflow_character: Some('…'),
     };
-    ui.ctx().fonts_mut(|f| f.layout_job(job))
-}
-
-fn toast_text_color(toast: &Toast, theme: &theme::Theme) -> Color32 {
-    if toast.error {
-        theme.red
-    } else if toast.url.is_some() {
-        theme.accent
-    } else {
-        theme.text
-    }
+    job
 }
 
 /// Paints the toast stack in the bottom-right corner, updates hover/pause
@@ -944,25 +999,17 @@ pub fn show_toast_layer(ctx: &egui::Context, toasts: &mut Vec<Toast>, esc: bool)
     if toasts.is_empty() {
         return layer;
     }
-    let wrap = TOAST_MAX_WIDTH - TOAST_PAD * 2.0 - TOAST_CLOSE - space::S;
+    let wrap = TOAST_MAX_WIDTH - TOAST_TEXT_LEFT - TOAST_TEXT_RIGHT;
     let natural_text = toasts
         .iter()
         .map(|t| {
-            let color = toast_text_color(t, &theme);
-            let mut job = egui::text::LayoutJob::single_section(
-                t.text.clone(),
-                egui::TextFormat {
-                    font_id: FontId::proportional(12.0),
-                    color,
-                    ..Default::default()
-                },
-            );
-            job.wrap.max_width = wrap;
-            ctx.fonts_mut(|f| f.layout_job(job)).size().x
+            ctx.fonts_mut(|f| f.layout_job(toast_job(t, &theme, wrap)))
+                .size()
+                .x
         })
         .fold(0.0, f32::max);
-    let card_width = (natural_text + TOAST_PAD * 2.0 + TOAST_CLOSE + space::S)
-        .clamp(TOAST_MIN_WIDTH, TOAST_MAX_WIDTH);
+    let card_width =
+        (natural_text + TOAST_TEXT_LEFT + TOAST_TEXT_RIGHT).clamp(TOAST_MIN_WIDTH, TOAST_MAX_WIDTH);
     let mut dismiss: Option<usize> = None;
     let mut open_url: Option<String> = None;
     let area = egui::Area::new(Id::unique("toasts"))
@@ -974,66 +1021,83 @@ pub fn show_toast_layer(ctx: &egui::Context, toasts: &mut Vec<Toast>, esc: bool)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = TOAST_GAP;
             for (i, toast) in toasts.iter_mut().enumerate() {
-                let color = toast_text_color(toast, &theme);
-                let galley = toast_galley(ui, toast, color, wrap);
-                let height = (galley.size().y + TOAST_PAD * 2.0).max(40.0);
+                let galley = ui
+                    .ctx()
+                    .fonts_mut(|f| f.layout_job(toast_job(toast, &theme, wrap)));
+                let height = (galley.size().y + TOAST_PAD * 2.0).max(TOAST_MIN_HEIGHT);
                 let (rect, _) = ui.allocate_exact_size(vec2(card_width, height), Sense::hover());
                 layer.rects.push(rect);
                 let is_hovered = pointer.map_or(false, |p| rect.contains(p));
                 toast.hovered = is_hovered;
                 toast.last_rect = Some(rect);
                 ui.set_opacity(if is_hovered { 1.0 } else { toast.opacity(now) });
-                let radius = CornerRadius::same(space::RADIUS_M + 2);
+                let radius = CornerRadius::same(TOAST_RADIUS);
+                let accent = toast_accent(toast, &theme);
+                let (fill, border) = if toast.error {
+                    (
+                        mix(theme.surface_hi, theme.red, 0.07),
+                        mix(theme.border, theme.red, 0.45),
+                    )
+                } else if is_hovered {
+                    (theme.surface_hi, theme.border_strong)
+                } else {
+                    (theme.surface_hi, theme.border)
+                };
                 let painter = ui.painter();
                 painter.add(
                     egui::epaint::Shadow {
-                        offset: [0, 8],
-                        blur: 24,
+                        offset: [0, 10],
+                        blur: 28,
                         spread: 0,
-                        color: Color32::from_black_alpha(150),
+                        color: Color32::from_black_alpha(170),
                     }
                     .as_shape(rect, radius),
                 );
                 painter.rect(
                     rect,
                     radius,
-                    theme.surface_hi,
-                    Stroke::new(
-                        1.0,
-                        if toast.error {
-                            theme.red.gamma_multiply(0.7)
-                        } else {
-                            theme.border_strong
-                        },
-                    ),
+                    fill,
+                    Stroke::new(1.0, border),
                     egui::StrokeKind::Inside,
                 );
-                painter.galley(
-                    egui::pos2(
-                        rect.left() + TOAST_PAD,
-                        rect.center().y - galley.size().y / 2.0,
-                    ),
-                    galley,
-                    color,
+                let dot_center =
+                    egui::pos2(rect.left() + TOAST_PAD + TOAST_DOT / 2.0, rect.center().y);
+                painter.circle_filled(
+                    dot_center,
+                    TOAST_DOT / 2.0 + 3.0,
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
                 );
+                painter.circle_filled(dot_center, TOAST_DOT / 2.0, accent);
+                let text_left = rect.left() + TOAST_TEXT_LEFT;
+                let text_top = rect.center().y - galley.size().y / 2.0;
+                painter.galley(egui::pos2(text_left, text_top), galley.clone(), theme.text);
+                // Countdown bar hugging the bottom edge, with a faint track so
+                // the remaining lifetime reads even at low progress.
                 let track_left = rect.left() + 6.0;
                 let track_right = rect.right() - 6.0;
-                let bar_rect = egui::Rect::from_min_max(
-                    egui::pos2(track_left, rect.bottom() - TOAST_BAR - 1.0),
-                    egui::pos2(
-                        track_left + (track_right - track_left) * toast.progress(),
-                        rect.bottom() - 1.0,
-                    ),
+                let bar_bottom = rect.bottom() - 2.0;
+                let bar_top = bar_bottom - TOAST_BAR;
+                let track = egui::Rect::from_min_max(
+                    egui::pos2(track_left, bar_top),
+                    egui::pos2(track_right, bar_bottom),
                 );
-                let bar_color = if toast.error { theme.red } else { theme.accent };
-                painter.rect_filled(bar_rect, CornerRadius::same(1), bar_color);
+                painter.rect_filled(
+                    track,
+                    CornerRadius::same(1),
+                    mix(theme.surface_hi, theme.text, 0.12),
+                );
+                let filled_right = track_left + (track_right - track_left) * toast.progress();
+                if filled_right > track_left {
+                    let bar = egui::Rect::from_min_max(
+                        egui::pos2(track_left, bar_top),
+                        egui::pos2(filled_right, bar_bottom),
+                    );
+                    painter.rect_filled(bar, CornerRadius::same(1), accent);
+                }
                 if let Some(url) = &toast.url {
                     let text_rect = egui::Rect::from_min_max(
-                        egui::pos2(rect.left() + TOAST_PAD, rect.top()),
-                        egui::pos2(
-                            rect.right() - TOAST_PAD - TOAST_CLOSE - space::S,
-                            rect.bottom(),
-                        ),
+                        egui::pos2(text_left, rect.top()),
+                        egui::pos2(rect.right() - TOAST_TEXT_RIGHT, rect.bottom()),
                     );
                     let link =
                         ui.interact(text_rect, Id::unique(("toast-link", i)), Sense::click());
@@ -1046,7 +1110,7 @@ pub fn show_toast_layer(ctx: &egui::Context, toasts: &mut Vec<Toast>, esc: bool)
                 }
                 let close_rect = egui::Rect::from_center_size(
                     egui::pos2(
-                        rect.right() - TOAST_PAD - TOAST_CLOSE / 2.0 + 4.0,
+                        rect.right() - TOAST_CLOSE_INSET - TOAST_CLOSE / 2.0,
                         rect.center().y,
                     ),
                     Vec2::splat(TOAST_CLOSE),
@@ -1057,15 +1121,17 @@ pub fn show_toast_layer(ctx: &egui::Context, toasts: &mut Vec<Toast>, esc: bool)
                     ui.painter().rect_filled(
                         close_rect,
                         CornerRadius::same(space::RADIUS_S),
-                        Color32::from_white_alpha(12),
+                        mix(fill, theme.text, 0.12),
                     );
                     theme.text
-                } else {
+                } else if is_hovered {
                     theme.text_dim
+                } else {
+                    theme.text_faint
                 };
                 crate::icons::paint(
                     ui.painter(),
-                    close_rect.shrink(5.0),
+                    close_rect.shrink(5.5),
                     crate::icons::Icon::Close,
                     close_color,
                     1.4,
