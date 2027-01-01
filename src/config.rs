@@ -124,8 +124,6 @@ pub struct Settings {
     pub render_whitespace: WhitespaceMode,
     /// Column where the vertical ruler is drawn; zero turns it off.
     pub editor_ruler_column: usize,
-    /// Show the right-side minimap for files under its size limit.
-    pub minimap: bool,
     /// Spaces per indent level. `None` detects it from the file.
     pub indent_width: Option<usize>,
     /// Caret, column and scroll offset per workspace-relative path.
@@ -602,7 +600,6 @@ impl Default for Settings {
             sticky_lines: 2,
             render_whitespace: WhitespaceMode::Off,
             editor_ruler_column: 0,
-            minimap: true,
             indent_width: None,
             caret: std::collections::BTreeMap::new(),
             restore_session: true,

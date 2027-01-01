@@ -41,7 +41,6 @@ fn style(wrap: bool, sticky: usize) -> EditorStyle {
         sticky,
         whitespace: oxicode::config::WhitespaceMode::Off,
         ruler: 0,
-        minimap: false,
         indent: None,
         problems: Vec::new(),
         breakpoints: Vec::new(),

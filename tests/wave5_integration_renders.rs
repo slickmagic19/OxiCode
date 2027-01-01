@@ -1,8 +1,7 @@
 //! Integration QA renders for the wave 5 polish batch: chatbox without the
-//! usage strip, the Kilo sign-in card inside the chatbox, the minimap with its
-//! hover preview, toasts with the progress bar and close button, the
-//! keybindings page and the signed-in account card in Settings — captured at
-//! 1280x720 and 1000x620.
+//! usage strip, the Kilo sign-in card inside the chatbox, toasts with the
+//! progress bar and close button, the keybindings page and the signed-in
+//! account card in Settings — captured at 1280x720 and 1000x620.
 
 use std::collections::HashMap;
 use std::fs;
@@ -18,12 +17,9 @@ use oxicode::agent::types::{
     AgentStatus, Message, Profile, SessionInfo, SignInPhase, SignInState,
 };
 use oxicode::app::{show_toast_layer, Toast};
-use oxicode::config::{Settings, WhitespaceMode};
-use oxicode::editor::Buffer;
+use oxicode::config::Settings;
 use oxicode::theme::{self, DARK};
 use oxicode::ui::agent_panel::{self, AgentData, AgentPrefs, AgentUi};
-use oxicode::ui::editor_view::{self, EditorStyle, OpenFile};
-use oxicode::ui::minimap;
 use oxicode::ui::settings_view::{self, Page, Scope, View};
 use oxicode::update::Updater;
 
@@ -139,16 +135,6 @@ fn texts_of(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
     out
 }
 
-fn rects_of(shapes: &[egui::epaint::ClippedShape]) -> Vec<(Rect, egui::Color32)> {
-    shapes
-        .iter()
-        .filter_map(|s| match &s.shape {
-            Shape::Rect(r) => Some((r.rect, r.fill)),
-            _ => None,
-        })
-        .collect()
-}
-
 // ---- agent fixtures --------------------------------------------------------
 
 fn prefs() -> AgentPrefs<'static> {
@@ -246,84 +232,6 @@ fn render_agent(size: Vec2, name: &str, data: &AgentData, state: &mut AgentUi) -
     texts_of(&shapes)
 }
 
-// ---- minimap fixture -------------------------------------------------------
-
-fn editor_style() -> EditorStyle {
-    EditorStyle {
-        font_size: 12.5,
-        line_numbers: true,
-        show_indents: false,
-        wrap: false,
-        rainbow: false,
-        sticky: 0,
-        whitespace: WhitespaceMode::Off,
-        ruler: 0,
-        minimap: true,
-        indent: None,
-        problems: Vec::new(),
-        breakpoints: Vec::new(),
-        execution_line: None,
-    }
-}
-
-fn minimap_fixture() -> String {
-    let mut lines = vec![
-        "// Minimap render fixture: the line silhouette should read like text.".to_string(),
-        "use std::collections::HashMap;".to_string(),
-        String::new(),
-        "pub struct Entry {".to_string(),
-        "    pub name: String,".to_string(),
-        "    pub score: u32,".to_string(),
-        "}".to_string(),
-        String::new(),
-        "pub fn summarize(entries: &[Entry]) -> u32 {".to_string(),
-        "    let mut total = 0;".to_string(),
-        "    for entry in entries {".to_string(),
-        "        if entry.score > 10 {".to_string(),
-        "            total += entry.score;".to_string(),
-        "        } else {".to_string(),
-        "            total += 1;".to_string(),
-        "        }".to_string(),
-        "    }".to_string(),
-        "    total".to_string(),
-        "}".to_string(),
-        String::new(),
-    ];
-    for i in 0..40 {
-        lines.push(format!("fn helper_{i}(value: u32) -> u32 {{"));
-        lines.push(format!("    let scaled = value * {i} + 3;"));
-        lines.push(format!(
-            "    // helper_{i} clamps the scaled value before returning it"
-        ));
-        lines.push(format!("    scaled.min({})", 100 + i));
-        lines.push("}".to_string());
-        lines.push(String::new());
-    }
-    lines.join("\n") + "\n"
-}
-
-fn minimap_file() -> OpenFile {
-    let mut file = OpenFile::new(Buffer::from_text(
-        Some(PathBuf::from("minimap_fixture.rs")),
-        &minimap_fixture(),
-    ));
-    file.view.scroll_y = 0.0;
-    file
-}
-
-fn minimap_canvas(shapes: &[egui::epaint::ClippedShape], size: Vec2) -> Rect {
-    rects_of(shapes)
-        .into_iter()
-        .find(|(r, f)| {
-            *f == minimap::canvas_color(&DARK)
-                && (r.width() - minimap::WIDTH).abs() < 1.0
-                && r.left() > size.x - 150.0
-                && r.height() > 100.0
-        })
-        .map(|(r, _)| r)
-        .expect("minimap canvas painted")
-}
-
 // ---- renders ---------------------------------------------------------------
 
 #[test]
@@ -378,47 +286,6 @@ fn render_chatbox_signin_card_at_both_sizes() {
             joined.contains("DVTT-RMMK"),
             "sign-in card renders the device code: {joined}"
         );
-    }
-}
-
-#[test]
-fn render_minimap_with_hover_preview_at_both_sizes() {
-    for (label, size) in sizes() {
-        let mut file = minimap_file();
-        let mut s = Shot::new();
-        let mut shapes = Vec::new();
-        let mut canvas = Rect::NOTHING;
-        for warm in 0..2 {
-            let out = s.frame(size, Vec::new(), |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    let _ = editor_view::show(ui, &mut file, &DARK, &editor_style());
-                });
-            });
-            if warm == 1 {
-                canvas = minimap_canvas(&out.shapes, size);
-            }
-        }
-        let hover = pos2(canvas.center().x, canvas.top() + canvas.height() * 0.25);
-        for _ in 0..20 {
-            shapes = s
-                .frame(size, vec![Event::PointerMoved(hover)], |ui| {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        let _ = editor_view::show(ui, &mut file, &DARK, &editor_style());
-                    });
-                })
-                .shapes;
-        }
-        let preview = rects_of(&shapes).into_iter().find(|(r, f)| {
-            *f == DARK.panel_soft
-                && r.width() >= minimap::PREVIEW_W - 40.0
-                && r.width() <= minimap::PREVIEW_W + 1.0
-                && (r.right() - (canvas.left() - 8.0)).abs() < 1.0
-        });
-        assert!(
-            preview.is_some(),
-            "hover preview card painted left of the minimap"
-        );
-        s.save(size, &format!("minimap-hover-preview-{label}.png"), &shapes);
     }
 }
 
