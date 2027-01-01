@@ -19,7 +19,7 @@ const CSS: &str = "/* stylesheet */\nbody, .card:hover {\n  color: #fff;\n  marg
 
 const JS: &str = "// demo\nconst x = 42;\nlet s = \"hi\" + 'there';\nfunction f(a) { return `v=${a}`; }\nclass Foo extends Bar {\n  constructor() { super(); this.y = null; }\n}\n/* block\n   comment */\n";
 
-const PHP: &str = "<?php\n// demo\nfunction foo($x, $y = 1234) {\n    $s = \"hi $x\";\n    return strlen($s) . 'z' . $x;\n}\n?>\n<p class=\"lead\">html</p>\n";
+const PHP: &str = "<?php\n/**\n * Register sidebars\n */\nfunction register_ai_child_starter_theme_sidebars() {\n    $sidebars = array(\n        'My Custom Sidebar',\n        'Footer Content',\n    );\n\n    foreach ( $sidebars as $sidebar ) {\n        $id = strtolower( str_replace( ' ', '-', $sidebar ) );\n\n        register_sidebar( array(\n            'id'   => sanitize_title( $id ),\n            'name' => $sidebar,\n        ) );\n    }\n}\n\nadd_action( 'widgets_init', 'register_ai_child_starter_theme_sidebars', 11 );\n?>\n<div class=\"<?php echo esc_attr( $key ); ?>\">sidebar</div>\n";
 
 fn context() -> Context {
     let ctx = Context::default();

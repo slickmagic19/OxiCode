@@ -407,6 +407,15 @@ fn classify(scopes: &[Scope], text: &str, cache: &mut ScopeCache) -> Tok {
 }
 
 fn classify_names(scopes: &[&str], text: &str) -> Tok {
+    // PHP embedded in HTML inherits the surrounding tag/attribute scopes
+    // (for example a double-quoted attribute value around `<?php ... ?>`);
+    // classify against the innermost PHP region only.
+    let scopes = match scopes.iter().rposition(|s| {
+        *s == "source.php" || (s.starts_with("meta.embedded.") && s.ends_with(".php"))
+    }) {
+        Some(i) => &scopes[i..],
+        None => scopes,
+    };
     let any = |pred: &dyn Fn(&str) -> bool| scopes.iter().any(|s| pred(s));
 
     if any(&|s| s.contains("comment.block.documentation.python")) {
@@ -463,6 +472,20 @@ fn classify_names(scopes: &[&str], text: &str) -> Tok {
                 || s.contains("string.unquoted.block"))
     }) {
         return Tok::Str;
+    }
+    if scopes.iter().any(|s| s.ends_with(".php")) {
+        // The PHP grammar scopes language constructs (array, echo, isset,
+        // include, ...) as functions and a few modern keywords as constants
+        // or function calls; they are keywords to the reader.
+        let construct = scopes
+            .iter()
+            .any(|s| s.contains("support.function.construct") || s.contains("constant.class.php"));
+        let named = scopes
+            .iter()
+            .any(|s| s.starts_with("variable.other") || s.starts_with("variable.parameter"));
+        if construct || (!named && PHP_SOFT_KEYWORDS.contains(&text.trim())) {
+            return Tok::Keyword;
+        }
     }
     if any(&|s| s.contains("constant.numeric") || s.contains("keyword.other.unit")) {
         return Tok::Num;
@@ -576,6 +599,10 @@ fn classify_names(scopes: &[&str], text: &str) -> Tok {
         return Tok::Keyword;
     }
     if any(&|s| s.contains("keyword.operator")) {
+        let word = text.trim();
+        if !word.is_empty() && word.chars().all(|c| c.is_alphabetic() || c == '_') {
+            return Tok::Keyword;
+        }
         return Tok::Punct;
     }
     if any(&|s| s.contains("keyword")) {
@@ -595,6 +622,9 @@ fn classify_names(scopes: &[&str], text: &str) -> Tok {
     }
     Tok::Plain
 }
+
+/// PHP keywords the bundled grammar does not scope as keywords.
+const PHP_SOFT_KEYWORDS: &[&str] = &["match", "fn", "enum", "readonly"];
 
 fn is_primitive_name(text: &str) -> bool {
     matches!(
@@ -1528,5 +1558,140 @@ mod tests {
         assert!(found
             .iter()
             .any(|(t, w)| *t == Tok::Macro && w.contains("DOCTYPE")));
+    }
+
+    fn php_tokens(lines: &[&str]) -> Vec<(Tok, String)> {
+        let h = Highlighter::new(Lang::Php);
+        let owned: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        let mut out = Vec::new();
+        for (line, spans) in owned.iter().zip(h.highlight(&owned)) {
+            let chars: Vec<char> = line.chars().collect();
+            for s in spans {
+                out.push((s.tok, chars[s.start..s.end].iter().collect::<String>()));
+            }
+        }
+        out
+    }
+
+    fn has(found: &[(Tok, String)], tok: Tok, word: &str) -> bool {
+        found.iter().any(|(t, w)| *t == tok && w == word)
+    }
+
+    #[test]
+    fn php_sidebar_snippet_gets_distinct_token_classes() {
+        let found = php_tokens(&[
+            "<?php",
+            "/**",
+            " * Register sidebars",
+            " */",
+            "function register_ai_child_starter_theme_sidebars() {",
+            "    $sidebars = array(",
+            "        'My Custom Sidebar',",
+            "        'Footer Content',",
+            "    );",
+            "    foreach ( $sidebars as $sidebar ) {",
+            "        $id = strtolower( str_replace( ' ', '-', $sidebar ) );",
+            "        register_sidebar( array(",
+            "            'id'   => sanitize_title( $id ),",
+            "            'name' => $sidebar,",
+            "        ) );",
+            "    }",
+            "}",
+            "add_action( 'widgets_init', 'register_ai_child_starter_theme_sidebars', 11 );",
+            "$label = $prefix . $sidebar;",
+            "?>",
+        ]);
+        assert!(has(&found, Tok::Macro, "<?php"));
+        assert!(has(&found, Tok::Macro, "?>"));
+        assert!(found
+            .iter()
+            .any(|(t, w)| *t == Tok::Comment && w.contains("Register sidebars")));
+        for kw in ["function", "array", "foreach", "as"] {
+            assert!(has(&found, Tok::Keyword, kw), "keyword {kw} in {found:?}");
+        }
+        for func in [
+            "register_ai_child_starter_theme_sidebars",
+            "strtolower",
+            "str_replace",
+            "register_sidebar",
+            "sanitize_title",
+            "add_action",
+        ] {
+            assert!(has(&found, Tok::Func, func), "func {func} in {found:?}");
+        }
+        for var in ["$sidebars", "$sidebar", "$id"] {
+            assert!(has(&found, Tok::Prop, var), "variable {var} in {found:?}");
+        }
+        for text in [
+            "'My Custom Sidebar'",
+            "' '",
+            "'-'",
+            "'widgets_init'",
+            "'register_ai_child_starter_theme_sidebars'",
+        ] {
+            assert!(has(&found, Tok::Str, text), "string {text} in {found:?}");
+        }
+        assert!(has(&found, Tok::Num, "11"));
+        for op in ["=", "=>", "."] {
+            assert!(has(&found, Tok::Punct, op), "operator {op} in {found:?}");
+        }
+    }
+
+    #[test]
+    fn php_word_operators_and_constructs_are_keywords() {
+        let found = php_tokens(&[
+            "<?php",
+            "if ($x instanceof Bar and !empty($items) or $y xor $z) { echo 'hi'; }",
+            "include_once 'a.php';",
+            "array_walk($a, fn($v) => $v);",
+            "$m = match ($x) { 1 => 'a' };",
+            "enum Suit: string { case Hearts = 'H'; }",
+            "readonly class Point {}",
+            "$c = Foo::class;",
+            "$match = 1;",
+        ]);
+        for kw in [
+            "if",
+            "instanceof",
+            "and",
+            "or",
+            "xor",
+            "empty",
+            "echo",
+            "include_once",
+            "fn",
+            "match",
+            "enum",
+            "readonly",
+            "class",
+        ] {
+            assert!(has(&found, Tok::Keyword, kw), "keyword {kw} in {found:?}");
+        }
+        assert!(!has(&found, Tok::Func, "match"));
+        assert!(!has(&found, Tok::Num, "class"));
+        assert!(has(&found, Tok::Prop, "$match"));
+        assert!(has(&found, Tok::Func, "array_walk"));
+    }
+
+    #[test]
+    fn php_inside_html_attributes_keeps_php_classes() {
+        let found = php_tokens(&[
+            "<div class=\"<?php echo esc_attr( $key ); ?>\">x</div>",
+            "<a href=\"<?= get_permalink($post) ?>\">link</a>",
+        ]);
+        for kw in ["echo", "div"] {
+            assert!(has(&found, Tok::Keyword, kw), "keyword {kw} in {found:?}");
+        }
+        for func in ["esc_attr", "get_permalink"] {
+            assert!(has(&found, Tok::Func, func), "func {func} in {found:?}");
+        }
+        for var in ["$key", "$post"] {
+            assert!(has(&found, Tok::Prop, var), "variable {var} in {found:?}");
+        }
+        for tag in ["<?php", "<?=", "?>"] {
+            assert!(has(&found, Tok::Macro, tag), "tag {tag} in {found:?}");
+        }
+        assert!(has(&found, Tok::Str, "\""));
+        assert!(has(&found, Tok::Prop, "class"));
     }
 }
