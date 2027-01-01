@@ -2269,7 +2269,10 @@ fn paint_editor(
         );
         return;
     }
-    let painter = ui.painter();
+    // Everything the editor paints is clipped to the editor's own rect: rows
+    // scrolled above the view (the caret's line tint among them) must never
+    // reach the tab strip or the breadcrumbs above it.
+    let painter = ui.painter().with_clip_rect(rect);
     let line_h = row_h;
     let text_painter = painter.with_clip_rect(text_rect);
 
@@ -2532,7 +2535,14 @@ fn paint_editor(
     }
 
     // Text.
-    paint_ruler(painter, text_rect, style.ruler, char_w, view.scroll_x, theme);
+    paint_ruler(
+        &painter,
+        text_rect,
+        style.ruler,
+        char_w,
+        view.scroll_x,
+        theme,
+    );
     for row in first..last {
         let line = folds.line_at_row(row);
         let cy = row_y(row);
@@ -3114,10 +3124,13 @@ fn paint_wrapped(
     if wrap.tops.is_empty() {
         return;
     }
-    let painter = ui.painter();
+    // Everything the editor paints is clipped to the editor's own rect: a
+    // wrapped row scrolled above the view (the caret's line tint among them)
+    // must never reach the tab strip or the breadcrumbs above it.
+    let painter = ui.painter().with_clip_rect(rect);
     let text_painter = painter.with_clip_rect(text_rect);
     let row_h = ui.ctx().fonts_mut(|f| f.row_height(font)).max(10.0);
-    paint_ruler(painter, text_rect, style.ruler, char_w, 0.0, theme);
+    paint_ruler(&painter, text_rect, style.ruler, char_w, 0.0, theme);
     let first = wrap.line_at(view.scroll_y);
     let last = (wrap.line_at(view.scroll_y + text_rect.height()) + 1).min(buffer.line_count());
     let selection = buffer.selection();
@@ -3273,11 +3286,13 @@ fn paint_wrapped(
     if focused {
         let top = top_of(caret.line);
         let h = wrap.heights[caret.line.min(wrap.heights.len().saturating_sub(1))];
-        painter.rect_filled(
-            Rect::from_min_max(pos2(text_rect.left(), top), pos2(rect.right(), top + h)),
-            0.0,
-            theme.line_hl,
-        );
+        if top + h > text_rect.top() && top < text_rect.bottom() {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(text_rect.left(), top), pos2(rect.right(), top + h)),
+                0.0,
+                theme.line_hl,
+            );
+        }
     }
 
     for line in first..last {
