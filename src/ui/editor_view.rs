@@ -616,6 +616,13 @@ pub struct ViewState {
     pub replace_open: bool,
     pub replace_text: String,
     pub replace_focus: bool,
+    /// True while one of the find widget's fields holds (or is about to take)
+    /// the keyboard, so the editor does not pull focus back mid-typing.
+    find_typing: bool,
+    /// Select the whole query in the Find field on the next focused frame.
+    find_select_all: bool,
+    /// Pick the current match in the editor as soon as matches are computed.
+    find_pending_select: bool,
     max_col_cache: (u64, usize),
     pub wrap_layout: Option<WrapLayout>,
     /// Collapsed regions for this file.
@@ -688,6 +695,9 @@ impl Default for ViewState {
             replace_open: false,
             replace_text: String::new(),
             replace_focus: false,
+            find_typing: false,
+            find_select_all: false,
+            find_pending_select: false,
             max_col_cache: (u64::MAX, 0),
             wrap_layout: None,
             folds: FoldState::default(),
@@ -712,6 +722,39 @@ impl Default for ViewState {
 }
 
 impl ViewState {
+    /// Open the in-file find widget (Ctrl+F) or find-and-replace (Ctrl+H).
+    /// The query is seeded from the selection or the word under the caret, and
+    /// the Find field takes focus — or the Replace field for Ctrl+H — on the
+    /// next frame, with its text selected so typing replaces it.
+    pub fn open_find(&mut self, buffer: &Buffer, replace: bool) {
+        let was_open = self.find_open;
+        self.find_open = true;
+        self.replace_open = replace;
+        if !was_open || self.find_query.is_empty() {
+            self.find_query = find_seed(buffer).unwrap_or_default();
+            self.find_index = 0;
+            self.find_pending_select = true;
+        }
+        self.find_select_all = true;
+        self.find_focus = !replace;
+        self.replace_focus = replace;
+        self.find_typing = true;
+    }
+
+    /// Close the widget and hand the keyboard back to the editor.
+    pub fn close_find(&mut self) {
+        self.find_open = false;
+        self.replace_open = false;
+        self.find_focus = false;
+        self.replace_focus = false;
+        self.find_typing = false;
+        self.find_select_all = false;
+        self.find_pending_select = false;
+        self.find_in_selection = false;
+        self.find_scope = None;
+        self.want_focus = true;
+    }
+
     /// Insert a snippet at the caret (or over the selection), indented to its
     /// line, and start filling in its first placeholder. Used by the Insert
     /// Snippet palette; Tab expansion goes through the same path.
@@ -1391,10 +1434,16 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 },
             );
         });
-    } else if file.view.keyboard && !ui.input(|i| i.pointer.any_pressed()) {
+    } else if file.view.keyboard
+        && !file.view.find_typing
+        && !file.view.find_focus
+        && !file.view.replace_focus
+        && !ui.input(|i| i.pointer.any_pressed())
+    {
         // The editor had the keyboard and nothing was clicked away from it, so
         // take it back: this is what a focus-stealing arrow key does before the
-        // lock above has been registered.
+        // lock above has been registered. The find widget's fields are the
+        // exception: while one of them is being typed in the keys belong there.
         ui.memory_mut(|m| m.request_focus(id));
         focused = true;
     }
@@ -1898,15 +1947,11 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             }
             crate::ui::menu_gap(ui);
             if crate::ui::menu_item(ui, theme, "Find", "Ctrl+F", true) {
-                view.find_open = true;
-                view.replace_open = false;
-                view.find_focus = true;
+                view.open_find(buffer, false);
                 ui.close();
             }
             if crate::ui::menu_item(ui, theme, "Replace", "Ctrl+H", true) {
-                view.find_open = true;
-                view.replace_open = true;
-                view.find_focus = true;
+                view.open_find(buffer, true);
                 ui.close();
             }
             if crate::ui::menu_item(ui, theme, "Go to Line", "Ctrl+G", true) {
@@ -2082,6 +2127,12 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         view.scroll_x = view.scroll_x.max(0.0);
 
         find_matches(buffer, view);
+        if view.find_pending_select && view.find_open {
+            view.find_pending_select = false;
+            if !view.find_matches.is_empty() {
+                select_current_match(buffer, view, row_h, view_h);
+            }
+        }
         view.ensure_depths(buffer);
         out.selection_anchor =
             selection_anchor_rect(buffer, text_rect, view, wrap.as_ref(), char_w, row_h);
@@ -2162,7 +2213,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         view.wrap_layout = wrap;
 
         if view.find_open {
-            find_bar(ui, file, theme, rect, text_rect, char_w, row_h, &mut out);
+            find_bar(ui, file, theme, rect, text_rect, row_h, &mut out);
         }
     }
 
@@ -4418,14 +4469,8 @@ fn handle_keys(
                         touched = true;
                     }
                     Key::F3 => {
-                        if !view.find_matches.is_empty() {
-                            let n = view.find_matches.len() as i32;
-                            let step = if shift { -1 } else { 1 };
-                            let next = ((view.find_index as i32 + step) % n + n) % n;
-                            view.find_index = next as usize;
-                            let (start, end) = view.find_matches[view.find_index];
-                            buffer.anchor = Some(start);
-                            buffer.cursor = end;
+                        if step_find(buffer, view, if shift { -1 } else { 1 }) {
+                            reveal_match(view, row_h, view_h);
                             touched = true;
                         }
                     }
@@ -4478,9 +4523,7 @@ fn handle_keys(
                         touched = true;
                     }
                     Key::F if cmd => {
-                        view.find_open = true;
-                        view.replace_open = false;
-                        view.find_focus = true;
+                        view.open_find(buffer, false);
                     }
                     Key::Slash if cmd => {
                         buffer.toggle_comment();
@@ -4542,9 +4585,7 @@ fn handle_keys(
                         touched = true;
                     }
                     Key::H if cmd => {
-                        view.find_open = true;
-                        view.replace_open = true;
-                        view.find_focus = true;
+                        view.open_find(buffer, true);
                     }
                     Key::Equals | Key::Plus if cmd => {
                         out.zoom += 0.5;
@@ -4557,7 +4598,7 @@ fn handle_keys(
                     }
                     Key::Escape => {
                         if view.find_open {
-                            view.find_open = false;
+                            view.close_find();
                         } else {
                             buffer.anchor = None;
                         }
@@ -4968,6 +5009,311 @@ fn replace_find_matches(
     }
 }
 
+/// Height of the Find/Replace input row.
+const FIND_ROW_H: f32 = 28.0;
+/// Square size of the inline toggles and the chevron/close buttons.
+const FIND_SQUARE: f32 = 22.0;
+/// Gap between compact 22px controls and inside the toggle cluster.
+const FIND_GAP: f32 = 4.0;
+/// Card padding and the widest the floating find card is allowed to grow.
+const FIND_PAD: f32 = 8.0;
+const FIND_CARD_W: f32 = 480.0;
+/// Width reserved for the match counter ("12 of 240" / "No results").
+const FIND_COUNT_W: f32 = 72.0;
+
+/// Query to seed the Find field with: a single-line selection, otherwise the
+/// word under the caret.
+pub fn find_seed(buffer: &Buffer) -> Option<String> {
+    if let Some((a, b)) = buffer.selection() {
+        if a < b {
+            let text = buffer.selected_text();
+            if !text.is_empty() && !text.contains('\n') {
+                return Some(text);
+            }
+        }
+    }
+    let chars = buffer.line_chars(buffer.cursor.line);
+    let col = buffer.cursor.col.min(chars.len());
+    let mut start = col;
+    while start > 0 && crate::util::is_word_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = col;
+    while end < chars.len() && crate::util::is_word_char(chars[end]) {
+        end += 1;
+    }
+    (start < end).then(|| chars[start..end].iter().collect())
+}
+
+/// The counter beside the Find field: empty for an empty query, `No results`
+/// when nothing matched, otherwise `n of m` with the current match counted
+/// from one.
+pub fn find_count_text(query: &str, index: usize, total: usize) -> String {
+    if query.is_empty() {
+        return String::new();
+    }
+    if total == 0 {
+        return "No results".to_string();
+    }
+    format!("{} of {}", index.min(total - 1) + 1, total)
+}
+
+/// Step the current match by `step`, wrapping at both ends, and select it in
+/// the editor. Returns false when there is nothing to step through.
+fn step_find(buffer: &mut Buffer, view: &mut ViewState, step: i32) -> bool {
+    if view.find_matches.is_empty() {
+        return false;
+    }
+    let n = view.find_matches.len() as i32;
+    let next = ((view.find_index as i32 + step) % n + n) % n;
+    view.find_index = next as usize;
+    let (start, end) = view.find_matches[view.find_index];
+    buffer.anchor = Some(start);
+    buffer.cursor = end;
+    true
+}
+
+/// Scroll the current match into view when it sits outside the visible rows.
+fn reveal_match(view: &mut ViewState, row_h: f32, view_h: f32) {
+    let Some(&(start, _)) = view.find_matches.get(view.find_index) else {
+        return;
+    };
+    let y = start.line as f32 * row_h;
+    if y < view.scroll_y || y + row_h > view.scroll_y + view_h.max(row_h) {
+        view.scroll_y = (y - view_h * 0.4).max(0.0);
+    }
+}
+
+/// Select the current match in the editor and bring it into view, so the
+/// match the counter points at is the one the person sees.
+fn select_current_match(buffer: &mut Buffer, view: &mut ViewState, row_h: f32, view_h: f32) {
+    let Some(&(start, end)) = view.find_matches.get(view.find_index) else {
+        return;
+    };
+    buffer.anchor = Some(start);
+    buffer.cursor = end;
+    reveal_match(view, row_h, view_h);
+}
+
+/// Replace the current match and step on to the next one.
+fn replace_current(buffer: &mut Buffer, view: &mut ViewState, row_h: f32, view_h: f32) -> bool {
+    let Some(&m) = view.find_matches.get(view.find_index) else {
+        return false;
+    };
+    replace_find_matches(buffer, view, &[m], &view.replace_text);
+    find_matches(buffer, view);
+    if view.find_matches.is_empty() {
+        view.find_index = 0;
+    } else {
+        view.find_index = view.find_index.min(view.find_matches.len() - 1);
+        select_current_match(buffer, view, row_h, view_h);
+    }
+    true
+}
+
+/// Replace every match in one go and report how many were replaced.
+fn replace_all_find(buffer: &mut Buffer, view: &mut ViewState, row_h: f32, view_h: f32) -> usize {
+    if view.find_matches.is_empty() {
+        return 0;
+    }
+    let all = view.find_matches.clone();
+    replace_find_matches(buffer, view, &all, &view.replace_text);
+    find_matches(buffer, view);
+    view.find_index = 0;
+    select_current_match(buffer, view, row_h, view_h);
+    all.len()
+}
+
+/// Layout of the find card's first row: the field box, the icon inside it and
+/// the controls to its right. Kept free of egui so the vertical centring can
+/// be asserted headlessly.
+pub struct FindBarLayout {
+    pub card_w: f32,
+    pub field_w: f32,
+    pub row1: Rect,
+    pub field: Rect,
+    pub icon: Rect,
+    pub input: Rect,
+    pub toggles: [Rect; 3],
+    pub count: Rect,
+    pub prev: Rect,
+    pub next: Rect,
+    pub close: Rect,
+}
+
+/// Geometry for a find card anchored top-right of `editor`: pinned inside the
+/// editor rect so it can never ride up over the tab strip.
+pub fn find_bar_layout(editor: Rect, field_w: f32, right_w: f32) -> FindBarLayout {
+    let card_w = (editor.width() - 24.0).clamp(320.0, FIND_CARD_W);
+    let inner_w = card_w - 2.0 * FIND_PAD;
+    let field_w = field_w.min(inner_w - FIND_PAD - right_w).max(120.0);
+    let pos = pos2(
+        (editor.right() - card_w - 12.0).max(editor.left() + 12.0),
+        editor.top() + 8.0,
+    );
+    let row1 = Rect::from_min_size(pos + vec2(FIND_PAD, FIND_PAD), vec2(inner_w, FIND_ROW_H));
+    let field = Rect::from_min_size(row1.min, vec2(field_w, FIND_ROW_H));
+    let icon = Rect::from_center_size(
+        pos2(field.left() + FIND_PAD + 7.0, field.center().y),
+        vec2(14.0, 14.0),
+    );
+    let toggles_w = 3.0 * FIND_SQUARE + 2.0 * FIND_GAP;
+    let toggles_x = field.right() - 3.0 - toggles_w;
+    let input = Rect::from_min_max(
+        pos2(field.left() + FIND_PAD + 14.0 + FIND_PAD, field.top()),
+        pos2(toggles_x - FIND_GAP, field.bottom()),
+    );
+    let ty = field.center().y - FIND_SQUARE * 0.5;
+    let toggle_at = |i: usize| {
+        Rect::from_min_size(
+            pos2(toggles_x + i as f32 * (FIND_SQUARE + FIND_GAP), ty),
+            vec2(FIND_SQUARE, FIND_SQUARE),
+        )
+    };
+    let mut cx = field.right() + FIND_PAD;
+    let count = Rect::from_min_size(pos2(cx, row1.top()), vec2(FIND_COUNT_W, FIND_ROW_H));
+    cx += FIND_COUNT_W + 6.0;
+    let by = row1.center().y - FIND_SQUARE * 0.5;
+    let prev = Rect::from_min_size(pos2(cx, by), vec2(FIND_SQUARE, FIND_SQUARE));
+    cx += FIND_SQUARE + FIND_GAP;
+    let next = Rect::from_min_size(pos2(cx, by), vec2(FIND_SQUARE, FIND_SQUARE));
+    cx += FIND_SQUARE + FIND_GAP;
+    let close = Rect::from_min_size(pos2(cx, by), vec2(FIND_SQUARE, FIND_SQUARE));
+    FindBarLayout {
+        card_w,
+        field_w,
+        row1,
+        field,
+        icon,
+        input,
+        toggles: [toggle_at(0), toggle_at(1), toggle_at(2)],
+        count,
+        prev,
+        next,
+        close,
+    }
+}
+
+fn select_all_text(ui: &Ui, id: egui::Id, text: &str) {
+    let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::select_all_str(text)));
+    state.store(ui.ctx(), id);
+}
+
+fn paint_centered_text(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let galley = painter.layout_no_wrap(text.to_owned(), font, color);
+    let pos = crate::design::ink_centered_pos(&galley, center);
+    painter.galley(pos, galley, color);
+}
+
+/// Compact 22px square toggle ("Aa", "ab", ".*") centred in its rect.
+fn find_toggle(ui: &mut Ui, rect: Rect, label: &str, tip: &str, active: bool, theme: &Theme) -> bool {
+    let resp = crate::ui::pointer(ui.interact(
+        rect,
+        ui.scope_id().with(("find-toggle", label)),
+        Sense::click(),
+    ));
+    if active {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(space::RADIUS_S),
+            theme::tint_alpha(theme.accent, 0.22, theme.bg),
+        );
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(space::RADIUS_S), theme.wash(12));
+    }
+    paint_centered_text(
+        ui.painter(),
+        rect.center(),
+        label,
+        theme::ui_font(11.0),
+        if active { theme.accent_text } else { theme.text_dim },
+    );
+    if resp.hovered() {
+        resp.clone()
+            .on_hover_text(RichText::new(tip).size(11.5).color(theme.text_dim));
+    }
+    resp.clicked()
+}
+
+/// Compact 22px square icon button (previous/next/close) centred in its rect.
+fn find_square_icon(ui: &mut Ui, rect: Rect, icon: Icon, tip: &str, theme: &Theme) -> bool {
+    let resp = crate::ui::pointer(ui.interact(
+        rect,
+        ui.scope_id().with(("find-icon", tip)),
+        Sense::click(),
+    ));
+    let (fill, color) = if resp.is_pointer_button_down_on() {
+        (Color32::from_white_alpha(14), theme.text)
+    } else if resp.hovered() {
+        (Color32::from_white_alpha(9), theme.text)
+    } else {
+        (Color32::TRANSPARENT, theme.text_dim)
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(space::RADIUS_S), fill);
+    }
+    crate::icons::paint(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), vec2(14.0, 14.0)),
+        icon,
+        color,
+        1.4,
+    );
+    if resp.hovered() {
+        resp.clone()
+            .on_hover_text(RichText::new(tip).size(11.5).color(theme.text_dim));
+    }
+    resp.clicked()
+}
+
+/// Compact text button (Replace / Replace All) for the second row.
+fn find_text_button(ui: &mut Ui, rect: Rect, label: &str, theme: &Theme, enabled: bool) -> bool {
+    let resp = ui.interact(rect, ui.scope_id().with(("find-button", label)), Sense::click());
+    let fill = if !enabled {
+        theme.surface
+    } else if resp.is_pointer_button_down_on() {
+        theme.surface_hi.gamma_multiply(1.35)
+    } else if resp.hovered() {
+        theme.surface_hi
+    } else {
+        theme.surface
+    };
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(space::RADIUS_S), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(space::RADIUS_S),
+        Stroke::new(1.0, theme.border_strong),
+        egui::StrokeKind::Inside,
+    );
+    paint_centered_text(
+        ui.painter(),
+        rect.center(),
+        label,
+        theme::ui_medium(11.0),
+        if enabled {
+            theme.text_dim
+        } else {
+            theme.text_disabled
+        },
+    );
+    enabled && crate::ui::pointer(resp).clicked()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_bar(
     ui: &mut Ui,
@@ -4975,251 +5321,339 @@ fn find_bar(
     theme: &Theme,
     rect: Rect,
     text_rect: Rect,
-    char_w: f32,
     row_h: f32,
     _out: &mut EditorOutput,
 ) {
     let OpenFile { buffer, view, .. } = file;
     let id = ui.scope_id().with("findbar");
-    let width = 480.0;
-    let pos = pos2(text_rect.right() - width - 12.0, rect.top() + 8.0);
-    let mut navigate = 0i32;
+    let view_h = text_rect.height().max(row_h);
+    let btn_font = theme::ui_medium(11.0);
+    let btn_replace_w = ui
+        .painter()
+        .layout_no_wrap("Replace".to_owned(), btn_font.clone(), theme.text)
+        .size()
+        .x
+        + 16.0;
+    let btn_all_w = ui
+        .painter()
+        .layout_no_wrap("Replace All".to_owned(), btn_font, theme.text)
+        .size()
+        .x
+        + 16.0;
+    let row2_w = btn_replace_w + FIND_GAP + btn_all_w;
+    let right_w = (FIND_COUNT_W + 6.0 + 3.0 * FIND_SQUARE + 2.0 * FIND_GAP).max(row2_w);
+    let card_w = (rect.width() - 24.0).clamp(320.0, FIND_CARD_W);
+    let inner_w = card_w - 2.0 * FIND_PAD;
+    let lay = find_bar_layout(rect, (inner_w - FIND_PAD - right_w).max(120.0), right_w);
+
     let mut close = false;
+    let mut navigate = 0i32;
     let mut replace_one = false;
     let mut replace_all = false;
-    let mut scope_toggle = false;
-    let has_selection = buffer.selection().is_some();
+    let mut refocus: Option<egui::Id> = None;
+    let mut hold_keys = false;
+    let mut field_focused = false;
+
     egui::Area::new(id)
-        .fixed_pos(pos)
+        .fixed_pos(pos2(lay.row1.left() - FIND_PAD, lay.row1.top() - FIND_PAD))
         .order(egui::Order::Foreground)
+        .fade_in(false)
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
                 .fill(theme.surface)
                 .stroke(Stroke::new(1.0, theme.border_strong))
-                .corner_radius(CornerRadius::same(crate::theme::space::RADIUS_M))
-                .inner_margin(Margin::symmetric(10, 6))
+                .corner_radius(CornerRadius::same(space::RADIUS_M))
+                .inner_margin(Margin::same(FIND_PAD as i8))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        crate::icons::paint(
-                            ui.painter(),
-                            Rect::from_min_size(ui.cursor().min + vec2(2.0, 4.0), vec2(14.0, 14.0)),
-                            crate::icons::Icon::Search,
-                            theme.text_faint,
-                            1.3,
-                        );
-                        ui.add_space(20.0);
-                        let (line, _) = ui.allocate_exact_size(vec2(190.0, 20.0), Sense::hover());
-                        let edit = crate::ui::input(
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    let _row1 =
+                        ui.allocate_exact_size(vec2(inner_w, FIND_ROW_H), Sense::hover());
+                    let field = Rect::from_min_size(lay.row1.min, lay.field.size());
+
+                    // --- Find field: magnifier, input, inline toggles --------
+                    ui.painter().rect_filled(
+                        field,
+                        CornerRadius::same(space::RADIUS_S),
+                        theme.bg,
+                    );
+                    crate::icons::paint(
+                        ui.painter(),
+                        lay.icon,
+                        Icon::Search,
+                        theme.text_faint,
+                        1.3,
+                    );
+                    let input_rect = lay.input;
+                    let edit = crate::ui::input(
+                        ui,
+                        input_rect,
+                        &mut view.find_query,
+                        crate::ui::Field::new("find-input", 12.5, theme)
+                            .hint("Find")
+                            .mono(),
+                    );
+                    let find_id = edit.id;
+                    if view.find_focus {
+                        edit.request_focus();
+                        if !view.find_query.is_empty() {
+                            select_all_text(ui, find_id, &view.find_query);
+                        }
+                        view.find_focus = false;
+                        view.find_select_all = false;
+                        view.find_typing = true;
+                        hold_keys = true;
+                    } else if view.find_select_all {
+                        if edit.has_focus() && !view.find_query.is_empty() {
+                            select_all_text(ui, find_id, &view.find_query);
+                        }
+                        view.find_select_all = false;
+                    }
+                    let find_focused = edit.has_focus();
+                    field_focused |= find_focused;
+                    if edit.changed() {
+                        view.find_index = 0;
+                        find_matches(buffer, view);
+                        select_current_match(buffer, view, row_h, view_h);
+                    }
+                    let pad_rect =
+                        Rect::from_min_max(field.min, pos2(input_rect.left(), field.bottom()));
+                    let pad = ui.interact(pad_rect, ui.scope_id().with("find-pad"), Sense::click());
+                    if pad.clicked() {
+                        edit.request_focus();
+                    }
+                    let field_stroke = if find_focused {
+                        theme.accent_line
+                    } else {
+                        theme.border
+                    };
+                    ui.painter().rect_stroke(
+                        field,
+                        CornerRadius::same(space::RADIUS_S),
+                        Stroke::new(1.0, field_stroke),
+                        egui::StrokeKind::Inside,
+                    );
+                    let toggle_labels = ["Aa", "ab", ".*"];
+                    let toggle_tips = [
+                        "Match Case",
+                        "Match Whole Word",
+                        "Use Regular Expression",
+                    ];
+                    let toggle_active = [view.find_case, view.find_whole_word, view.find_regex];
+                    for i in 0..3 {
+                        if find_toggle(
                             ui,
-                            line,
-                            &mut view.find_query,
-                            crate::ui::Field::new("find-input", 12.0, theme)
-                                .hint("Find")
+                            lay.toggles[i],
+                            toggle_labels[i],
+                            toggle_tips[i],
+                            toggle_active[i],
+                            theme,
+                        ) {
+                            match i {
+                                0 => view.find_case = !view.find_case,
+                                1 => view.find_whole_word = !view.find_whole_word,
+                                _ => {
+                                    view.find_regex = !view.find_regex;
+                                    view.find_error = None;
+                                }
+                            }
+                            view.find_index = 0;
+                            find_matches(buffer, view);
+                            select_current_match(buffer, view, row_h, view_h);
+                            refocus = Some(find_id);
+                        }
+                    }
+
+                    // --- Counter, previous/next, close ----------------------
+                    let total = view.find_matches.len();
+                    let (count_label, count_color) = if view.find_error.is_some() {
+                        ("Invalid pattern".to_string(), theme.red)
+                    } else if total == 0 && !view.find_query.is_empty() {
+                        (
+                            find_count_text(&view.find_query, 0, 0),
+                            theme.text_faint,
+                        )
+                    } else {
+                        (
+                            find_count_text(&view.find_query, view.find_index, total),
+                            theme.text_dim,
+                        )
+                    };
+                    paint_centered_text(
+                        ui.painter(),
+                        lay.count.center(),
+                        &count_label,
+                        theme::ui_font(11.0),
+                        count_color,
+                    );
+                    if let Some(err) = &view.find_error {
+                        let resp =
+                            ui.interact(lay.count, ui.scope_id().with("find-error"), Sense::hover());
+                        resp.on_hover_text(
+                            RichText::new(err.as_str()).size(11.0).color(theme.text_dim),
+                        );
+                    }
+                    if find_square_icon(
+                        ui,
+                        lay.prev,
+                        Icon::ChevronUp,
+                        "Previous Match (Shift+Enter)",
+                        theme,
+                    ) {
+                        navigate = -1;
+                    }
+                    if find_square_icon(
+                        ui,
+                        lay.next,
+                        Icon::ChevronDown,
+                        "Next Match (Enter)",
+                        theme,
+                    ) {
+                        navigate = 1;
+                    }
+                    if find_square_icon(ui, lay.close, Icon::Close, "Close (Escape)", theme) {
+                        close = true;
+                    }
+                    if navigate != 0 && find_focused {
+                        refocus = Some(find_id);
+                    }
+
+                    if find_focused && !close && navigate == 0 {
+                        let (enter, f3, shift) = ui.input(|i| {
+                            (
+                                i.key_pressed(Key::Enter),
+                                i.key_pressed(Key::F3),
+                                i.modifiers.shift,
+                            )
+                        });
+                        if f3 || enter {
+                            navigate = if shift { -1 } else { 1 };
+                            refocus = Some(find_id);
+                        }
+                    }
+
+                    // --- Replace row ---------------------------------------
+                    let mut replace_focus_id: Option<egui::Id> = None;
+                    let mut replace_focused = false;
+                    if view.replace_open {
+                        ui.add_space(6.0);
+                        let (row2, _) =
+                            ui.allocate_exact_size(vec2(inner_w, FIND_ROW_H), Sense::hover());
+                        let rfield = Rect::from_min_size(row2.min, lay.field.size());
+                        ui.painter().rect_filled(
+                            rfield,
+                            CornerRadius::same(space::RADIUS_S),
+                            theme.bg,
+                        );
+                        let r_input = Rect::from_min_max(
+                            pos2(rfield.left() + FIND_PAD, rfield.top()),
+                            pos2(rfield.right() - FIND_PAD, rfield.bottom()),
+                        );
+                        let redit = crate::ui::input(
+                            ui,
+                            r_input,
+                            &mut view.replace_text,
+                            crate::ui::Field::new("replace-input", 12.5, theme)
+                                .hint("Replace")
                                 .mono(),
                         );
-                        if view.find_focus {
-                            edit.request_focus();
+                        let replace_id = redit.id;
+                        replace_focus_id = Some(replace_id);
+                        if view.replace_focus {
+                            redit.request_focus();
+                            if !view.replace_text.is_empty() {
+                                select_all_text(ui, replace_id, &view.replace_text);
+                            }
+                            view.replace_focus = false;
                             view.find_focus = false;
+                            view.find_typing = true;
+                            hold_keys = true;
                         }
-                        if edit.changed() {
-                            view.find_index = 0;
-                        }
-                        if edit.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            navigate = if ui.input(|i| i.modifiers.shift) {
-                                -1
-                            } else {
-                                1
-                            };
-                        }
-                        ui.label(
-                            RichText::new(format!(
-                                "{}/{}",
-                                if view.find_matches.is_empty() {
-                                    0
-                                } else {
-                                    view.find_index + 1
-                                },
-                                view.find_matches.len()
-                            ))
-                            .size(11.0)
-                            .color(theme.text_faint),
+                        replace_focused = redit.has_focus();
+                        field_focused |= replace_focused;
+                        let rstroke = if replace_focused {
+                            theme.accent_line
+                        } else {
+                            theme.border
+                        };
+                        ui.painter().rect_stroke(
+                            rfield,
+                            CornerRadius::same(space::RADIUS_S),
+                            Stroke::new(1.0, rstroke),
+                            egui::StrokeKind::Inside,
                         );
-                        let case = ui.add(
-                            egui::Button::new(RichText::new("Aa").size(11.0).color(
-                                if view.find_case {
-                                    theme.accent
-                                } else {
-                                    theme.text_faint
-                                },
-                            ))
-                            .frame(false),
-                        );
-                        if case.clicked() {
-                            view.find_case = !view.find_case;
-                        }
-                        let whole = ui
-                            .add(
-                                egui::Button::new(RichText::new("ab").size(11.0).color(
-                                    if view.find_whole_word {
-                                        theme.accent
-                                    } else {
-                                        theme.text_faint
-                                    },
-                                ))
-                                .frame(false),
-                            )
-                            .on_hover_text("Match whole word");
-                        if whole.clicked() {
-                            view.find_whole_word = !view.find_whole_word;
-                        }
-                        let regex = ui
-                            .add(
-                                egui::Button::new(RichText::new(".*").size(11.0).color(
-                                    if view.find_regex {
-                                        theme.accent
-                                    } else {
-                                        theme.text_faint
-                                    },
-                                ))
-                                .frame(false),
-                            )
-                            .on_hover_text("Use regular expression");
-                        if regex.clicked() {
-                            view.find_regex = !view.find_regex;
-                            view.find_error = None;
-                        }
-                        if has_selection || view.find_in_selection {
-                            let scope = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("in selection").size(10.5).color(
-                                            if view.find_in_selection {
-                                                theme.accent
-                                            } else {
-                                                theme.text_faint
-                                            },
-                                        ),
-                                    )
-                                    .frame(false),
+                        if replace_focused && !close && navigate == 0 {
+                            let (enter, f3, shift) = ui.input(|i| {
+                                (
+                                    i.key_pressed(Key::Enter),
+                                    i.key_pressed(Key::F3),
+                                    i.modifiers.shift,
                                 )
-                                .on_hover_text("Only search the selected range");
-                            if scope.clicked() {
-                                scope_toggle = true;
+                            });
+                            if enter {
+                                // Enter in the Replace field replaces the current
+                                // match and steps on; F3 still walks matches.
+                                replace_one = true;
+                                refocus = Some(replace_id);
+                            } else if f3 {
+                                navigate = if shift { -1 } else { 1 };
+                                refocus = Some(replace_id);
                             }
                         }
-                        if crate::ui::icon_button(
-                            ui,
-                            crate::icons::Icon::ChevronUp,
-                            20.0,
-                            "Previous",
-                            theme,
-                        )
-                        .clicked()
-                        {
-                            navigate = -1;
+                        let mut bx = rfield.right() + FIND_PAD;
+                        let by = row2.center().y - 12.0;
+                        let enabled = !view.find_matches.is_empty();
+                        for (label, w, all) in [
+                            ("Replace", btn_replace_w, false),
+                            ("Replace All", btn_all_w, true),
+                        ] {
+                            let r = Rect::from_min_size(pos2(bx, by), vec2(w, 24.0));
+                            if find_text_button(ui, r, label, theme, enabled) {
+                                if all {
+                                    replace_all = true;
+                                } else {
+                                    replace_one = true;
+                                }
+                                refocus = Some(if replace_focused {
+                                    replace_id
+                                } else {
+                                    find_id
+                                });
+                            }
+                            bx += w + FIND_GAP;
                         }
-                        if crate::ui::icon_button(
-                            ui,
-                            crate::icons::Icon::ChevronDown,
-                            20.0,
-                            "Next",
-                            theme,
-                        )
-                        .clicked()
-                        {
-                            navigate = 1;
-                        }
-                        if crate::ui::icon_button(
-                            ui,
-                            crate::icons::Icon::Close,
-                            20.0,
-                            "Close",
-                            theme,
-                        )
-                        .clicked()
-                        {
-                            close = true;
-                        }
-                    });
-                    if let Some(err) = &view.find_error {
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(err).size(10.5).color(theme.red));
                     }
-                    if view.replace_open {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            let (line, _) =
-                                ui.allocate_exact_size(vec2(190.0, 20.0), Sense::hover());
-                            let edit = crate::ui::input(
-                                ui,
-                                line,
-                                &mut view.replace_text,
-                                crate::ui::Field::new("replace-input", 12.0, theme)
-                                    .hint("Replace")
-                                    .mono(),
-                            );
-                            if view.replace_focus {
-                                edit.request_focus();
-                                view.replace_focus = false;
-                            }
-                            if edit.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                replace_one = true;
-                            }
-                            ui.add_space(4.0);
-                            if crate::ui::secondary_button(ui, "Replace", theme).clicked() {
-                                replace_one = true;
-                            }
-                            ui.add_space(4.0);
-                            if crate::ui::secondary_button(ui, "All", theme).clicked() {
-                                replace_all = true;
-                            }
+                    // Clicking a chevron or the close X must not drop the
+                    // caret out of whichever field held it.
+                    if navigate != 0 && !close {
+                        refocus = Some(match replace_focus_id {
+                            Some(rid) if replace_focused => rid,
+                            _ => find_id,
                         });
                     }
                 });
         });
-    if scope_toggle {
-        if view.find_in_selection {
-            view.find_in_selection = false;
-            view.find_scope = None;
-        } else if let Some(sel) = buffer.selection() {
-            view.find_in_selection = true;
-            view.find_scope = Some(sel);
-        }
-        view.find_index = 0;
-        find_matches(buffer, view);
+
+    if let Some(fid) = refocus {
+        ui.memory_mut(|m| m.request_focus(fid));
+        hold_keys = true;
+        field_focused = true;
     }
-    if close {
-        view.find_open = false;
-        view.replace_open = false;
-        view.find_in_selection = false;
-        view.find_scope = None;
+    let escape = ui.input(|i| i.key_pressed(Key::Escape));
+    if close || escape {
+        view.close_find();
         return;
     }
+    view.find_typing = hold_keys || field_focused;
+    if navigate != 0 && step_find(buffer, view, navigate) {
+        reveal_match(view, row_h, view_h);
+    }
     if replace_one {
-        if let Some(&m) = view.find_matches.get(view.find_index) {
-            replace_find_matches(buffer, view, &[m], &view.replace_text);
-        }
+        replace_current(buffer, view, row_h, view_h);
     }
-    if replace_all && !view.find_matches.is_empty() {
-        let all = view.find_matches.clone();
-        replace_find_matches(buffer, view, &all, &view.replace_text);
+    if replace_all {
+        replace_all_find(buffer, view, row_h, view_h);
     }
-    if ui.input(|i| i.key_pressed(Key::Escape)) {
-        view.find_open = false;
-        view.find_in_selection = false;
-        view.find_scope = None;
-    }
-    if navigate != 0 && !view.find_matches.is_empty() {
-        let n = view.find_matches.len() as i32;
-        let next = ((view.find_index as i32 + navigate) % n + n) % n;
-        view.find_index = next as usize;
-        let (start, end) = view.find_matches[view.find_index];
-        buffer.anchor = Some(start);
-        buffer.cursor = end;
-        let target = start.line as f32 * row_h - text_rect.height() * 0.4;
-        view.scroll_y = target.max(0.0);
-    }
-    let _ = char_w;
 }
 
 fn expand_tabs(chars: &[char], tab: usize) -> String {
@@ -6954,5 +7388,169 @@ target column",
             (layout.heights()[2] - row_h).abs() <= 0.51,
             "short line keeps one row"
         );
+    }
+
+    #[test]
+    fn ctrl_f_and_ctrl_h_open_the_widget_with_the_right_field_focused() {
+        let mut b = Buffer::from_text(None, "let total = count + count;\nlet other = 1;");
+        b.set_cursor(Pos::new(0, 6), false);
+        let mut view = ViewState::default();
+        // Ctrl+F: Find focused, Replace collapsed, query seeded from the word.
+        view.open_find(&b, false);
+        assert!(view.find_open && view.find_focus);
+        assert!(!view.replace_open && !view.replace_focus);
+        assert_eq!(view.find_query, "total", "the word under the caret seeds Find");
+        assert!(view.find_typing, "the editor must not steal focus back");
+        // Ctrl+H: Replace row open with focus in the Replace field.
+        let mut view = ViewState::default();
+        view.open_find(&b, true);
+        assert!(view.find_open && view.replace_open);
+        assert!(view.replace_focus && !view.find_focus);
+        assert_eq!(view.find_query, "total");
+        // Escape closes and hands the keyboard back to the editor.
+        view.close_find();
+        assert!(!view.find_open && !view.replace_open);
+        assert!(!view.find_focus && !view.replace_focus && !view.find_typing);
+        assert!(view.want_focus, "closing returns focus to the editor");
+    }
+
+    #[test]
+    fn find_seeds_from_a_selection_but_skips_multiline_ones() {
+        let mut b = Buffer::from_text(None, "alpha beta\ngamma alpha");
+        b.set_cursor(Pos::new(0, 0), false);
+        b.set_cursor(Pos::new(0, 5), true);
+        assert_eq!(find_seed(&b), Some("alpha".to_string()));
+        b.set_cursor(Pos::new(0, 2), false);
+        b.set_cursor(Pos::new(1, 3), true);
+        assert_eq!(
+            find_seed(&b),
+            Some("gamma".to_string()),
+            "a multiline selection falls back to the word under the caret"
+        );
+        let mut empty = Buffer::from_text(None, "   ");
+        empty.set_cursor(Pos::new(0, 1), false);
+        assert_eq!(find_seed(&empty), None);
+    }
+
+    #[test]
+    fn find_count_reads_n_of_m_or_no_results() {
+        assert_eq!(find_count_text("", 0, 0), "");
+        assert_eq!(find_count_text("id", 0, 0), "No results");
+        assert_eq!(find_count_text("id", 0, 3), "1 of 3");
+        assert_eq!(find_count_text("id", 2, 3), "3 of 3");
+        assert_eq!(
+            find_count_text("id", 9, 3),
+            "3 of 3",
+            "a stale index never prints past the total"
+        );
+    }
+
+    #[test]
+    fn find_navigation_wraps_at_both_ends() {
+        let mut b = Buffer::from_text(None, "id one\nid two\nid three");
+        let mut view = ViewState::default();
+        view.find_query = "id".into();
+        assert_eq!(find_matches(&b, &mut view).len(), 3);
+        assert!(step_find(&mut b, &mut view, -1));
+        assert_eq!(view.find_index, 2, "previous from the first wraps to the last");
+        assert_eq!(b.selected_text(), "id");
+        assert_eq!(b.selection().unwrap().0.line, 2);
+        assert!(step_find(&mut b, &mut view, 1));
+        assert_eq!(view.find_index, 0, "next from the last wraps to the first");
+        assert_eq!(b.selection().unwrap().0.line, 0);
+        assert!(step_find(&mut b, &mut view, 1));
+        assert_eq!(view.find_index, 1);
+        let mut none = ViewState::default();
+        assert!(!step_find(&mut b, &mut none, 1));
+    }
+
+    #[test]
+    fn replace_single_steps_on_and_replace_all_rewrites_every_match() {
+        let mut b = Buffer::from_text(None, "let id = id + id;\nid");
+        let mut view = ViewState::default();
+        view.find_query = "id".into();
+        view.replace_text = "key".into();
+        assert_eq!(find_matches(&b, &mut view).len(), 4);
+        assert!(replace_current(&mut b, &mut view, 18.0, 400.0));
+        assert_eq!(
+            b.text(),
+            "let key = id + id;\nid",
+            "only the current match is replaced"
+        );
+        assert_eq!(view.find_matches.len(), 3);
+        assert_eq!(view.find_index, 0, "the next match takes the same slot");
+        assert_eq!(b.selected_text(), "id");
+        assert_eq!(b.selection().unwrap().0.col, 10);
+        let all = replace_all_find(&mut b, &mut view, 18.0, 400.0);
+        assert_eq!(all, 3);
+        assert_eq!(b.text(), "let key = key + key;\nkey");
+        assert!(view.find_matches.is_empty());
+        assert_eq!(view.find_index, 0);
+    }
+
+    #[test]
+    fn replace_single_wraps_to_the_first_match_after_the_last() {
+        let mut b = Buffer::from_text(None, "id id");
+        let mut view = ViewState::default();
+        view.find_query = "id".into();
+        view.replace_text = "x".into();
+        find_matches(&b, &mut view);
+        view.find_index = 1;
+        assert!(replace_current(&mut b, &mut view, 18.0, 400.0));
+        assert_eq!(b.text(), "id x");
+        assert_eq!(view.find_index, 0);
+        assert_eq!(b.selection().unwrap().0.col, 0);
+        assert!(replace_current(&mut b, &mut view, 18.0, 400.0));
+        assert_eq!(b.text(), "x x");
+        assert!(view.find_matches.is_empty());
+    }
+
+    #[test]
+    fn find_card_geometry_centres_icon_toggles_and_controls_on_the_row() {
+        for editor in [
+            Rect::from_min_size(pos2(0.0, 36.0), vec2(1280.0, 660.0)),
+            Rect::from_min_size(pos2(248.0, 36.0), vec2(752.0, 560.0)),
+        ] {
+            let right_w = FIND_COUNT_W + 6.0 + 3.0 * FIND_SQUARE + 2.0 * FIND_GAP;
+            let lay = find_bar_layout(editor, 280.0, right_w);
+            let row_cy = lay.row1.center().y;
+            assert!(
+                (lay.icon.center().y - row_cy).abs() < 0.01,
+                "the magnifier sits on the text row's centre line"
+            );
+            assert!((lay.field.center().y - row_cy).abs() < 0.01);
+            assert_eq!(lay.field.height(), FIND_ROW_H);
+            assert!((lay.input.center().y - row_cy).abs() < 0.01);
+            for t in lay.toggles {
+                assert_eq!(t.size(), vec2(FIND_SQUARE, FIND_SQUARE));
+                assert!((t.center().y - row_cy).abs() < 0.01, "toggle centred");
+            }
+            assert_eq!(
+                lay.toggles[1].left() - lay.toggles[0].right(),
+                FIND_GAP,
+                "toggles sit on 4px gaps"
+            );
+            assert_eq!(
+                lay.toggles[2].left() - lay.toggles[1].right(),
+                FIND_GAP
+            );
+            for (name, r) in [
+                ("count", lay.count),
+                ("prev", lay.prev),
+                ("next", lay.next),
+                ("close", lay.close),
+            ] {
+                assert!(
+                    (r.center().y - row_cy).abs() < 0.01,
+                    "{name} is vertically centred on the row"
+                );
+            }
+            assert!(
+                lay.row1.top() >= editor.top() + FIND_PAD,
+                "the card stays inside the editor, never over the tab strip"
+            );
+            assert!(lay.close.right() <= lay.row1.right() + 0.01);
+            assert!(lay.field.right() < lay.count.left(), "controls clear the field");
+        }
     }
 }
