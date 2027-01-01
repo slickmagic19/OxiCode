@@ -5177,6 +5177,14 @@ _Exported from OxiCode_
                 self.chord_at = None;
             }
         }
+        if hit("find_in_file") {
+            consume("find_in_file");
+            self.show_find(false);
+        }
+        if hit("replace_in_file") {
+            consume("replace_in_file");
+            self.show_find(true);
+        }
         if hit("find_references") {
             self.find_references();
         }
@@ -5990,10 +5998,8 @@ _Exported from OxiCode_
 
     fn show_find(&mut self, replace: bool) {
         if let Some(idx) = self.active {
-            let view = &mut self.open[idx].view;
-            view.find_open = true;
-            view.replace_open = replace;
-            view.find_focus = true;
+            let file = &mut self.open[idx];
+            file.view.open_find(&file.buffer, replace);
         }
     }
 
@@ -6583,20 +6589,8 @@ _Exported from OxiCode_
             C::FormatSelection => self.format_selection(),
             C::ChangeLanguage => self.open_palette(PaletteMode::Languages),
             C::RunLint => self.run_lint(),
-            C::FindInFile => {
-                if let Some(idx) = self.active {
-                    self.open[idx].view.find_open = true;
-                    self.open[idx].view.replace_open = false;
-                    self.open[idx].view.find_focus = true;
-                }
-            }
-            C::ReplaceInFile => {
-                if let Some(idx) = self.active {
-                    self.open[idx].view.find_open = true;
-                    self.open[idx].view.replace_open = true;
-                    self.open[idx].view.find_focus = true;
-                }
-            }
+            C::FindInFile => self.show_find(false),
+            C::ReplaceInFile => self.show_find(true),
             C::CloseAllTabs => self.close_all_tabs(),
             C::TrimWhitespace => self.trim_active(),
             C::CommentLines => self.comment_active(true),
