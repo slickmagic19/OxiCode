@@ -105,19 +105,25 @@ pub fn mention_matches(files: &[String], query: &str, limit: usize) -> Vec<Strin
 
 /// One wrapped row of the prompt, matching the text field's own layout.
 const ROW_H: f32 = 19.5;
-/// Card padding above the text.
-const PAD_TOP: f32 = 8.0;
-/// Footer lane (chips, send control) plus the gap above it.
-const FOOTER_H: f32 = 44.0;
+/// Card padding above the first text row.
+const PAD_TOP: f32 = 12.0;
+/// Card padding below the footer lane.
+const PAD_BOTTOM: f32 = 12.0;
+/// Card padding on both sides, shared by the text block and the footer lane.
+const PAD_X: f32 = 12.0;
+/// Breathing room between the last text row and the footer lane.
+const FOOTER_GAP: f32 = 6.0;
+/// Height of the footer lane; the send control is 32 px square.
+const FOOTER_ROW_H: f32 = 32.0;
+/// Footer lane plus the gap above it and the bottom padding.
+const FOOTER_H: f32 = FOOTER_GAP + FOOTER_ROW_H + PAD_BOTTOM;
 /// A prompt taller than this scrolls inside the field instead of the panel.
 const MAX_ROWS: usize = 8;
 const MIN_ROWS: usize = 2;
 const PANEL_INSET: f32 = 14.0;
-const TEXT_INSET_LEFT: f32 = 16.0;
-const TEXT_INSET_RIGHT: f32 = 8.0;
 
 fn text_width(panel_w: f32) -> f32 {
-    (panel_w - PANEL_INSET * 2.0 - TEXT_INSET_LEFT - TEXT_INSET_RIGHT).max(60.0)
+    (panel_w - PANEL_INSET * 2.0 - PAD_X * 2.0).max(60.0)
 }
 
 /// How many rows the prompt needs at this panel width, clamped to the card.
@@ -164,8 +170,8 @@ pub fn text_area(
     let box_right = panel.right() - PANEL_INSET;
     let top = card_top + PAD_TOP;
     egui::Rect::from_min_max(
-        egui::pos2(box_left + TEXT_INSET_LEFT, top),
-        egui::pos2(box_right - TEXT_INSET_RIGHT, top + rows as f32 * ROW_H),
+        egui::pos2(box_left + PAD_X, top),
+        egui::pos2(box_right - PAD_X, top + rows as f32 * ROW_H),
     )
 }
 
@@ -278,8 +284,8 @@ pub fn composer(
         egui::StrokeKind::Inside,
     );
 
-    let inner_left = box_rect.left() + TEXT_INSET_LEFT;
-    let inner_right = box_rect.right() - TEXT_INSET_RIGHT;
+    let inner_left = box_rect.left() + PAD_X;
+    let inner_right = box_rect.right() - PAD_X;
     let rows = rows_for(ui.ctx(), &state.composer, rect.width());
     let text_rect = text_area(ui.ctx(), state, rect, top);
     let mut text_ui = ui.new_child(
@@ -429,10 +435,10 @@ pub fn composer(
     }
 
     // Footer row: agent chip, model chip, send control — pinned to the card's
-    // bottom edge with the same left inset as the text.
+    // bottom padding, on the same horizontal insets as the text.
     let row_rect = egui::Rect::from_min_max(
-        egui::pos2(inner_left, box_rect.bottom() - 38.0),
-        egui::pos2(inner_right, box_rect.bottom() - 8.0),
+        egui::pos2(inner_left, box_rect.bottom() - PAD_BOTTOM - FOOTER_ROW_H),
+        egui::pos2(inner_right, box_rect.bottom() - PAD_BOTTOM),
     );
     let mut row = ui.new_child(
         egui::UiBuilder::new()

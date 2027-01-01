@@ -606,7 +606,7 @@ fn save_png(path: &Path, width: usize, height: usize, rgba: &[u8]) {
 
 fn render_dir() -> PathBuf {
     let dir = std::env::var("TOAST_RENDER_DIR").unwrap_or_else(|_| {
-        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\OXIC-74".into()
+        r"C:\Users\Superior\.capy\artifacts\captain-cap-oxi\renders\W510-5".into()
     });
     std::fs::create_dir_all(&dir).expect("create render dir");
     PathBuf::from(dir)
