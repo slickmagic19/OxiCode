@@ -136,6 +136,57 @@ fn php_block_comment_and_multiline_string_keep_state() {
     assert!(spans[4].iter().any(|s| s.tok == Tok::Str));
 }
 
+const PHP_SIDEBARS: &str = "<?php\n/**\n * Register sidebars\n */\nfunction register_ai_child_starter_theme_sidebars() {\n    $sidebars = array(\n        'My Custom Sidebar',\n        'Footer Content',\n    );\n\n    foreach ( $sidebars as $sidebar ) {\n        $id = strtolower( str_replace( ' ', '-', $sidebar ) );\n\n        register_sidebar( array(\n            'id'   => sanitize_title( $id ),\n            'name' => $sidebar,\n        ) );\n    }\n}\n\nadd_action( 'widgets_init', 'register_ai_child_starter_theme_sidebars', 11 );\n$label = $prefix . $sidebar;\n?>\n<div class=\"<?php echo esc_attr( $key ); ?>\">sidebar</div>\n";
+
+#[test]
+fn php_sidebar_sample_has_real_colour_classes() {
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Macro, "<?php");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Macro, "?>");
+    has_token(Lang::Php, PHP_SIDEBARS, Tok::Comment, "Register sidebars");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Keyword, "function");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Keyword, "array");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Keyword, "foreach");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Keyword, "as");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Keyword, "echo");
+    has_word(
+        Lang::Php,
+        PHP_SIDEBARS,
+        Tok::Func,
+        "register_ai_child_starter_theme_sidebars",
+    );
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Func, "strtolower");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Func, "str_replace");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Func, "register_sidebar");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Func, "sanitize_title");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Func, "add_action");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Func, "esc_attr");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Prop, "$sidebars");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Prop, "$sidebar");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Prop, "$id");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Prop, "$key");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Str, "'My Custom Sidebar'");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Str, "'widgets_init'");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Num, "11");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Punct, "=>");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Punct, "=");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Punct, ".");
+    // The HTML around the inline PHP keeps its own colours.
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Keyword, "div");
+    has_word(Lang::Php, PHP_SIDEBARS, Tok::Prop, "class");
+}
+
+#[test]
+fn php_inline_block_inside_attribute_is_not_an_html_string() {
+    let src = "<div class=\"<?php echo esc_attr( $key ); ?>\">x</div>";
+    let found = tokens(Lang::Php, src);
+    let has = |tok: Tok, word: &str| found.iter().any(|(t, w)| *t == tok && w == word);
+    assert!(has(Tok::Keyword, "echo"), "{found:?}");
+    assert!(has(Tok::Func, "esc_attr"), "{found:?}");
+    assert!(has(Tok::Prop, "$key"), "{found:?}");
+    assert!(has(Tok::Macro, "<?php"), "{found:?}");
+    assert!(has(Tok::Str, "\""), "{found:?}");
+}
+
 #[test]
 fn web_languages_never_fall_back_to_plain_text() {
     for (lang, src) in [

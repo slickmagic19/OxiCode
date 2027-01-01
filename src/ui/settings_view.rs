@@ -1363,6 +1363,63 @@ fn editor_fonts(
     }
 }
 
+/// Formatting read-outs: the tool OxiCode runs for each language on Format
+/// Document, Format Selection and Format On Save, taken from the formatter
+/// table itself so the rows cannot drift from what the editor really runs.
+fn formatter_rows(ui: &mut Ui, theme: &Theme, rows: &mut Rows<'_>) {
+    use crate::lang::Lang;
+    let groups: [(&str, &str, Lang); 5] = [
+        (
+            "Formatting: Rust",
+            "Rust files run rustfmt on Format Document, Format Selection and Format On Save.",
+            Lang::Rust,
+        ),
+        (
+            "Formatting: Web Files",
+            "HTML, CSS, JavaScript, TypeScript, JSON and Markdown files run prettier.",
+            Lang::Html,
+        ),
+        (
+            "Formatting: Python",
+            "Python files run black, falling back to ruff when black is not installed.",
+            Lang::Python,
+        ),
+        ("Formatting: Go", "Go files run gofmt.", Lang::Go),
+        (
+            "Formatting: C and C++",
+            "C and C++ files run clang-format.",
+            Lang::C,
+        ),
+    ];
+    for (title, desc, lang) in groups {
+        if rows.hit(title, desc) {
+            let tool = formatter_name(lang);
+            setting(
+                ui,
+                theme,
+                title,
+                desc,
+                false,
+                118.0,
+                crate::ui::FIELD_H,
+                |ui| {
+                    value_field(ui, theme, tool, 118.0);
+                    false
+                },
+            );
+        }
+    }
+}
+
+/// The formatter program a language maps to, without the `.cmd` suffix
+/// prettier ships as on Windows.
+fn formatter_name(lang: crate::lang::Lang) -> &'static str {
+    let Some(spec) = crate::app::format_spec(lang, "") else {
+        return "none";
+    };
+    spec.program.strip_suffix(".cmd").unwrap_or(spec.program)
+}
+
 fn text_editor(
     ui: &mut Ui,
     s: &mut Settings,
@@ -1519,6 +1576,27 @@ fn text_editor(
         }
         action.edited |= out.changed;
     }
+    if rows.hit(
+        "Editor: Trim Trailing Whitespace On Save",
+        "Drop spaces and tabs at the end of every line as a file is saved.",
+    ) {
+        let out = setting(
+            ui,
+            theme,
+            "Editor: Trim Trailing Whitespace On Save",
+            "Drop spaces and tabs at the end of every line as a file is saved.",
+            s.trim_trailing_whitespace_on_save != d.trim_trailing_whitespace_on_save,
+            34.0,
+            18.0,
+            |ui| toggle(ui, theme, &mut s.trim_trailing_whitespace_on_save),
+        );
+        if out.reset {
+            s.trim_trailing_whitespace_on_save = d.trim_trailing_whitespace_on_save;
+            action.edited = true;
+        }
+        action.edited |= out.changed;
+    }
+    formatter_rows(ui, theme, rows);
     if rows.hit(
         "Editor: Sticky Scroll",
         "Pins the enclosing scopes to the top of the editor while scrolling.",

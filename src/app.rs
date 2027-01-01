@@ -559,20 +559,63 @@ fn run_formatter(program: &str, args: &[String], text: &str) -> RunFmt {
     RunFmt::Ok(formatted)
 }
 
+/// The virtual file name a formatter is handed for a buffer that has no path
+/// yet: `untitled.html` picks prettier's HTML parser and lets `format_spec`
+/// find the tool the detected language would get once the file is saved.
+pub fn untitled_path(lang: crate::lang::Lang) -> std::path::PathBuf {
+    use crate::lang::Lang;
+    let ext = match lang {
+        Lang::Rust => "rs",
+        Lang::JavaScript => "js",
+        Lang::Jsx => "jsx",
+        Lang::TypeScript => "ts",
+        Lang::Tsx => "tsx",
+        Lang::Json => "json",
+        Lang::Css => "css",
+        Lang::Html => "html",
+        Lang::Markdown => "md",
+        Lang::Python => "py",
+        Lang::Go => "go",
+        Lang::C => "c",
+        Lang::Cpp => "cpp",
+        _ => "txt",
+    };
+    std::path::PathBuf::from(format!("untitled.{ext}"))
+}
+
+/// Where formatting sends a buffer: its own path once it has been saved, else
+/// the virtual name its language implies.
+pub fn format_path(path: Option<&std::path::Path>, lang: crate::lang::Lang) -> std::path::PathBuf {
+    match path {
+        Some(path) => path.to_path_buf(),
+        None => untitled_path(lang),
+    }
+}
+
 /// Run the language's formatter over `text` and return what it produced.
 /// rustfmt reads stdin with `--emit stdout`; prettier takes a virtual filename
 /// so it picks the right parser.
 fn format_source(path: &std::path::Path, text: &str) -> Result<String, String> {
+    format_with(&run_formatter, path, text)
+}
+
+/// [`format_source`] with the process spawn swapped out, so tests can check
+/// which tool and arguments a file name picks without a formatter installed.
+fn format_with(
+    runner: &dyn Fn(&str, &[String], &str) -> RunFmt,
+    path: &std::path::Path,
+    text: &str,
+) -> Result<String, String> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     let spec = format_spec(crate::lang::detect(path), &name)
         .ok_or_else(|| "No formatter for this language".to_string())?;
-    match run_formatter(spec.program, &spec.args, text) {
+    match runner(spec.program, &spec.args, text) {
         RunFmt::Ok(out) => Ok(out),
         RunFmt::Missing => match spec.fallback {
-            Some((program, args)) => match run_formatter(program, &args, text) {
+            Some((program, args)) => match runner(program, &args, text) {
                 RunFmt::Ok(out) => Ok(out),
                 RunFmt::Missing => Err(format!("{program} is not on PATH")),
                 RunFmt::Failed(e) => Err(e),
@@ -632,6 +675,14 @@ fn line_hunks(old: &[&str], new: &[&str]) -> Vec<LineHunk> {
         });
     }
     hunks
+}
+
+/// Every line without its trailing spaces and tabs.
+fn trim_line_ends(text: &str) -> String {
+    text.split('\n')
+        .map(|line| line.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn trim_lines(text: &str, start: usize, end: usize) -> Option<String> {
@@ -3268,6 +3319,13 @@ _Exported from OxiCode_
         let Some(path) = file.buffer.path.clone() else {
             return false;
         };
+        if self.settings.trim_trailing_whitespace_on_save && file.buffer.dirty {
+            let text = file.buffer.text();
+            let trimmed = trim_line_ends(&text);
+            if trimmed != text {
+                file.buffer.replace_all_text(&trimmed);
+            }
+        }
         if self.settings.format_on_save && file.buffer.dirty {
             let formatted = {
                 let text = file.buffer.text();
@@ -3583,6 +3641,10 @@ _Exported from OxiCode_
             return;
         }
         if let Some(idx) = self.active {
+            if self.open[idx].buffer.path.is_none() {
+                self.save_as_active();
+                return;
+            }
             self.save_tab(idx);
         }
     }
@@ -5115,6 +5177,14 @@ _Exported from OxiCode_
                 self.chord_at = None;
             }
         }
+        if hit("find_in_file") {
+            consume("find_in_file");
+            self.show_find(false);
+        }
+        if hit("replace_in_file") {
+            consume("replace_in_file");
+            self.show_find(true);
+        }
         if hit("find_references") {
             self.find_references();
         }
@@ -5175,6 +5245,9 @@ _Exported from OxiCode_
         }
         if hit("select_theme") {
             self.open_palette(PaletteMode::Themes);
+        }
+        if hit("change_language") {
+            self.open_palette(PaletteMode::Languages);
         }
         if hit("split_editor") {
             self.toggle_split();
@@ -5925,10 +5998,8 @@ _Exported from OxiCode_
 
     fn show_find(&mut self, replace: bool) {
         if let Some(idx) = self.active {
-            let view = &mut self.open[idx].view;
-            view.find_open = true;
-            view.replace_open = replace;
-            view.find_focus = true;
+            let file = &mut self.open[idx];
+            file.view.open_find(&file.buffer, replace);
         }
     }
 
@@ -5975,6 +6046,11 @@ _Exported from OxiCode_
         };
         self.open[idx].buffer.path = Some(path.clone());
         self.open[idx].preview = false;
+        // The extension now says what the file is; drop a sniffed or manual
+        // language from the unsaved days of the tab.
+        self.open[idx].buffer.lang = crate::lang::detect(&path);
+        self.open[idx].view.lang_manual = false;
+        self.open[idx].view.lang_reset();
         if self.save_tab(idx) {
             self.tree.invalidate();
             if let Some(root) = self.workspace.clone() {
@@ -6160,7 +6236,9 @@ _Exported from OxiCode_
         self.references.focus = true;
     }
 
-    /// Shift+Alt+F: format the focused buffer in place.
+    /// Shift+Alt+F: format the focused buffer in place. Unsaved buffers format
+    /// under a virtual name picked from their language, so a new tab that
+    /// looks like HTML still runs through prettier.
     fn format_active(&mut self) {
         if self.settings_tab.active {
             return;
@@ -6168,16 +6246,44 @@ _Exported from OxiCode_
         let Some(idx) = self.active else {
             return;
         };
-        let Some(path) = self.open[idx].buffer.path.clone() else {
-            self.toast("Save the file before formatting it", true);
-            return;
-        };
+        let path = format_path(
+            self.open[idx].buffer.path.as_deref(),
+            self.open[idx].buffer.lang,
+        );
         match format_source(&path, &self.open[idx].buffer.text()) {
             Ok(text) => {
                 self.open[idx].buffer.replace_all_text(&text);
+                self.open[idx].preview = false;
                 self.toast("Formatted", false);
             }
             Err(e) => self.toast(e, true),
+        }
+    }
+
+    /// Let unsaved buffers follow the language of what is typed into them.
+    /// Returns true while some buffer is still waiting for the typing pause.
+    fn sniff_languages(&mut self, now: f64) -> bool {
+        let mut waiting = false;
+        let tabs = self
+            .open
+            .iter_mut()
+            .chain(self.second.iter_mut().flat_map(|pane| pane.open.iter_mut()));
+        for file in tabs {
+            if editor_view::sniff_language(file, now) == editor_view::Sniff::Waiting {
+                waiting = true;
+            }
+        }
+        waiting
+    }
+
+    /// Change Language Mode: set the active buffer's language by hand.
+    fn choose_language(&mut self, lang: crate::lang::Lang) {
+        let Some(idx) = self.active else {
+            return;
+        };
+        if let Some(file) = self.open.get_mut(idx) {
+            editor_view::set_language(file, lang);
+            self.toast(format!("Language mode set to {}", lang.label()), false);
         }
     }
 
@@ -6189,14 +6295,14 @@ _Exported from OxiCode_
         let Some(idx) = self.active else {
             return;
         };
-        let Some(path) = self.open[idx].buffer.path.clone() else {
-            self.toast("Save the file before formatting it", true);
-            return;
-        };
         let Some((start, end)) = self.open[idx].buffer.selection() else {
             self.toast("Select the code to format first", true);
             return;
         };
+        let path = format_path(
+            self.open[idx].buffer.path.as_deref(),
+            self.open[idx].buffer.lang,
+        );
         let last_line = if end.col == 0 && end.line > start.line {
             end.line - 1
         } else {
@@ -6409,6 +6515,7 @@ _Exported from OxiCode_
                 PaletteAction::Command(palette::Command::RunAllTests) => self.run_all_tests(ctx),
                 PaletteAction::Command(cmd) => self.run_command(cmd, ctx),
                 PaletteAction::Theme(choice) => self.select_theme(choice, ctx),
+                PaletteAction::Language(lang) => self.choose_language(lang),
                 PaletteAction::GotoLine(line) => {
                     if let Some(idx) = self.active {
                         self.goto(idx, line, 1);
@@ -6480,21 +6587,10 @@ _Exported from OxiCode_
             C::SignatureHelp => self.signature_help(),
             C::FormatDocument => self.format_active(),
             C::FormatSelection => self.format_selection(),
+            C::ChangeLanguage => self.open_palette(PaletteMode::Languages),
             C::RunLint => self.run_lint(),
-            C::FindInFile => {
-                if let Some(idx) = self.active {
-                    self.open[idx].view.find_open = true;
-                    self.open[idx].view.replace_open = false;
-                    self.open[idx].view.find_focus = true;
-                }
-            }
-            C::ReplaceInFile => {
-                if let Some(idx) = self.active {
-                    self.open[idx].view.find_open = true;
-                    self.open[idx].view.replace_open = true;
-                    self.open[idx].view.find_focus = true;
-                }
-            }
+            C::FindInFile => self.show_find(false),
+            C::ReplaceInFile => self.show_find(true),
             C::CloseAllTabs => self.close_all_tabs(),
             C::TrimWhitespace => self.trim_active(),
             C::CommentLines => self.comment_active(true),
@@ -8166,6 +8262,8 @@ _Exported from OxiCode_
                     EditorCommand::InsertSnippet => self.open_snippet_palette(),
                     EditorCommand::RevertChange(line) => self.revert_inline_change(idx, line),
                     EditorCommand::EditWithAi => self.begin_ai_edit(),
+                    EditorCommand::FormatDocument => self.format_active(),
+                    EditorCommand::FormatSelection => self.format_selection(),
                 }
             }
             if let Some(action) = out.selection_action {
@@ -8877,17 +8975,22 @@ _Exported from OxiCode_
                     count
                 });
 
-                model.right.push(
-                    statusbar::Item::new(
-                        if image_dims.is_some() {
-                            "Image".to_string()
-                        } else {
-                            file.buffer.lang.label().to_string()
-                        },
-                        t.text_faint,
-                    )
-                    .priority(7),
-                );
+                let lang_item = statusbar::Item::new(
+                    if image_dims.is_some() {
+                        "Image".to_string()
+                    } else {
+                        file.buffer.lang.label().to_string()
+                    },
+                    t.text_faint,
+                )
+                .priority(7);
+                model.right.push(if image_dims.is_some() {
+                    lang_item
+                } else {
+                    lang_item
+                        .tooltip("Click to change the language mode")
+                        .action(statusbar::Action::ChangeLanguage)
+                });
                 if image_dims.is_none() {
                     model.right.push(
                         statusbar::Item::new(file.buffer.eol_label(), t.text_faint)
@@ -8951,6 +9054,9 @@ _Exported from OxiCode_
         for action in out.clicked {
             match action {
                 statusbar::Action::ToggleProblems => self.toggle_problems(),
+                statusbar::Action::ChangeLanguage => {
+                    self.open_palette(PaletteMode::Languages);
+                }
                 statusbar::Action::ToggleEol => {
                     if let Some(idx) = self.active {
                         if let Some(file) = self.open.get_mut(idx) {
@@ -12149,10 +12255,12 @@ impl eframe::App for OxiApp {
         self.settings.sidebar_width = self.sidebar_width;
         self.settings.agent_width = self.agent_width;
 
+        let sniffing = self.sniff_languages(ctx.input(|i| i.time));
         if self.updater.running() {
             // Keep the update bar moving even when nothing else happens.
             ctx.request_repaint_after(Duration::from_millis(80));
-        } else if self.agent.is_busy()
+        } else if sniffing
+            || self.agent.is_busy()
             || matches!(self.agent.status, crate::agent::AgentStatus::Starting)
             || !self.toasts.is_empty()
             || self.git.busy()
@@ -12463,6 +12571,43 @@ mod tests {
     fn unknown_languages_report_no_formatter() {
         let path = std::path::Path::new("notes.txt");
         assert!(super::format_source(path, "hello").is_err());
+    }
+
+    #[test]
+    fn an_untitled_html_buffer_is_formatted_by_prettier() {
+        let path = super::format_path(None, crate::lang::Lang::Html);
+        let seen = std::cell::RefCell::new(Vec::<(String, Vec<String>)>::new());
+        let runner = |program: &str, args: &[String], text: &str| {
+            seen.borrow_mut().push((program.to_string(), args.to_vec()));
+            super::RunFmt::Ok(format!("formatted {text}"))
+        };
+        let out = super::format_with(&runner, &path, "<div>hi</div>").expect("prettier runs");
+        assert_eq!(out, "formatted <div>hi</div>");
+        let seen = seen.into_inner();
+        assert_eq!(seen.len(), 1, "one formatter run");
+        assert!(
+            seen[0].0.starts_with("prettier"),
+            "unsaved HTML goes through prettier, got {}",
+            seen[0].0
+        );
+        assert_eq!(
+            seen[0].1,
+            vec!["--stdin-filepath".to_string(), "untitled.html".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_missing_formatter_names_the_tool_that_is_not_on_path() {
+        let path = super::format_path(None, crate::lang::Lang::Html);
+        let runner = |_p: &str, _a: &[String], _t: &str| super::RunFmt::Missing;
+        let err = super::format_with(&runner, &path, "<div>hi</div>").unwrap_err();
+        assert!(err.starts_with("prettier"), "{err}");
+        assert!(err.ends_with("is not on PATH"), "{err}");
+    }
+
+    #[test]
+    fn trimming_line_ends_drops_trailing_spaces_and_tabs() {
+        assert_eq!(super::trim_line_ends("a  \nb\t\n  \nc"), "a\nb\n\nc");
     }
 
     #[test]
