@@ -393,6 +393,77 @@ impl AgentData {
     }
 }
 
+/// Conversations shown as tabs: the folder's sessions minus any whose tab was
+/// closed. Closed chats stay in history and closing never deletes them.
+pub fn open_sessions(data: &AgentData) -> Vec<&SessionInfo> {
+    data.sessions
+        .iter()
+        .filter(|s| !data.store.is_closed(&s.id))
+        .collect()
+}
+
+/// The open tab that takes over when `id` closes: the next one to its right,
+/// else the one to its left, else none (the empty new-chat state).
+pub fn neighbour_after_close(data: &AgentData, id: &str) -> Option<String> {
+    let pos = data.sessions.iter().position(|s| s.id == id)?;
+    let open = |s: &&SessionInfo| s.id != id && !data.store.is_closed(&s.id);
+    data.sessions
+        .iter()
+        .skip(pos + 1)
+        .find(open)
+        .or_else(|| data.sessions.iter().take(pos).rev().find(open))
+        .map(|s| s.id.clone())
+}
+
+/// Close a conversation's tab without deleting it. When the closed tab was
+/// active its neighbour becomes active; closing the last tab leaves the
+/// empty new-chat state. Returns the active session after closing.
+pub fn close_session_tab(data: &mut AgentData, id: &str) -> Option<String> {
+    data.store.close_tab(id);
+    if data.active.as_deref() != Some(id) {
+        return data.active.clone();
+    }
+    let next = neighbour_after_close(data, id);
+    data.active = next.clone();
+    data.messages.clear();
+    data.todos.clear();
+    data.permissions.clear();
+    data.run_error = None;
+    data.run = crate::agent::types::RunStatus::Idle;
+    next
+}
+
+/// Reopen a conversation from history: it becomes the active chat and its tab
+/// returns to the strip once (reopening an open chat never duplicates it).
+/// Returns true when a closed tab was reopened.
+pub fn reopen_session_tab(data: &mut AgentData, id: &str) -> bool {
+    data.active = Some(id.to_string());
+    data.store.open_tab(id)
+}
+
+/// Permanently remove a saved conversation after the history dropdown's
+/// confirm: the record leaves the store and the tab leaves the strip, and a
+/// deleted active chat hands over to its neighbour. Returns the removed
+/// record for an undo.
+pub fn delete_session_record(
+    data: &mut AgentData,
+    id: &str,
+) -> Option<crate::agent::sessions::SessionRecord> {
+    let was_active = data.active.as_deref() == Some(id);
+    let next = neighbour_after_close(data, id);
+    let rec = data.store.remove(id)?;
+    data.sessions.retain(|s| s.id != id);
+    if was_active {
+        data.active = next.clone();
+        data.messages.clear();
+        data.todos.clear();
+        data.permissions.clear();
+        data.run_error = None;
+        data.run = crate::agent::types::RunStatus::Idle;
+    }
+    Some(rec)
+}
+
 /// Screen-space geometry of one rendered prompt card, refreshed every frame so
 /// the panel can pin the question that owns the visible part of the transcript.
 #[derive(Clone, Copy, Default)]
@@ -441,6 +512,15 @@ pub struct AgentUi {
     /// Prompt templates manager window.
     pub templates_open: bool,
     pub templates_draft: ManagerDraft,
+    /// Chat history dropdown: open flag, search text and focus request.
+    pub history_open: bool,
+    pub history_query: String,
+    pub history_focus: bool,
+    /// Conversation awaiting the dropdown's delete confirmation.
+    pub history_confirm: Option<String>,
+    /// Conversation being renamed inline in the dropdown, with its draft.
+    pub history_rename: Option<String>,
+    pub history_rename_draft: String,
 }
 
 impl AgentUi {
@@ -453,6 +533,7 @@ impl AgentUi {
     }
 }
 
+#[derive(Debug)]
 pub enum AgentAction {
     EditPrompt(usize),
     RetryLast,
@@ -460,6 +541,8 @@ pub enum AgentAction {
     RenameSession(String),
     NewSession,
     SelectSession(String),
+    /// Close a session's tab without deleting the saved conversation.
+    CloseSession(String),
     DeleteSession(String),
     TogglePin(String),
     AttachFile,

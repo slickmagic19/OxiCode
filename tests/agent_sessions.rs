@@ -195,3 +195,108 @@ fn session_data_routes_transcripts_by_session() {
     assert_eq!(usage.input, 200);
     assert!(data.session_message_count(Some("ses_b")) == 2);
 }
+
+#[test]
+fn close_hides_the_tab_without_deleting_the_saved_chat() {
+    use oxicode::ui::agent_panel::{close_session_tab, neighbour_after_close, open_sessions};
+    let mut data = data_with_two_sessions();
+    assert_eq!(open_sessions(&data).len(), 2);
+
+    // Closing the active chat keeps its record and activates the neighbour.
+    let next = close_session_tab(&mut data, "ses_a");
+    assert_eq!(next.as_deref(), Some("ses_b"));
+    assert_eq!(data.active.as_deref(), Some("ses_b"));
+    assert!(
+        data.store.find("ses_a").is_some(),
+        "closing a chat never deletes its saved record"
+    );
+    assert!(data.store.is_closed("ses_a"));
+    assert!(
+        data.messages.is_empty(),
+        "the closed transcript leaves the pane"
+    );
+    let open: Vec<String> = open_sessions(&data)
+        .into_iter()
+        .map(|s| s.id.clone())
+        .collect();
+    assert_eq!(open, vec!["ses_b".to_string()]);
+
+    // Closing the last tab leaves the empty new-chat state.
+    let none = close_session_tab(&mut data, "ses_b");
+    assert!(none.is_none());
+    assert!(data.active.is_none());
+    assert!(data.messages.is_empty());
+    assert!(open_sessions(&data).is_empty());
+    assert_eq!(data.store.sessions.len(), 2, "no record was deleted");
+    assert!(neighbour_after_close(&data, "ses_a").is_none());
+
+    // Closed tabs survive a store round trip.
+    let parsed = SessionStore::parse(&data.store.to_json());
+    assert!(parsed.is_closed("ses_a"));
+    assert!(parsed.is_closed("ses_b"));
+    assert_eq!(parsed.sessions.len(), 2);
+}
+
+#[test]
+fn reopening_from_history_adds_the_tab_back_without_duplicates() {
+    use oxicode::ui::agent_panel::{close_session_tab, open_sessions, reopen_session_tab};
+    let mut data = data_with_two_sessions();
+    let _ = close_session_tab(&mut data, "ses_a");
+    assert_eq!(open_sessions(&data).len(), 1);
+
+    // Reopening the closed chat brings its tab back once and activates it.
+    assert!(reopen_session_tab(&mut data, "ses_a"));
+    assert_eq!(data.active.as_deref(), Some("ses_a"));
+    let ids: Vec<&str> = open_sessions(&data)
+        .into_iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["ses_a", "ses_b"]);
+
+    // Reopening an already-open chat never duplicates its tab.
+    assert!(!reopen_session_tab(&mut data, "ses_a"));
+    let ids: Vec<&str> = open_sessions(&data)
+        .into_iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["ses_a", "ses_b"], "no duplicate tabs");
+}
+
+#[test]
+fn history_search_filters_by_title_and_message_content() {
+    let data = data_with_two_sessions();
+    let all = data.store.filtered("");
+    assert_eq!(all.len(), 2);
+
+    let by_title = data.store.filtered("release");
+    assert_eq!(by_title.len(), 1);
+    assert_eq!(by_title[0].id, "ses_b");
+
+    let by_body = data.store.filtered("tokenizer tabs");
+    assert_eq!(by_body.len(), 1);
+    assert_eq!(by_body[0].id, "ses_a");
+
+    assert!(data.store.filtered("zzz missing").is_empty());
+}
+
+#[test]
+fn confirmed_delete_removes_the_record_and_hands_over_the_active_tab() {
+    use oxicode::ui::agent_panel::delete_session_record;
+    let mut data = data_with_two_sessions();
+    let removed = delete_session_record(&mut data, "ses_a").expect("record removed");
+    assert_eq!(removed.id, "ses_a");
+    assert!(
+        data.store.find("ses_a").is_none(),
+        "confirmed delete removes the saved chat"
+    );
+    assert!(data.sessions.iter().all(|s| s.id != "ses_a"));
+    assert_eq!(data.active.as_deref(), Some("ses_b"));
+    assert!(data.messages.is_empty());
+    assert_eq!(data.store.sessions.len(), 1);
+
+    // Deleting the last remaining chat clears the active slot.
+    let _ = delete_session_record(&mut data, "ses_b");
+    assert!(data.active.is_none());
+    assert!(data.store.sessions.is_empty());
+    assert!(data.store.closed_tabs.is_empty());
+}
