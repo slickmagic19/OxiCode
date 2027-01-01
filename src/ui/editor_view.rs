@@ -582,9 +582,52 @@ impl FoldState {
     }
 }
 
+/// Which scrollbar a held drag started on. While set the pointer keeps
+/// scrolling that bar even after leaving its strip, and never starts a text
+/// selection on the way across the code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollDrag {
+    Vertical,
+    Horizontal,
+}
+
+/// The strip on a pane's right edge that claims the pointer for its vertical
+/// scrollbar, ahead of an adjacent panel's resize handle.
+pub fn vertical_scrollbar_hit(rect: Rect) -> Rect {
+    Rect::from_min_max(pos2(rect.right() - 12.0, rect.top()), rect.max)
+}
+
+/// The slim strip along a pane's bottom edge that claims the pointer for its
+/// horizontal scrollbar; kept tight so it never steals clicks from the code
+/// rows just above it.
+pub fn horizontal_scrollbar_hit(rect: Rect, text_rect: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(text_rect.left(), rect.bottom() - 10.0),
+        pos2(text_rect.right(), rect.bottom()),
+    )
+}
+
+/// One colour for both scrollbars: low contrast at rest and a colour-only
+/// brighten on hover or while dragged, so the bar never changes size.
+fn scrollbar_color(theme: &Theme, hovered: bool, dragging: bool) -> Color32 {
+    let amount = if dragging {
+        0.82
+    } else if hovered {
+        0.62
+    } else {
+        0.34
+    };
+    theme.text_faint.gamma_multiply(amount)
+}
+
 pub struct ViewState {
     pub scroll_y: f32,
     pub scroll_x: f32,
+    /// Which scrollbar is being dragged right now, if any.
+    pub scroll_drag: Option<ScrollDrag>,
+    /// Right-edge strip of the vertical scrollbar as laid out last frame; the
+    /// app uses it so an adjacent panel handle cannot claim its presses.
+    pub scrollbar_hit: Option<Rect>,
     /// Set when code wants the caret scrolled into view without focus.
     pub reveal: bool,
     /// Set when a jump should centre the target instead of nudging it in.
@@ -750,6 +793,8 @@ impl Default for ViewState {
         Self {
             scroll_y: 0.0,
             scroll_x: 0.0,
+            scroll_drag: None,
+            scrollbar_hit: None,
             reveal: false,
             center: false,
             find_open: false,
@@ -1572,6 +1617,10 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         file.view.max_col_cache.1 as f32 * char_w + 48.0
     };
     let max_scroll_x = (content_w - view_w).max(0.0);
+    let vbar_hit = (content_h > view_h + 1.0).then(|| vertical_scrollbar_hit(rect));
+    let hbar_hit = (content_w > view_w + 1.0 && wrap.is_none())
+        .then(|| horizontal_scrollbar_hit(rect, text_rect));
+    file.view.scrollbar_hit = vbar_hit;
     let mut user_scrolled = false;
 
     {
@@ -1589,11 +1638,16 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                     i.modifiers.shift,
                 )
             });
+            let over_hbar = ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| hbar_hit.is_some_and(|r| r.contains(p)));
             if ui.input(|i| i.modifiers.command) && dy != 0.0 {
                 out.zoom += dy.signum() * 0.5;
             } else if dy != 0.0 || dx != 0.0 {
                 user_scrolled = true;
-                if shift && dx == 0.0 {
+                if (shift || over_hbar) && dx == 0.0 {
+                    // The horizontal bar answers the wheel itself so it is
+                    // never dead over a file that fits vertically.
                     view.scroll_x = (view.scroll_x - dy).max(0.0);
                 } else {
                     view.scroll_y = (view.scroll_y - dy).max(0.0);
@@ -1603,7 +1657,33 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
         }
 
         let pointer = resp.interact_pointer_pos();
-        let on_scrollbar = pointer.is_some_and(|p| p.x > rect.right() - 16.0);
+        let hover_pos = ui.input(|i| i.pointer.hover_pos());
+        let press_origin = ui.input(|i| i.pointer.press_origin());
+        let on_bar = |p: egui::Pos2| {
+            vbar_hit.is_some_and(|r| r.contains(p)) || hbar_hit.is_some_and(|r| r.contains(p))
+        };
+        let on_scrollbar = pointer.is_some_and(on_bar);
+        let hover_on_bar = hover_pos.is_some_and(on_bar);
+        // Latch which bar a press started on: the drag keeps scrolling that
+        // bar even when the pointer crosses the code, without selecting.
+        if resp.is_pointer_button_down_on() {
+            if view.scroll_drag.is_none() {
+                view.scroll_drag = press_origin.and_then(|p| {
+                    if vbar_hit.is_some_and(|r| r.contains(p)) {
+                        Some(ScrollDrag::Vertical)
+                    } else if hbar_hit.is_some_and(|r| r.contains(p)) {
+                        Some(ScrollDrag::Horizontal)
+                    } else {
+                        None
+                    }
+                });
+            }
+        } else if !resp.dragged_by(PointerButton::Primary) {
+            view.scroll_drag = None;
+        }
+        if hover_on_bar || view.scroll_drag.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
         let sticky_now = match &wrap {
             Some(w) if !w.tops.is_empty() => {
                 let line = w.line_at(view.scroll_y);
@@ -1684,7 +1764,7 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             }
         }
         let alt_held = ui.input(|i| i.modifiers.alt);
-        if resp.drag_started_by(PointerButton::Primary) && alt_held {
+        if resp.drag_started_by(PointerButton::Primary) && alt_held && view.scroll_drag.is_none() {
             view.box_anchor = Some(buffer.cursor);
         }
         if resp.drag_stopped() {
@@ -1855,13 +1935,15 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
                 }
                 if folded {
                     // The chevron handled this click.
-                } else if p.x > rect.right() - 16.0 && content_h > view_h {
+                } else if vbar_hit.is_some_and(|r| r.contains(p)) {
                     let frac = ((p.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
                     view.scroll_y = frac * max_scroll_y;
-                } else if p.y > rect.bottom() - 16.0 && max_scroll_x > 0.0 {
+                    view.last_input = now;
+                } else if hbar_hit.is_some_and(|r| r.contains(p)) {
                     let frac =
                         ((p.x - text_rect.left()) / text_rect.width().max(1.0)).clamp(0.0, 1.0);
                     view.scroll_x = frac * max_scroll_x;
+                    view.last_input = now;
                 } else {
                     let pos = hit_test(
                         ui,
@@ -1894,13 +1976,26 @@ pub fn show(ui: &mut Ui, file: &mut OpenFile, theme: &Theme, style: &EditorStyle
             }
         } else if resp.dragged_by(PointerButton::Primary) && !dragging_minimap {
             if let Some(p) = pointer {
-                if p.x > rect.right() - 16.0 && content_h > view_h {
+                let drag_kind = view.scroll_drag.or_else(|| {
+                    if vbar_hit.is_some_and(|r| r.contains(p)) {
+                        Some(ScrollDrag::Vertical)
+                    } else if hbar_hit.is_some_and(|r| r.contains(p)) {
+                        Some(ScrollDrag::Horizontal)
+                    } else {
+                        None
+                    }
+                });
+                if drag_kind == Some(ScrollDrag::Vertical) {
                     let frac = ((p.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
                     view.scroll_y = frac * max_scroll_y;
-                } else if p.y > rect.bottom() - 16.0 && max_scroll_x > 0.0 {
+                    user_scrolled = true;
+                    view.last_input = now;
+                } else if drag_kind == Some(ScrollDrag::Horizontal) {
                     let frac =
                         ((p.x - text_rect.left()) / text_rect.width().max(1.0)).clamp(0.0, 1.0);
                     view.scroll_x = frac * max_scroll_x;
+                    user_scrolled = true;
+                    view.last_input = now;
                 } else if alt_held {
                     let pos = hit_test(
                         ui,
@@ -2343,9 +2438,11 @@ fn editor_scrollbar(
         pos2(rect.right() - 16.0, rect.top() + 6.0),
         pos2(rect.right() - 2.0, rect.bottom() - 6.0),
     );
+    let hover_hit = vertical_scrollbar_hit(rect);
     let hovered = ui
-        .input(|i| i.pointer.interact_pos())
-        .is_some_and(|p| p.x > rect.right() - 10.0 && p.y >= rect.top() && p.y <= rect.bottom());
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|p| hover_hit.contains(p));
+    let dragging = view.scroll_drag == Some(ScrollDrag::Vertical);
     let max_scroll = (content_h - view_h).max(1.0);
     let thumb_h = (view_h / content_h * track.height()).clamp(24.0, track.height());
     let travel = (track.height() - thumb_h).max(0.0);
@@ -2356,11 +2453,7 @@ fn editor_scrollbar(
     ui.painter().rect_filled(
         thumb,
         CornerRadius::same((width * 0.5) as u8),
-        if hovered {
-            theme.text_faint
-        } else {
-            theme.text_faint.gamma_multiply(0.45)
-        },
+        scrollbar_color(theme, hovered, dragging),
     );
 }
 
@@ -2377,9 +2470,11 @@ fn editor_hscrollbar(
         pos2(text_rect.left(), rect.bottom() - 10.0),
         pos2(text_rect.right(), rect.bottom() - 2.0),
     );
+    let hover_hit = horizontal_scrollbar_hit(rect, text_rect);
     let hovered = ui
-        .input(|i| i.pointer.interact_pos())
-        .is_some_and(|p| p.y > rect.bottom() - 14.0 && p.x >= rect.left() && p.x <= rect.right());
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|p| hover_hit.contains(p));
+    let dragging = view.scroll_drag == Some(ScrollDrag::Horizontal);
     let max_scroll = (content_w - view_w).max(1.0);
     let thumb_w = (view_w / content_w * track.width()).clamp(24.0, track.width());
     let travel = (track.width() - thumb_w).max(0.0);
@@ -2390,11 +2485,7 @@ fn editor_hscrollbar(
     ui.painter().rect_filled(
         thumb,
         CornerRadius::same((height * 0.5) as u8),
-        if hovered {
-            theme.text_faint
-        } else {
-            theme.text_faint.gamma_multiply(0.45)
-        },
+        scrollbar_color(theme, hovered, dragging),
     );
 }
 

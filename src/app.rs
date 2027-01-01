@@ -249,6 +249,9 @@ pub struct OxiApp {
     switcher_paths: Vec<PathBuf>,
     /// Editor pane rect for detecting a tab dropped on a split edge.
     editor_rect: egui::Rect,
+    /// Vertical editor scrollbar strips laid out this frame; a panel's resize
+    /// handle must leave these to the scrollbar.
+    scrollbar_hits: Vec<egui::Rect>,
     /// Side highlighted while a tab is dragged over a split edge.
     split_drop: Option<palette::SplitSide>,
     /// Compare-with file picker, started from an Explorer row.
@@ -774,6 +777,52 @@ fn split_rects(rect: egui::Rect, ratio: f32, below: bool) -> (egui::Rect, egui::
     }
 }
 
+/// The tab strip scrolls sideways with a plain mouse wheel and keeps its bar
+/// quiet — low contrast, colour-only hover and no track — so it never
+/// competes with the tabs.
+pub fn style_tab_strip_scroll(ui: &mut Ui) {
+    ui.style_mut().always_scroll_the_only_direction = true;
+    let scroll = &mut ui.style_mut().spacing.scroll;
+    scroll.dormant_handle_opacity = 0.28;
+    scroll.active_handle_opacity = 0.45;
+    scroll.interact_handle_opacity = 0.65;
+    scroll.dormant_background_opacity = 0.0;
+    scroll.active_background_opacity = 0.0;
+    scroll.interact_background_opacity = 0.12;
+}
+
+/// True when a press at `pointer` lands on an editor scrollbar strip, which
+/// owns the pointer ahead of an adjacent panel's resize handle.
+pub fn scrollbar_claims_pointer(scrollbars: &[egui::Rect], pointer: egui::Pos2) -> bool {
+    scrollbars.iter().any(|r| r.contains(pointer))
+}
+
+/// Narrow a panel's resize strip so any slice over an editor scrollbar is
+/// left to the scrollbar; a fully covered strip disappears.
+pub fn strip_outside_scrollbars(
+    strip: egui::Rect,
+    scrollbars: &[egui::Rect],
+) -> Option<egui::Rect> {
+    let mut rect = strip;
+    for bar in scrollbars {
+        if !rect.intersects(*bar) {
+            continue;
+        }
+        if rect.width() <= rect.height() {
+            if bar.center().x <= rect.center().x {
+                rect.min.x = rect.min.x.max(bar.max.x.min(rect.max.x));
+            } else {
+                rect.max.x = rect.max.x.min(bar.min.x.max(rect.min.x));
+            }
+        } else if bar.center().y <= rect.center().y {
+            rect.min.y = rect.min.y.max(bar.max.y.min(rect.max.y));
+        } else {
+            rect.max.y = rect.max.y.min(bar.min.y.max(rect.min.y));
+        }
+    }
+    (rect.width() >= 2.0 && rect.height() >= 2.0).then_some(rect)
+}
+
 pub struct Toast {
     text: String,
     error: bool,
@@ -1217,6 +1266,7 @@ impl OxiApp {
             switcher: palette::SwitcherState::default(),
             switcher_paths: Vec::new(),
             editor_rect: egui::Rect::NOTHING,
+            scrollbar_hits: Vec::new(),
             split_drop: None,
             compare_pick: None,
             compare: crate::ui::diff_view::CompareState::default(),
@@ -7696,6 +7746,8 @@ _Exported from OxiCode_
     }
 
     fn tab_strip(&mut self, ui: &mut Ui, pane_rect: egui::Rect) {
+        let prev_style = ui.style().clone();
+        style_tab_strip_scroll(ui);
         crate::ui::hscroll(ui, "tabs")
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -7965,6 +8017,7 @@ _Exported from OxiCode_
                     }
                 });
             });
+        ui.set_style(prev_style);
     }
 
     /// Closing a pane's last editor collapses that pane, as VS Code does. A
@@ -7999,6 +8052,7 @@ _Exported from OxiCode_
     }
 
     fn editor_area(&mut self, ui: &mut Ui) {
+        self.scrollbar_hits.clear();
         if self.api_open {
             let action = crate::ui::api_view::show(ui, &mut self.api, theme::active());
             if action.close {
@@ -8226,6 +8280,9 @@ _Exported from OxiCode_
                 }
                 None => editor_view::show(ui, &mut self.open[idx], theme::active(), &style),
             };
+            if let Some(hit) = self.open[idx].view.scrollbar_hit {
+                self.scrollbar_hits.push(hit);
+            }
             if self.open[idx].buffer.dirty {
                 self.open[idx].preview = false;
             }
@@ -11561,16 +11618,20 @@ _Exported from OxiCode_
         let band = 5.0;
         if pressed {
             self.drag_edge = None;
-            if self.agent_open
-                && self.last_agent_rect != egui::Rect::NOTHING
-                && (p.x - self.last_agent_rect.left()).abs() <= band
-            {
-                self.drag_edge = Some(DragEdge::Agent);
-            } else if self.sidebar_open
-                && self.last_sidebar_rect != egui::Rect::NOTHING
-                && (p.x - self.last_sidebar_rect.right()).abs() <= band
-            {
-                self.drag_edge = Some(DragEdge::Sidebar);
+            // The editor's vertical scrollbar sits just inside the pane edge,
+            // so a press on it must never start a panel resize.
+            if !scrollbar_claims_pointer(&self.scrollbar_hits, p) {
+                if self.agent_open
+                    && self.last_agent_rect != egui::Rect::NOTHING
+                    && (p.x - self.last_agent_rect.left()).abs() <= band
+                {
+                    self.drag_edge = Some(DragEdge::Agent);
+                } else if self.sidebar_open
+                    && self.last_sidebar_rect != egui::Rect::NOTHING
+                    && (p.x - self.last_sidebar_rect.right()).abs() <= band
+                {
+                    self.drag_edge = Some(DragEdge::Sidebar);
+                }
             }
         }
         if !down {
@@ -12195,7 +12256,10 @@ impl eframe::App for OxiApp {
                 ));
             }
         }
-        for (id, rect, edge, icon) in strips {
+        for (id, strip, edge, icon) in strips {
+            let Some(rect) = strip_outside_scrollbars(strip, &self.scrollbar_hits) else {
+                continue;
+            };
             let resp = ui.interact(rect, ui.scope_id().with(id), Sense::drag());
             if resp.hovered() || resp.dragged() {
                 ctx.set_cursor_icon(icon);
